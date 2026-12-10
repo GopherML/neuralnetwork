@@ -2,6 +2,7 @@ package layer_test
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/GopherML/neuralnetwork/internal/f32"
@@ -510,5 +511,134 @@ func Test_BatchNormalization_BackwardReportsShapeMismatch(t *testing.T) {
 	_, err = batchNorm.Backward(mustMatrix(t, 1, 2, []float32{1, 2}))
 	if err == nil {
 		t.Fatal("Backward error = nil, want shape error")
+	}
+}
+
+func Test_BatchNormalization_ValidatesReceiverAndOperands(t *testing.T) {
+	type testcase struct {
+		name      string
+		build     func(*testing.T) *layer.BatchNormalization
+		action    func(*layer.BatchNormalization) error
+		wantError string
+	}
+
+	var (
+		valid         *layer.BatchNormalization
+		nilBatchNorm  *layer.BatchNormalization
+		zeroBatchNorm layer.BatchNormalization
+		invalidMatrix matrix.Matrix
+		err           error
+	)
+
+	valid, err = layer.NewBatchNormalization(2)
+	if err != nil {
+		t.Fatalf("NewBatchNormalization returned error: %v", err)
+	}
+	if _, err = valid.Forward(mustMatrix(t, 2, 2, []float32{1, 2, 3, 4})); err != nil {
+		t.Fatalf("Forward returned error: %v", err)
+	}
+
+	tests := []testcase{
+		{
+			name:  "nil receiver forward",
+			build: func(*testing.T) *layer.BatchNormalization { return nilBatchNorm },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Forward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "batch normalization layer is nil",
+		},
+		{
+			name:  "nil receiver backward",
+			build: func(*testing.T) *layer.BatchNormalization { return nilBatchNorm },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Backward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "batch normalization layer is nil",
+		},
+		{
+			name:      "nil receiver reset gradients",
+			build:     func(*testing.T) *layer.BatchNormalization { return nilBatchNorm },
+			action:    func(b *layer.BatchNormalization) error { return b.ResetGradients() },
+			wantError: "batch normalization layer is nil",
+		},
+		{
+			name:  "zero receiver forward",
+			build: func(*testing.T) *layer.BatchNormalization { return &zeroBatchNorm },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Forward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "feature size must be positive",
+		},
+		{
+			name:  "nil input",
+			build: func(*testing.T) *layer.BatchNormalization { return valid },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Forward(nil)
+				return callErr
+			},
+			wantError: "input is nil",
+		},
+		{
+			name:  "invalid input",
+			build: func(*testing.T) *layer.BatchNormalization { return valid },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Forward(&invalidMatrix)
+				return callErr
+			},
+			wantError: "input invalid",
+		},
+		{
+			name:  "input column mismatch",
+			build: func(*testing.T) *layer.BatchNormalization { return valid },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Forward(mustMatrix(t, 2, 3, make([]float32, 6)))
+				return callErr
+			},
+			wantError: "got 2x3, want batch rows x 2",
+		},
+		{
+			name:  "nil output gradient",
+			build: func(*testing.T) *layer.BatchNormalization { return valid },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Backward(nil)
+				return callErr
+			},
+			wantError: "output gradient is nil",
+		},
+		{
+			name:  "invalid output gradient",
+			build: func(*testing.T) *layer.BatchNormalization { return valid },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Backward(&invalidMatrix)
+				return callErr
+			},
+			wantError: "output gradient invalid",
+		},
+		{
+			name:  "output gradient column mismatch",
+			build: func(*testing.T) *layer.BatchNormalization { return valid },
+			action: func(b *layer.BatchNormalization) error {
+				_, callErr := b.Backward(mustMatrix(t, 2, 3, make([]float32, 6)))
+				return callErr
+			},
+			wantError: "got 2x3, want 2x2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var callErr error
+
+			callErr = tt.action(tt.build(t))
+			if callErr == nil {
+				t.Fatal("error = nil, want validation error")
+			}
+			if !strings.Contains(callErr.Error(), tt.wantError) {
+				t.Fatalf("error = %q, want substring %q", callErr, tt.wantError)
+			}
+		})
 	}
 }

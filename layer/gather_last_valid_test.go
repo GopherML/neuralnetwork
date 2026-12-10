@@ -952,3 +952,110 @@ func mustValuesForLayer(tb testing.TB, value *matrix.Matrix) (values []float32) 
 
 	return values
 }
+
+func Test_GatherLastValid_ValidatesNilAndZeroReceiverOnForwardBackward(t *testing.T) {
+	type testcase struct {
+		name      string
+		gather    *layer.GatherLastValid
+		action    func(*layer.GatherLastValid) error
+		wantError string
+	}
+
+	var (
+		nilGather  *layer.GatherLastValid
+		zeroGather layer.GatherLastValid
+	)
+
+	tests := []testcase{
+		{
+			name:   "nil receiver Forward",
+			gather: nilGather,
+			action: func(g *layer.GatherLastValid) error {
+				_, callErr := g.Forward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "gather last valid layer is nil",
+		},
+		{
+			name:   "nil receiver Backward",
+			gather: nilGather,
+			action: func(g *layer.GatherLastValid) error {
+				_, callErr := g.Backward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "gather last valid layer is nil",
+		},
+		{
+			name:   "zero receiver Forward",
+			gather: &zeroGather,
+			action: func(g *layer.GatherLastValid) error {
+				_, callErr := g.Forward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "input shape invalid",
+		},
+		{
+			name:   "zero receiver Backward",
+			gather: &zeroGather,
+			action: func(g *layer.GatherLastValid) error {
+				_, callErr := g.Backward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "input shape invalid",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var callErr error
+
+			callErr = tt.action(tt.gather)
+			if callErr == nil {
+				t.Fatal("error = nil, want validation error")
+			}
+			if !strings.Contains(callErr.Error(), tt.wantError) {
+				t.Fatalf("error = %q, want substring %q", callErr, tt.wantError)
+			}
+		})
+	}
+}
+
+func Test_GatherLastValid_OneStepDoesNotAliasLiveArguments(t *testing.T) {
+	var (
+		gather              *layer.GatherLastValid
+		input               *matrix.Matrix
+		firstOutput         *matrix.Matrix
+		secondOutput        *matrix.Matrix
+		firstInputGradient  *matrix.Matrix
+		secondInputGradient *matrix.Matrix
+		err                 error
+	)
+
+	gather = mustGatherLastValid(t, 1, 2)
+	input = mustMatrix(t, 1, 2, []float32{1, 2})
+	firstOutput, err = gather.ForwardWithLengths(input, []int{1})
+	if err != nil {
+		t.Fatalf("first ForwardWithLengths returned error: %v", err)
+	}
+	secondOutput, err = gather.ForwardWithLengths(firstOutput, []int{1})
+	if err != nil {
+		t.Fatalf("aliased ForwardWithLengths returned error: %v", err)
+	}
+	if secondOutput == firstOutput {
+		t.Fatal("ForwardWithLengths output aliases its live input")
+	}
+	requireMatrixValues(t, secondOutput, []float32{1, 2})
+
+	firstInputGradient, err = gather.BackwardWithLengths(mustMatrix(t, 1, 2, []float32{3, 4}))
+	if err != nil {
+		t.Fatalf("first BackwardWithLengths returned error: %v", err)
+	}
+	secondInputGradient, err = gather.BackwardWithLengths(firstInputGradient)
+	if err != nil {
+		t.Fatalf("aliased BackwardWithLengths returned error: %v", err)
+	}
+	if secondInputGradient == firstInputGradient {
+		t.Fatal("BackwardWithLengths input gradient aliases its live output gradient")
+	}
+	requireMatrixValues(t, secondInputGradient, []float32{3, 4})
+}

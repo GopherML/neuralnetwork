@@ -2,6 +2,7 @@ package layer_test
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/GopherML/neuralnetwork/internal/f32"
@@ -35,6 +36,12 @@ func Test_NewBatchNormalization2D_InitializesStateAndShapes(t *testing.T) {
 	}
 	if batchNorm.InputShape() != shape || batchNorm.OutputShape() != shape {
 		t.Fatalf("shapes = %+v/%+v, want %+v", batchNorm.InputShape(), batchNorm.OutputShape(), shape)
+	}
+	if batchNorm.Momentum() != 0.8 {
+		t.Fatalf("Momentum = %g, want 0.8", batchNorm.Momentum())
+	}
+	if batchNorm.Epsilon() != 1e-4 {
+		t.Fatalf("Epsilon = %g, want 1e-4", batchNorm.Epsilon())
 	}
 	if !batchNorm.Training() {
 		t.Fatal("Training = false, want true")
@@ -344,4 +351,148 @@ func mustBatchNormalization2D(
 	}
 
 	return batchNorm
+}
+
+func Test_BatchNormalization2D_BackwardEvaluation(t *testing.T) {
+	var (
+		batchNorm      *layer.BatchNormalization2D
+		input          *matrix.Matrix
+		outputGradient *matrix.Matrix
+		inputGradient  *matrix.Matrix
+		inverse0       float32
+		inverse1       float32
+		err            error
+	)
+
+	batchNorm = mustBatchNormalization2D(t, 2, 1, 2, 0.9, 1e-5)
+	if err = batchNorm.Gamma().Values().CopyFrom(mustMatrix(t, 1, 2, []float32{2, 3})); err != nil {
+		t.Fatalf("gamma CopyFrom returned error: %v", err)
+	}
+	if err = batchNorm.RunningMean().CopyFrom(mustMatrix(t, 1, 2, []float32{1, 2})); err != nil {
+		t.Fatalf("running mean CopyFrom returned error: %v", err)
+	}
+	if err = batchNorm.RunningVariance().CopyFrom(mustMatrix(t, 1, 2, []float32{4, 9})); err != nil {
+		t.Fatalf("running variance CopyFrom returned error: %v", err)
+	}
+
+	batchNorm.SetTraining(false)
+	input = mustMatrix(t, 1, 4, []float32{3, 5, 8, -1})
+	if _, err = batchNorm.Forward(input); err != nil {
+		t.Fatalf("Forward returned error: %v", err)
+	}
+
+	outputGradient = mustMatrix(t, 1, 4, []float32{1, 2, 3, 4})
+	if inputGradient, err = batchNorm.Backward(outputGradient); err != nil {
+		t.Fatalf("Backward returned error: %v", err)
+	}
+
+	inverse0 = 1 / f32.Sqrt(4+batchNorm.Epsilon())
+	inverse1 = 1 / f32.Sqrt(9+batchNorm.Epsilon())
+	requireMatrixValues(t, batchNorm.Beta().Gradient(), []float32{3, 7})
+	requireMatrixValues(t, batchNorm.Gamma().Gradient(), []float32{10 * inverse0, 6 * inverse1})
+	requireMatrixValues(t, inputGradient, []float32{
+		2 * inverse0,
+		4 * inverse0,
+		9 * inverse1,
+		12 * inverse1,
+	})
+}
+
+func Test_BatchNormalization2D_ValidatesReceiverAndOperands(t *testing.T) {
+	type testcase struct {
+		name      string
+		build     func(*testing.T) *layer.BatchNormalization2D
+		action    func(*layer.BatchNormalization2D) error
+		wantError string
+	}
+
+	var (
+		valid         *layer.BatchNormalization2D
+		nilBatchNorm  *layer.BatchNormalization2D
+		zeroBatchNorm layer.BatchNormalization2D
+		invalidMatrix matrix.Matrix
+		err           error
+	)
+
+	valid = mustBatchNormalization2D(t, 2, 1, 2, 0.9, 1e-5)
+	if _, err = valid.Forward(mustMatrix(t, 2, 4, []float32{1, 2, 3, 4, 5, 6, 7, 8})); err != nil {
+		t.Fatalf("Forward returned error: %v", err)
+	}
+
+	tests := []testcase{
+		{
+			name:  "nil receiver forward",
+			build: func(*testing.T) *layer.BatchNormalization2D { return nilBatchNorm },
+			action: func(b *layer.BatchNormalization2D) error {
+				_, callErr := b.Forward(mustMatrix(t, 1, 4, []float32{1, 2, 3, 4}))
+				return callErr
+			},
+			wantError: "batch normalization2d layer is nil",
+		},
+		{
+			name:  "nil receiver backward",
+			build: func(*testing.T) *layer.BatchNormalization2D { return nilBatchNorm },
+			action: func(b *layer.BatchNormalization2D) error {
+				_, callErr := b.Backward(mustMatrix(t, 1, 4, []float32{1, 2, 3, 4}))
+				return callErr
+			},
+			wantError: "batch normalization2d layer is nil",
+		},
+		{
+			name:      "nil receiver reset gradients",
+			build:     func(*testing.T) *layer.BatchNormalization2D { return nilBatchNorm },
+			action:    func(b *layer.BatchNormalization2D) error { return b.ResetGradients() },
+			wantError: "batch normalization2d layer is nil",
+		},
+		{
+			name:  "zero receiver forward",
+			build: func(*testing.T) *layer.BatchNormalization2D { return &zeroBatchNorm },
+			action: func(b *layer.BatchNormalization2D) error {
+				_, callErr := b.Forward(mustMatrix(t, 1, 4, []float32{1, 2, 3, 4}))
+				return callErr
+			},
+			wantError: "configuration invalid",
+		},
+		{
+			name:  "invalid input",
+			build: func(*testing.T) *layer.BatchNormalization2D { return valid },
+			action: func(b *layer.BatchNormalization2D) error {
+				_, callErr := b.Forward(&invalidMatrix)
+				return callErr
+			},
+			wantError: "input invalid",
+		},
+		{
+			name:  "invalid output gradient",
+			build: func(*testing.T) *layer.BatchNormalization2D { return valid },
+			action: func(b *layer.BatchNormalization2D) error {
+				_, callErr := b.Backward(&invalidMatrix)
+				return callErr
+			},
+			wantError: "output gradient invalid",
+		},
+		{
+			name:  "output gradient column mismatch",
+			build: func(*testing.T) *layer.BatchNormalization2D { return valid },
+			action: func(b *layer.BatchNormalization2D) error {
+				_, callErr := b.Backward(mustMatrix(t, 2, 3, make([]float32, 6)))
+				return callErr
+			},
+			wantError: "got 2x3, want 2x4",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var callErr error
+
+			callErr = tt.action(tt.build(t))
+			if callErr == nil {
+				t.Fatal("error = nil, want validation error")
+			}
+			if !strings.Contains(callErr.Error(), tt.wantError) {
+				t.Fatalf("error = %q, want substring %q", callErr, tt.wantError)
+			}
+		})
+	}
 }

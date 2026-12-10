@@ -433,3 +433,98 @@ func mustDropoutValues(tb testing.TB, m *matrix.Matrix) (values []float32) {
 
 	return values
 }
+
+func Test_Dropout_ValidatesZeroValueAndInvalidMatrices(t *testing.T) {
+	type testcase struct {
+		name      string
+		build     func(*testing.T) *layer.Dropout
+		forward   bool
+		operand   *matrix.Matrix
+		wantError string
+	}
+
+	var (
+		valid         *layer.Dropout
+		zeroDropout   layer.Dropout
+		invalidMatrix matrix.Matrix
+		err           error
+	)
+
+	valid, err = layer.NewDropout(0.5, rand.New(rand.NewSource(3)))
+	if err != nil {
+		t.Fatalf("NewDropout returned error: %v", err)
+	}
+	if _, err = valid.Forward(mustMatrix(t, 2, 2, []float32{1, 2, 3, 4})); err != nil {
+		t.Fatalf("Forward returned error: %v", err)
+	}
+
+	tests := []testcase{
+		{
+			name:      "zero receiver forward",
+			build:     func(*testing.T) *layer.Dropout { return &zeroDropout },
+			forward:   true,
+			operand:   mustMatrix(t, 1, 1, []float32{1}),
+			wantError: "random source is nil",
+		},
+		{
+			name:      "zero receiver backward",
+			build:     func(*testing.T) *layer.Dropout { return &zeroDropout },
+			forward:   false,
+			operand:   mustMatrix(t, 1, 1, []float32{1}),
+			wantError: "random source is nil",
+		},
+		{
+			name:      "nil input",
+			build:     func(*testing.T) *layer.Dropout { return valid },
+			forward:   true,
+			operand:   nil,
+			wantError: "dropout input is nil",
+		},
+		{
+			name:      "invalid input",
+			build:     func(*testing.T) *layer.Dropout { return valid },
+			forward:   true,
+			operand:   &invalidMatrix,
+			wantError: "dropout input invalid",
+		},
+		{
+			name:      "nil output gradient",
+			build:     func(*testing.T) *layer.Dropout { return valid },
+			forward:   false,
+			operand:   nil,
+			wantError: "dropout output gradient is nil",
+		},
+		{
+			name:      "invalid output gradient",
+			build:     func(*testing.T) *layer.Dropout { return valid },
+			forward:   false,
+			operand:   &invalidMatrix,
+			wantError: "dropout output gradient invalid",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				dropout *layer.Dropout
+				result  *matrix.Matrix
+			)
+
+			dropout = tt.build(t)
+			if tt.forward {
+				result, err = dropout.Forward(tt.operand)
+			} else {
+				result, err = dropout.Backward(tt.operand)
+			}
+			if err == nil {
+				t.Fatal("error = nil, want validation error")
+			}
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error = %q, want substring %q", err, tt.wantError)
+			}
+			if result != nil {
+				t.Fatal("returned non-nil matrix on error")
+			}
+		})
+	}
+}

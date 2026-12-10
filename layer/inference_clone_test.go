@@ -263,3 +263,74 @@ func mustInferenceSimpleRNN(tb testing.TB, shape layer.SequenceShape) (recurrent
 	}
 	return recurrent
 }
+
+func Test_CloneForInference_ValidatesSourceLayer(t *testing.T) {
+	type testcase struct {
+		name      string
+		source    layer.Layer
+		wantError string
+	}
+
+	tests := []testcase{
+		{
+			name:      "nil source",
+			source:    nil,
+			wantError: "inference clone source is nil",
+		},
+		{
+			name:      "invalid activation",
+			source:    &layer.Activation{},
+			wantError: "activation function is nil",
+		},
+		{
+			name:      "invalid batch normalization",
+			source:    &layer.BatchNormalization{},
+			wantError: "feature size must be positive",
+		},
+		{
+			name:      "invalid batch normalization2d",
+			source:    &layer.BatchNormalization2D{},
+			wantError: "configuration invalid",
+		},
+		{
+			name:      "invalid conv2d",
+			source:    &layer.Conv2D{},
+			wantError: "configuration invalid",
+		},
+		{
+			name:      "invalid dense",
+			source:    &layer.Dense{},
+			wantError: "input size must be positive",
+		},
+		{
+			name:      "invalid dropout",
+			source:    &layer.Dropout{},
+			wantError: "random source is nil",
+		},
+		{
+			name:      "invalid simple rnn",
+			source:    &layer.SimpleRNN{},
+			wantError: "configuration invalid",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				clone layer.Layer
+				err   error
+			)
+
+			clone, err = layer.CloneForInference(tt.source)
+			if err == nil {
+				t.Fatal("CloneForInference error = nil, want error")
+			}
+			if clone != nil {
+				t.Fatal("CloneForInference returned clone on error")
+			}
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("CloneForInference error = %q, want substring %q", err, tt.wantError)
+			}
+		})
+	}
+}
