@@ -1,27 +1,50 @@
 # neuralnetwork
 
-`neuralnetwork` is a pure-Go neural network library for dense feed-forward
-artificial neural networks (ANNs), an initial convolutional neural network
-(CNN) path, and an initial recurrent neural network (RNN) path trained with
-backpropagation.
+GopherML's core pure-Go tensor, neural network, ARM64 NEON, and Apple Silicon Metal GPU compute engine.
 
-The project is currently an early implementation. The v1 scope and public API
-direction are documented in [docs/v1-scope-and-api.md](docs/v1-scope-and-api.md),
-and the current stable surface is reviewed in
-[docs/v1-api-review.md](docs/v1-api-review.md).
+[![Go Reference](https://pkg.go.dev/badge/github.com/GopherML/neuralnetwork.svg)](https://pkg.go.dev/github.com/GopherML/neuralnetwork)
+[![Go Version](https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Example import path:
+## Highlights
 
-```go
-import "github.com/GopherML/neuralnetwork/model"
+- **Pure-Go, zero-Python core**: Train, evaluate, and serialize neural networks and n-dimensional `tensor` workloads in pure Go with deterministic initialization and no Python or C++ runtime dependencies.
+- **Complete layer & tensor runtime**: Dense feed-forward ANNs, channels-first CNNs (`Conv2D`, pooling, `BatchNormalization2D`), time-major RNNs (`SimpleRNN`, `LastStep`, `GatherLastValid`), and general `tensor` operations (`MatMul`, `Gemm`, `Conv2D`, `Softmax`, `Transpose`, reductions).
+- **ARM64 NEON & multi-core CPU acceleration**: Baseline ARMv8.0 NEON register-blocked FMA microkernels, stack-packed cache tiling, and `atomic.Int64` work-stealing dispatch for `MatMul` and `Conv2D`, plus `tphakala/simd` kernels on `arm64` and `amd64`.
+- **Apple Silicon Metal GPU engine**: Opt-in `-tags=metal` device-resident ANN execution and the explicit `gpu.Scope` runtime featuring compute-encoder coalescing, `simdgroup_float8x8` tiled GEMM/Conv2D, causal attention with KV caching, and `Float32`/`Float16`/`BFloat16`/`Q8_0`/`Q4_0`/`Q4_1` weights.
+- **Safe concurrent inference**: `Sequential.NewInferenceSession` shares trained model weights across goroutines while isolating per-session scratch and output buffers.
+
+The v1 scope and public API direction are documented in [docs/v1-scope-and-api.md](docs/v1-scope-and-api.md), and the current stable surface is reviewed in [docs/v1-api-review.md](docs/v1-api-review.md).
+
+## Install
+
+Requires **Go 1.27.3+** ([go.mod](go.mod)).
+
+```sh
+go get github.com/GopherML/neuralnetwork
 ```
 
-## Minimal Usage
+Build modes:
+
+```sh
+# Default build (ARM64 NEON + amd64/arm64 SIMD where supported, pure-Go fallback elsewhere)
+go build ./...
+
+# Portable pure-Go build (disables assembly, external SIMD wrappers, and Metal)
+CGO_ENABLED=0 go build -tags=purego ./...
+
+# Apple Silicon Metal GPU build (macOS arm64 with cgo)
+CGO_ENABLED=1 go build -tags=metal ./...
+```
+
+## Quickstart
 
 ```go
 package main
 
 import (
+	"fmt"
+	"log"
 	"math/rand"
 
 	"github.com/GopherML/neuralnetwork/activation"
@@ -33,55 +56,64 @@ import (
 	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
+func main() {
+	predictions, err := train()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	values, err := predictions.Values()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("predictions:", values)
+}
+
 func train() (predictions *matrix.Matrix, err error) {
-	var (
-		random        *rand.Rand
-		inputs        *matrix.Matrix
-		targets       *matrix.Matrix
-		trainingData  *data.Dataset
-		hidden        *layer.Dense
-		hiddenTanh    *layer.Activation
-		output        *layer.Dense
-		outputSigmoid *layer.Activation
-		network       *model.Sequential
-		adam          *optimizer.Adam
-	)
+	random := rand.New(rand.NewSource(1))
 
-	random = rand.New(rand.NewSource(1))
-
-	if inputs, err = matrix.FromSlice(4, 2, []float32{0, 0, 0, 1, 1, 0, 1, 1}); err != nil {
+	inputs, err := matrix.FromSlice(4, 2, []float32{0, 0, 0, 1, 1, 0, 1, 1})
+	if err != nil {
 		return nil, err
 	}
 
-	if targets, err = matrix.FromSlice(4, 1, []float32{0, 1, 1, 0}); err != nil {
+	targets, err := matrix.FromSlice(4, 1, []float32{0, 1, 1, 0})
+	if err != nil {
 		return nil, err
 	}
 
-	if trainingData, err = data.NewDataset(inputs, targets); err != nil {
+	trainingData, err := data.NewDataset(inputs, targets)
+	if err != nil {
 		return nil, err
 	}
 
-	if hidden, err = layer.NewDense(2, 4, layer.XavierUniformWeights(random)); err != nil {
+	hidden, err := layer.NewDense(2, 4, layer.XavierUniformWeights(random))
+	if err != nil {
 		return nil, err
 	}
 
-	if hiddenTanh, err = layer.NewActivation(activation.Tanh{}); err != nil {
+	hiddenTanh, err := layer.NewActivation(activation.Tanh{})
+	if err != nil {
 		return nil, err
 	}
 
-	if output, err = layer.NewDense(4, 1, layer.XavierUniformWeights(random)); err != nil {
+	output, err := layer.NewDense(4, 1, layer.XavierUniformWeights(random))
+	if err != nil {
 		return nil, err
 	}
 
-	if outputSigmoid, err = layer.NewActivation(activation.Sigmoid{}); err != nil {
+	outputSigmoid, err := layer.NewActivation(activation.Sigmoid{})
+	if err != nil {
 		return nil, err
 	}
 
-	if network, err = model.NewSequential(hidden, hiddenTanh, output, outputSigmoid); err != nil {
+	network, err := model.NewSequential(hidden, hiddenTanh, output, outputSigmoid)
+	if err != nil {
 		return nil, err
 	}
 
-	if adam, err = optimizer.NewAdam(0.05); err != nil {
+	adam, err := optimizer.NewAdam(0.05)
+	if err != nil {
 		return nil, err
 	}
 
@@ -95,10 +127,33 @@ func train() (predictions *matrix.Matrix, err error) {
 		return nil, err
 	}
 
-predictions, err = network.Predict(inputs)
-return predictions, err
+	return network.Predict(inputs)
 }
 ```
+
+## Architecture & Backend Matrix
+
+| Backend | Build Mode | Target | Precision / Capabilities |
+| :--- | :--- | :--- | :--- |
+| **Portable purego** | `CGO_ENABLED=0 -tags=purego` | Any Go OS/Arch | `float32` / `int64` `tensor` & `matrix` runtime; dense, CNN, and RNN `Sequential` training & inference; zero-CGo portable reference kernels |
+| **CPU NEON (ARM64)** | Default (`arm64`, cgo enabled or `CGO_ENABLED=0`) | `darwin/arm64`, `linux/arm64` (`GOARM64=v8.0+`) | ARMv8.0 NEON `4×16` register-blocked FMA `MatMul` & `1×1` `Conv2D`, stack-packed cache tiling, multi-core work-stealing, plus `simd/f32` dot & elementwise kernels (`amd64` uses `simd/f32` + Go fallbacks) |
+| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 -tags=metal` | `darwin/arm64` (Apple Silicon) | Resident dense ANN `Sequential` (`Predict`/`Backward`/`TrainBatch`/`Fit`); `gpu.Scope` with encoder coalescing, `simdgroup_float8x8` tiled GEMM/Conv2D, causal attention & KV cache; `Float32`, `Float16`, `BFloat16`, `Q8_0`, `Q4_0`, `Q4_1` weights (FP32 accumulation) |
+
+## Apple Silicon Benchmarks
+
+Verified measurements captured on **Apple M3** (`darwin/arm64`) from the repository's benchmark logs:
+
+| Workload | Metric / Latency | Speedup / Throughput | Reference |
+| :--- | :--- | :--- | :--- |
+| **CPU NEON `tensor.MatMulInto`** (`M32_1024x4096`, `GOMAXPROCS=8`, `CGO_ENABLED=0`) | `0.9670 ms/op` | **73.99×** (`277.6 GFLOP/s`) | [docs/gpu-nn-32-cpu-standard-neon.md](docs/gpu-nn-32-cpu-standard-neon.md) |
+| **CPU NEON `tensor.Conv2DInto`** (`ResNet50_1x1_Reduce_B16`, `GOMAXPROCS=8`, `CGO_ENABLED=0`) | `1.0617 ms/op` | **8.96×** (`387.2 GFLOP/s`; ResNet-50 Conv2D **6.00×**) | [docs/gpu-nn-35-cpu-conv2d-mt.md](docs/gpu-nn-35-cpu-conv2d-mt.md) |
+| **Metal Resident ANN (`Sequential` Large)** (`Predict` / `Backward` / `TrainBatch` / `Fit`) | `4.37` / `2.05` / `7.72` / `6.69 ms/op` | **9.8×** / **51.1×** / **18.6×** / **27.9×** vs CPU | [Benchmarks_gpu.md](Benchmarks_gpu.md) |
+| **Metal `Scope` Encoder Coalescing** (`CausalAttention`, 16 dispatches/scope) | `0.345–1.159 ms/op` | **1.92×–2.95×** (`4.3–4.9 µs` encode overhead) | [docs/gpu-nn-29-encoder-coalescing.md](docs/gpu-nn-29-encoder-coalescing.md) |
+| **Metal `Float32` GEMV & Tiled GEMM** (`M=1` Classifier / `M=256` `MatMulRT`) | `12.166 ms` / `5.189 ms` | **86.4 GB/s** (`M=1`) / **1.66 TFLOP/s** (`8.28×`) | [docs/gpu-nn-30-fp32-gemv-gemm.md](docs/gpu-nn-30-fp32-gemv-gemm.md) |
+| **Metal Quantized Tiled GEMM** (`MatMulRT_M256_K2048_N8192`, `Q8_0` / `Q4_0`) | `2.04 TFLOP/s` (`Q8_0` & `Q4_0`) | **3.76×** (`Q8_0`), **6.40×** (`Q4_1`), **7.11×** (`Q4_0`) smaller | [docs/gpu-nn-22-simdgroup-gemm-quant.md](docs/gpu-nn-22-simdgroup-gemm-quant.md) |
+| **Metal `Float16`-Resident ResNet-50 Bottleneck** (11-op single `Scope`) | `4.239 ms/op` | **23.1×** vs CPU (**-50.0%** activation memory) | [docs/gpu-nn-38-conv2d-fp16-activations.md](docs/gpu-nn-38-conv2d-fp16-activations.md) |
+
+Additional subsystem logs: [Benchmarks_cnn.md](Benchmarks_cnn.md), [Benchmarks_rnn.md](Benchmarks_rnn.md), [Benchmarks_allocations.md](Benchmarks_allocations.md), [Benchmarks_matrix_adapters.md](Benchmarks_matrix_adapters.md), [Benchmarks_data_views.md](Benchmarks_data_views.md), and [Benchmarks_v1.md](Benchmarks_v1.md).
 
 ## Concurrent inference
 
@@ -156,7 +211,7 @@ aligned sequence-data contracts, view lifetimes, and performance guidance.
 
 ## Convolutional Networks
 
-The initial CNN path represents each image as one flattened matrix row in
+The CNN path represents each image as one flattened matrix row in
 channels-first `CHW` order. It composes `Conv2D`, existing activation layers,
 `MaxPool2D`, fixed or adaptive average pooling, `Flatten`, and `Dense` through
 the unchanged `model.Sequential` and `data.Dataset` APIs.
@@ -363,8 +418,9 @@ troubleshooting details; the [SIMD design](docs/simd.md) for hybrid CPU
 selection; and [GPU benchmark evidence](Benchmarks_gpu.md) for reproducible
 end-to-end measurements.
 
-The experimental [`gpu`](gpu) package offers explicit FP32 tensor allocation,
-transfers, and command scopes on macOS ARM64 with cgo and `-tags=metal`.
+The experimental [`gpu`](gpu) package offers explicit tensor allocation
+(`Float32`, `Float16`, `BFloat16`, `Q8_0`, `Q4_0`, `Q4_1`), transfers, and
+coalesced command scopes on macOS ARM64 with cgo and `-tags=metal`.
 `Scope.MatMul` multiplies row-major `[M,K]` and `[K,N]` tensors, and
 `Scope.MatMulRightTranspose` consumes weights stored as `[N,K]`. Both write
 to a caller-allocated `[M,N]` tensor, with `M=1` for a single-row projection.
@@ -392,23 +448,6 @@ resident and publish staged rows only after a successful step.
 [output projection guide](docs/gpu-output-projection.md) shows how embedding
 lookup and the final projection can share one resident weight and how to
 download completed logits explicitly.
-
-## Development
-
-The baseline verification command is:
-
-```sh
-go test ./...
-```
-
-Testing policy, floating-point helpers, and the v1 numeric type decision are
-documented in [docs/testing.md](docs/testing.md).
-
-Data loading, batching, and splitting behavior is documented in
-[docs/data.md](docs/data.md).
-
-Classification metric semantics are documented in
-[docs/metrics.md](docs/metrics.md).
 
 ## Examples
 
@@ -459,3 +498,29 @@ Run the toy code-generation example with:
 ```sh
 go run ./examples/toycode
 ```
+
+## GopherML Ecosystem
+
+| Repository | Role |
+| :--- | :--- |
+| [`GopherML/neuralnetwork`](https://github.com/GopherML/neuralnetwork) | Core pure-Go compute, tensor, NEON CPU, and Apple Silicon Metal GPU engine |
+| [`GopherML/onnx`](https://github.com/GopherML/onnx) | Go-native ONNX inference runtime and graph compiler |
+| [`GopherML/llama`](https://github.com/GopherML/llama) | Llama LLM inference runtime for Go (CPU NEON & resident Metal GPU) |
+| [`GopherML/bag`](https://github.com/GopherML/bag) | Bag-of-Words NLP classifier and CLI |
+
+## Development & License
+
+Standard verification commands:
+
+```sh
+go test ./...
+CGO_ENABLED=0 go test -tags=purego ./...
+CGO_ENABLED=1 GOWORK=off METAL_DEVICE_WRAPPER_TYPE=1 go test -tags=metal ./gpu/...
+```
+
+Testing policy, floating-point helpers, and the v1 numeric type decision are
+documented in [docs/testing.md](docs/testing.md). Data loading, batching, and
+splitting behavior is documented in [docs/data.md](docs/data.md). Classification
+metric semantics are documented in [docs/metrics.md](docs/metrics.md).
+
+Licensed under the [MIT License](LICENSE).
