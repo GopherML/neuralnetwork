@@ -9,33 +9,29 @@
 [Go Version Badge]: https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white
 [Go Version URL]: go.mod
 [License Badge]: https://img.shields.io/badge/license-MIT-blue.svg
-[License URL]: https://github.com/itsmontoya/streambuf/blob/main/LICENSE
-
+[License URL]: LICENSE
 
 ![NeuralNetwork billboard](billboard.webp)
 
 GopherML's core pure-Go tensor, neural network, ARM64 NEON, and Apple Silicon Metal GPU compute engine.
-
 
 ## Highlights
 
 - **Pure-Go, zero-Python core**: Train, evaluate, and serialize neural networks and n-dimensional `tensor` workloads in pure Go with deterministic initialization and no Python or C++ runtime dependencies.
 - **Complete layer & tensor runtime**: Dense feed-forward ANNs, channels-first CNNs (`Conv2D`, pooling, `BatchNormalization2D`), time-major RNNs (`SimpleRNN`, `LastStep`, `GatherLastValid`), and general `tensor` operations (`MatMul`, `Gemm`, `Conv2D`, `Softmax`, `Transpose`, reductions).
 - **ARM64 NEON & multi-core CPU acceleration**: Baseline ARMv8.0 NEON register-blocked FMA microkernels, stack-packed cache tiling, and `atomic.Int64` work-stealing dispatch for `MatMul` and `Conv2D`, plus `tphakala/simd` kernels on `arm64` and `amd64`.
-- **Apple Silicon Metal GPU engine**: Opt-in `-tags=metal` device-resident ANN execution and the explicit `gpu.Scope` runtime featuring compute-encoder coalescing, `simdgroup_float8x8` tiled GEMM/Conv2D, causal attention with KV caching, and `Float32`/`Float16`/`BFloat16`/`Q8_0`/`Q4_0`/`Q4_1` weights.
+- **Apple Silicon Metal GPU engine**: Two distinct opt-in `-tags=metal` tiers—transparent device-resident `Sequential` execution and the explicit `gpu.Scope` runtime featuring compute-encoder coalescing, `simdgroup_float8x8` tiled GEMM/Conv2D, causal attention with KV caching, and `Float32`/`Float16`/`BFloat16`/`Q8_0`/`Q4_0`/`Q4_1` weights.
 - **Safe concurrent inference**: `Sequential.NewInferenceSession` shares trained model weights across goroutines while isolating per-session scratch and output buffers.
 
-The v1 scope and public API direction are documented in [docs/v1-scope-and-api.md](docs/v1-scope-and-api.md), and the current stable surface is reviewed in [docs/v1-api-review.md](docs/v1-api-review.md).
+**Scope & execution boundaries:** `neuralnetwork` is an embedded Go compute and `model.Sequential` training/inference library—not a dynamic tape-based autograd graph, CLI, or model server. Training executes through `model.Sequential` over `matrix.Matrix` and `data.Dataset` (including flattened `CHW` spatial and `TF` sequence rows), while `tensor` provides n-dimensional CPU compute primitives and `gpu` provides explicit Metal command scopes without automatic differentiation. Model JSON serialization persists architecture and trained parameters only (never optimizer state, schedules, callbacks, or scratch buffers).
 
-## Install
+## Install & Build Modes
 
 Requires **Go 1.27.3+** ([go.mod](go.mod)).
 
 ```sh
 go get github.com/GopherML/neuralnetwork
 ```
-
-Build modes:
 
 ```sh
 # Default build (ARM64 NEON + amd64/arm64 SIMD where supported, pure-Go fallback elsewhere)
@@ -142,13 +138,40 @@ func train() (predictions *matrix.Matrix, err error) {
 }
 ```
 
+## Package & Documentation Map
+
+### Subpackages
+
+| Import Path | Role & Key Surface |
+| :--- | :--- |
+| `.../model` | `Sequential` network execution, `Fit` / `FitWithViews` / `FitWithLengths`, `NewInferenceSession`, `NewEarlyStopping`, and v1 JSON `Save` / `LoadSequential` |
+| `.../matrix` | 2D row-major `float32` `Matrix` used across `Sequential`, `data`, `layer`, `loss`, and `metric` (including flattened `CHW` images and `TF` sequences) |
+| `.../tensor` | N-dimensional `float32` / `int64` CPU `Tensor` runtime (`New`, `FromFloat32`, `FromInt64`) and NEON/SIMD compute kernels (`MatMul`, `MatMulInto`, `Gemm`, `Conv2D`, `Conv2DInto`, `Softmax`, `Transpose`, reductions) |
+| `.../data` | `Dataset`, `LoadCSV`, `SequenceLengths`, `SequenceDataset`, batching, deterministic train/test splitting, and zero-copy `WithView` / `ViewBatches` |
+| `.../layer` | `Dense`, `Activation`, `Dropout`, `BatchNormalization`, `Conv2D`, 2D max/average/adaptive pooling, `BatchNormalization2D`, `Flatten`, `SimpleRNN`, `LastStep`, `GatherLastValid` |
+| `.../optimizer` | Optimizers (`NewAdam`, SGD), LR schedules (`NewConstantLearningRate`, `NewStepDecay`, `NewExponentialDecay`), `NewRegularized` (`NewL1`, `NewL2WeightDecay`), `NewGradientClipping` |
+| `.../activation` | Elementwise activations (`Tanh`, `Sigmoid`, ReLU, Softmax) and `NewSegmentedSoftmax` for multi-head outputs |
+| `.../loss` | Training losses (`BinaryCrossEntropy`, categorical cross entropy, regression) and `NewSegmentedCategoricalCrossEntropy` |
+| `.../metric` | Reporting-only evaluation metrics for regression, binary/categorical classification, and confusion matrices |
+| `.../gpu` | Experimental `-tags=metal` explicit Apple Silicon tensor allocation (`Float32`, `Float16`, `BFloat16`, `Q8_0`, `Q4_0`, `Q4_1`), transfers, and coalesced `gpu.Scope` kernels |
+
+### Design & Contract Guides
+
+- **Coding agents & conventions**: [AGENTS.md](AGENTS.md) (repository instructions for coding agents) and [STYLEGUIDE.md](STYLEGUIDE.md) (coding conventions for contributors and agents).
+- **Scope & API stability**: [docs/v1-scope-and-api.md](docs/v1-scope-and-api.md) (v1 scope and public direction) and [docs/v1-api-review.md](docs/v1-api-review.md) (stable surface review).
+- **Data & views**: [docs/data.md](docs/data.md) (CSV loading, batching, train/test split, copy ownership, aligned sequence-data contracts, zero-copy view lifetimes).
+- **CNNs & pooling**: [docs/cnn.md](docs/cnn.md) (`CHW` layout formulas, training, serialization, limitations) and [docs/average-pooling.md](docs/average-pooling.md) (exact edge and bin behavior).
+- **RNNs & clipping**: [docs/rnn.md](docs/rnn.md) (`TF` layout, recurrence formulas, fixed-length vs. padded `GatherLastValid`, statelessness) and [docs/gradient-clipping-design.md](docs/gradient-clipping-design.md) (clipping arithmetic, wrapper composition, observation lifecycle).
+- **Metrics & testing**: [docs/metrics.md](docs/metrics.md) (thresholds, one-hot target rules, confusion-matrix orientation) and [docs/testing.md](docs/testing.md) (testing policy, floating-point helpers, v1 numeric type decision).
+- **SIMD & Metal GPU**: [docs/simd.md](docs/simd.md) (hybrid CPU dispatch), [docs/metal.md](docs/metal.md) (Metal coherence, sync, fallback, troubleshooting), [docs/gpu-attention.md](docs/gpu-attention.md) (RMSNorm, RoPE, GQA, resident KV cache), and [docs/gpu-output-projection.md](docs/gpu-output-projection.md) (shared embedding/output weights and `GatherRows`).
+
 ## Architecture & Backend Matrix
 
 | Backend | Build Mode | Target | Precision / Capabilities |
 | :--- | :--- | :--- | :--- |
 | **Portable purego** | `CGO_ENABLED=0 -tags=purego` | Any Go OS/Arch | `float32` / `int64` `tensor` & `matrix` runtime; dense, CNN, and RNN `Sequential` training & inference; zero-CGo portable reference kernels |
 | **CPU NEON (ARM64)** | Default (`arm64`, cgo enabled or `CGO_ENABLED=0`) | `darwin/arm64`, `linux/arm64` (`GOARM64=v8.0+`) | ARMv8.0 NEON `4×16` register-blocked FMA `MatMul` & `1×1` `Conv2D`, stack-packed cache tiling, multi-core work-stealing, plus `simd/f32` dot & elementwise kernels (`amd64` uses `simd/f32` + Go fallbacks) |
-| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 -tags=metal` | `darwin/arm64` (Apple Silicon) | Resident dense ANN `Sequential` (`Predict`/`Backward`/`TrainBatch`/`Fit`); `gpu.Scope` with encoder coalescing, `simdgroup_float8x8` tiled GEMM/Conv2D, causal attention & KV cache; `Float32`, `Float16`, `BFloat16`, `Q8_0`, `Q4_0`, `Q4_1` weights (FP32 accumulation) |
+| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 -tags=metal` | `darwin/arm64` (Apple Silicon) | Tier 1: Resident dense ANN `Sequential` (`Predict`/`Backward`/`TrainBatch`/`Fit`); Tier 2: Explicit `gpu.Scope` with encoder coalescing, `simdgroup_float8x8` tiled GEMM/Conv2D, causal attention & KV cache, and `Float32`/`Float16`/`BFloat16`/`Q8_0`/`Q4_0`/`Q4_1` weights (FP32 accumulation) |
 
 ## Apple Silicon Benchmarks
 
@@ -166,11 +189,41 @@ Verified measurements captured on **Apple M3** (`darwin/arm64`) from the reposit
 
 Additional subsystem logs: [Benchmarks_cnn.md](Benchmarks_cnn.md), [Benchmarks_rnn.md](Benchmarks_rnn.md), [Benchmarks_allocations.md](Benchmarks_allocations.md), [Benchmarks_matrix_adapters.md](Benchmarks_matrix_adapters.md), [Benchmarks_data_views.md](Benchmarks_data_views.md), and [Benchmarks_v1.md](Benchmarks_v1.md).
 
-## Concurrent inference
+## Core Runtime Contracts
 
-`Sequential.NewInferenceSession` creates evaluation-only runtime state while
-sharing trained parameters. A session is single-goroutine, but separate
-sessions can predict concurrently without sharing outputs or layer scratch:
+### N-Dimensional Tensor Compute (`tensor`)
+
+While `model.Sequential` trains over 2D `matrix.Matrix` batches, the `tensor` package provides owned, contiguous row-major `tensor.Float32` and `tensor.Int64` n-dimensional storage (`[]int64` shapes, including rank-0 scalars) and preallocated `*Into` execution kernels for inference runtimes and graph compilers:
+
+```go
+left, err := tensor.FromFloat32([]int64{2, 3}, []float32{1, 2, 3, 4, 5, 6})
+if err != nil {
+	return err
+}
+
+right, err := tensor.FromFloat32([]int64{3, 2}, []float32{7, 8, 9, 1, 2, 3})
+if err != nil {
+	return err
+}
+
+dst, err := tensor.New(tensor.Float32, []int64{2, 2})
+if err != nil {
+	return err
+}
+
+if err := tensor.MatMulInto(left, right, dst); err != nil {
+	return err
+}
+
+values, err := dst.Float32Values()
+```
+
+- **Ownership & zero-value traps**: A zero-value `tensor.DataType` (`tensor.Invalid`) is rejected; explicitly specify `tensor.Float32` or `tensor.Int64` (or construct via `tensor.FromFloat32` / `tensor.FromInt64`). Shape and value accessors (`Shape`, `Float32Values`, `Int64Values`) always return defensive copies.
+- **Disjoint destination safety**: `*Into` kernels (`MatMulInto`, `Conv2DInto`, `ConcatInto`) require a preallocated, disjoint destination tensor and leave `destination` unchanged if validation fails.
+
+### Concurrent Inference
+
+`Sequential.NewInferenceSession` creates evaluation-only runtime state while sharing trained parameters. A session is single-goroutine, while separate sessions can predict concurrently without sharing outputs or layer scratch:
 
 ```go
 session, err := network.NewInferenceSession()
@@ -182,33 +235,15 @@ defer session.Close()
 predictions, err := session.Predict(inputs)
 ```
 
-`Predict` returns session-owned output that is reused by that session's next
-prediction. Use `PredictInto` with a caller-owned destination when results must
-be retained. While any session is active, model execution, training, and layer
-addition return `model.ErrInferenceSessionsActive`. Callers must likewise not
-mutate layer or parameter handles directly until all sessions close. Closing is
-idempotent; it releases the session's runtime references without affecting
-other sessions.
+- **Output lifetime**: `Predict` returns session-owned output that is reused on that session's next prediction. Use `PredictInto` with a caller-owned destination when results must be retained.
+- **Mutation lock**: While any session is active, model execution, training, and layer addition return `model.ErrInferenceSessionsActive`. Callers must likewise not mutate layer or parameter handles directly until all sessions close.
+- **Teardown**: `Close` is idempotent and releases the session's runtime references without affecting other sessions.
 
-## Data
+### Data Ownership, Sequences & Zero-Copy Views
 
-Use `data.NewDataset` for in-memory supervised data and `data.LoadCSV` with
-`data.CSVConfig` for simple CSV input. Datasets, batches, and split results own
-copies of their matrices so callers can mutate source data without changing
-stored samples. Batching and splitting preserve order when the random source is
-nil and shuffle deterministically when callers provide a seeded `*rand.Rand`.
-
-For padded sequence rows, `data.NewSequenceLengths` validates one positive
-logical length per row and `data.NewSequenceDataset` keeps inputs, targets, and
-lengths aligned through batching, shuffling, and splitting.
-
-Large read-only boards can opt into scoped, zero-copy ordered access and
-evaluation with `Dataset.WithView`, `ViewBatches`, and
-`Sequential.FitWithViews`. The aligned equivalents keep sequence inputs,
-targets, and lengths together through `SequenceDatasetView` and
-`FitWithLengthViews`. Safe constructors, accessors, `Batches`, `Split`, `Fit`,
-and `FitWithLengths` continue to copy by default. Shuffled view fitting
-requires the explicit `data.ViewOrCopy` fallback:
+- **Copy-by-default safety**: `data.NewDataset` (in-memory supervised data) and `data.LoadCSV` with `data.CSVConfig` own copies of their matrices—as do `Batches`, `Split`, `Fit`, and `FitWithLengths`—so callers can mutate source slices or matrices safely. Batching and splitting preserve order when `*rand.Rand` is `nil` and shuffle deterministically when seeded.
+- **Padded sequences**: `data.NewSequenceLengths` validates one positive logical length per row, and `data.NewSequenceDataset` keeps inputs, targets, and lengths aligned across batching, shuffling, and splitting.
+- **Zero-copy views**: Large read-only datasets can opt into scoped, zero-copy ordered access via `Dataset.WithView`, `ViewBatches`, and `Sequential.FitWithViews` (or `SequenceDatasetView` and `FitWithLengthViews` for aligned sequences). Shuffled view fitting requires the explicit `data.ViewOrCopy` fallback policy:
 
 ```go
 history, err := network.FitWithViews(trainingData, model.ViewFitConfig{
@@ -217,75 +252,25 @@ history, err := network.FitWithViews(trainingData, model.ViewFitConfig{
 })
 ```
 
-See [docs/data.md](docs/data.md) for CSV, batching, train/test split, ownership,
-aligned sequence-data contracts, view lifetimes, and performance guidance.
+See [docs/data.md](docs/data.md) for ownership, view lifetimes, and performance guidance.
 
-## Convolutional Networks
+### Layers, Spatial CNNs & Temporal RNNs
 
-The CNN path represents each image as one flattened matrix row in
-channels-first `CHW` order. It composes `Conv2D`, existing activation layers,
-`MaxPool2D`, fixed or adaptive average pooling, `Flatten`, and `Dense` through
-the unchanged `model.Sequential` and `data.Dataset` APIs.
+All architectures compose through `model.Sequential` and `data.Dataset` over 2D `matrix.Matrix` batches:
 
-See the [CNN guide](docs/cnn.md) for layout formulas, construction, training,
-serialization, ownership, determinism, and current limitations. The runnable
-[minimal CNN example](examples/cnn/main.go) trains a deterministic classifier
-on synthetic horizontal and vertical line images without external downloads.
+- **Dense & feature regularization**: `Dense`, `Activation`, `Dropout` (inverted dropout; requires a caller-owned `*rand.Rand` for deterministic masks and follows train/eval mode), and `BatchNormalization` / `BatchNormalizationWithConfig` (trainable gamma/beta plus running eval stats per flattened feature).
+- **Convolutional networks (`CHW` rows)**: Represents each image as one flattened matrix row in channels-first `CHW` order. Composes `Conv2D`, activations, `MaxPool2D`, fixed `AveragePool2D` (emits complete windows only), `AdaptiveAveragePool2D` (explicit output dimensions; `1x1` yields global average pooling—see [docs/average-pooling.md](docs/average-pooling.md)), `BatchNormalization2D` (aggregates each NCHW channel across batch and spatial positions while preserving spatial shape), `Flatten`, and `Dense`. Explicit geometry is validated by `NewSpatialShape`, `NewConv2DConfig`, `NewMaxPool2DConfig`, `NewAveragePool2DConfig`, and `NewAdaptiveAveragePool2DConfig`. See [docs/cnn.md](docs/cnn.md).
+- **Recurrent networks (`TF` rows)**: Represents each physical sequence as one flattened matrix row in time-major `TF` order, validated by `NewSequenceShape` and `NewSimpleRNNConfig`. Stateless, fixed-tanh `SimpleRNN` emits every hidden step; `LastStep` selects the physical final hidden vector for fixed-length inputs; `GatherLastValid` selects each row's positive logical length via explicit length-aware model and dataset APIs. See [docs/rnn.md](docs/rnn.md).
 
-## Recurrent Networks
+### Training Controls, Regularization & Gradient Clipping
 
-The RNN path represents each physical sequence as one flattened matrix row in
-time-major `TF` order. A stateless, fixed-tanh `SimpleRNN` returns every hidden
-step. `LastStep` selects the physical final hidden vector for fixed-length
-callers. For padded rows, `GatherLastValid` selects each positive logical
-length's final valid hidden vector through explicit length-aware model and
-dataset APIs.
+`model.Sequential.Fit` is configured via `model.FitConfig`, supporting validation data, an optional `model.AccuracyFunc`, epoch callbacks (`model.FitCallback`), early stopping (`model.NewEarlyStopping`), and optimizer learning-rate schedules (`optimizer.NewConstantLearningRate`, `NewStepDecay`, `NewExponentialDecay`).
 
-See the [RNN guide](docs/rnn.md) for layout and recurrence formulas,
-fixed-length and padded construction, training, migration, serialization,
-ownership, determinism, statelessness, and current limitations. The runnable
-[fixed-length RNN example](examples/rnn/main.go) and
-[explicit-length RNN example](examples/rnn_lengths/main.go) train deterministic
-temporal-order classifiers without external downloads.
+Regularization and gradient clipping compose as optimizer wrappers:
 
-## Training Controls
-
-`model.Sequential.Fit` is configured with `model.FitConfig`. In addition to the
-optimizer and loss, `FitConfig` supports validation data, an optional
-`model.AccuracyFunc`, epoch callbacks through `model.FitCallback`, early
-stopping through `model.NewEarlyStopping`, and optimizer learning-rate schedules.
-
-Learning-rate schedules live in `optimizer`: use
-`optimizer.NewConstantLearningRate`, `optimizer.NewStepDecay`, or
-`optimizer.NewExponentialDecay` and pass the schedule to `FitConfig`.
-
-Regularization wraps an existing optimizer with `optimizer.NewRegularized`.
-Built-in regularizers include `optimizer.NewL1` and
-`optimizer.NewL2WeightDecay`.
-
-Gradient clipping is also an optimizer wrapper. A zero field disables that
-control, while at least one positive finite limit is required:
-
-```go
-// Choose one configuration.
-config := optimizer.GradientClippingConfig{MaxValue: 1} // value only
-// config := optimizer.GradientClippingConfig{MaxNorm: 5} // norm only
-// config := optimizer.GradientClippingConfig{MaxValue: 1, MaxNorm: 5} // combined
-
-base, err := optimizer.NewAdam(0.001)
-if err != nil {
-	return err
-}
-
-optimizerRule, err := optimizer.NewGradientClipping(base, config)
-if err != nil {
-	return err
-}
-```
-
-When both controls are enabled, value clipping runs before one global norm is
-computed across the complete ordered parameter set. To bound the combined
-data and regularization gradient, use `Regularized` as the outer wrapper:
+- **Regularization**: Wrap an optimizer with `optimizer.NewRegularized` using `optimizer.NewL1` or `optimizer.NewL2WeightDecay`.
+- **Gradient clipping**: Wrap an optimizer with `optimizer.NewGradientClipping(base, config)`. A zero field disables that control; at least one positive finite limit (`MaxValue` or `MaxNorm`) is required. When both are active, value clipping runs before a single global norm is computed across the complete ordered parameter set.
+- **Recommended wrapper order**: To bound the combined data and regularization gradient, place `Regularized` on the outside and `GradientClipping` on the inside:
 
 ```go
 base, err := optimizer.NewAdam(0.001)
@@ -295,7 +280,10 @@ if err != nil {
 
 clipping, err := optimizer.NewGradientClipping(
 	base,
-	optimizer.GradientClippingConfig{MaxNorm: 5},
+	optimizer.GradientClippingConfig{
+		MaxValue: 1, // optional: 0 disables value clipping
+		MaxNorm:  5, // optional: 0 disables norm clipping
+	},
 )
 if err != nil {
 	return err
@@ -312,203 +300,57 @@ if err != nil {
 }
 ```
 
-Pass `optimizerRule` to `TrainBatch`, `Fit`,
-`TrainBatchWithLengths`, or `FitWithLengths`. Learning-rate schedules reach
-the base optimizer through the wrapper. `Observation` reports whether the
-most recent completed clipping phase clamped a value, its pre-scale global
-norm and scale, and whether the base update completed. Non-finite gradients
-return an error before clipping mutation or base invocation.
+Pass `optimizerRule` to `TrainBatch`, `Fit`, `TrainBatchWithLengths`, or `FitWithLengths`. Learning-rate schedules reach the base optimizer through wrappers. `Observation` reports whether the latest completed clipping phase clamped a value, its pre-scale global norm and scale, and whether the base update completed. Non-finite gradients return an error before clipping mutation or base invocation. Under Metal execution, wrapping SGD in gradient clipping falls back to the correctness-first CPU update path, whereas unwrapped plain SGD retains its resident Metal update path. See [docs/gradient-clipping-design.md](docs/gradient-clipping-design.md).
 
-Clipping configuration, scratch, observations, and optimizer state are not
-serialized with a model; reconstruct the optimizer stack after loading. A
-clipping wrapper around SGD uses the correctness-first CPU fallback in a
-Metal execution, while direct unwrapped SGD retains its resident update path.
-See the [gradient clipping design](docs/gradient-clipping-design.md) and
-[RNN guide](docs/rnn.md) for arithmetic, lifecycle, composition, and recurrent
-training details.
+### Multi-Head Classification & Metrics
 
-## Layers
+- **Segmented multi-head outputs**: `activation.NewSegmentedSoftmax` normalizes ordered, positive-width column segments independently without crossing segment boundaries; model input column counts must equal the sum of segment widths. Pair with `loss.NewSegmentedCategoricalCrossEntropy` using per-segment one-hot targets (e.g., widths `2, 3` with target `[0, 1, 1, 0, 0]` selects class 1 in head 1 and class 0 in head 2). This performs independent categorical classification rather than multi-label binary classification; loss and gradients average across both batch rows and segments so adding heads preserves gradient scale.
+- **Metrics**: `metric` provides reporting-only regression, binary, categorical, and confusion-matrix metrics that never alter optimization. See [docs/metrics.md](docs/metrics.md).
 
-The `layer` package includes dense layers, activation layers, inverted dropout,
-per-feature batch normalization, trainable two-dimensional convolution,
-parameter-free two-dimensional max, average, and adaptive-average pooling,
-per-channel spatial batch normalization, a spatial-to-dense flatten adapter,
-a stateless `SimpleRNN`, a fixed-length sequence-to-dense `LastStep` adapter,
-and an explicit-length `GatherLastValid` adapter.
-`layer.NewSpatialShape`, `layer.NewConv2DConfig`,
-`layer.NewMaxPool2DConfig`, `layer.NewAveragePool2DConfig`, and
-`layer.NewAdaptiveAveragePool2DConfig` validate explicit channels-first spatial
-geometry;
-`layer.NewSequenceShape` and `layer.NewSimpleRNNConfig` validate explicit
-time-major sequence geometry.
-`layer.NewDropout` requires a caller-owned random source for deterministic masks
-and follows training/evaluation mode. `layer.NewBatchNormalization` and
-`layer.NewBatchNormalizationWithConfig` manage trainable gamma and beta
-parameters plus running statistics for evaluation; batch normalization remains
-per flattened feature. `layer.NewBatchNormalization2D` instead aggregates each
-NCHW channel across batch and spatial positions and preserves spatial shape.
-Fixed average pooling emits only complete windows. Adaptive average pooling
-uses explicit output dimensions, with `1x1` providing global average pooling.
-See [Average Pooling](docs/average-pooling.md) for exact edge and bin behavior.
+### Serialization
 
-## Multi-head classification
+`Sequential.Save` and `model.LoadSequential` implement the `neuralnetwork.sequential` version `1` JSON contract across `dense`, `activation`, `dropout`, `batch_normalization`, `batch_normalization2d`, `conv2d`, `max_pool2d`, `average_pool2d`, `adaptive_average_pool2d`, `flatten`, `simple_rnn`, `last_step`, and `gather_last_valid` (which stores sequence shape without invocation lengths). CNN and RNN fields are additive; older v1 ANN, CNN, and fixed-length RNN documents remain compatible, while older readers reject unrecognized additive layer types.
 
-`activation.NewSegmentedSoftmax` treats ordered column ranges as independent
-categorical heads. Each width must be positive, and model inputs must have
-exactly the sum of those widths as their column count. Forward and backward
-normalization never crosses a segment boundary.
+**Excluded state**: Serialization persists architecture and trained layer parameters only. It never stores optimizer state, wrappers, clipping observations, accumulated gradients, training history, callbacks, learning-rate schedules, forward caches, recurrent hidden histories, gathered-length snapshots, or caller `*rand.Rand` state. Reconstruct the optimizer stack after loading; loaded `Dropout` layers initialize deterministic local random sources, and recurrent/length-aware layers start with zero gradients and clean forward state.
 
-The [multi-head example](examples/multihead/main.go) predicts an animal and a
-color from one row of logits with widths `2` and `3`:
+## Metal GPU Acceleration (`-tags=metal`)
 
-```bash
-go run ./examples/multihead
-```
+On `darwin/arm64` with `CGO_ENABLED=1` and `-tags=metal`, Apple Silicon acceleration is exposed in two distinct tiers (testable via `go test -tags=metal ./...`):
 
-`loss.NewSegmentedCategoricalCrossEntropy` trains the same independent heads.
-For widths `2, 3`, a target row such as `[0, 1, 1, 0, 0]` selects the second
-class in the first head and the first class in the second head. Every segment
-must be one-hot encoded. This is independent categorical classification, not
-multi-label binary classification. Loss and gradients are averaged over both
-batch rows and segments so adding heads does not increase their scale.
+### 1. Transparent `Sequential` Resident Path
 
-## Metrics
-
-The `metric` package provides reporting-only metrics for regression, binary
-classification, categorical classification, and confusion matrices. Metrics do
-not affect optimization. Classification behavior, threshold handling, one-hot
-target expectations, and confusion-matrix orientation are documented in
-[docs/metrics.md](docs/metrics.md).
-
-## Serialization
-
-Use `Sequential.Save` and `model.LoadSequential` to persist sequential models
-with the v1 JSON contract. The format is `neuralnetwork.sequential`, version
-`1`, and supports `dense`, `activation`, `dropout`, `batch_normalization`,
-`batch_normalization2d`, `conv2d`, `max_pool2d`, `average_pool2d`,
-`adaptive_average_pool2d`, `flatten`, `simple_rnn`, `last_step`, and
-`gather_last_valid` layers. CNN and RNN layer names and fields are additive.
-The gather record stores its sequence shape but not invocation lengths.
-Existing ANN-, CNN-, and fixed-length RNN version `1` documents retain their
-encoding and compatibility. Older readers reject documents whose additive
-layer types they do not recognize.
-
-Serialization stores model structure and layer parameters. It does not store
-optimizer state, accumulated gradients, training history, callbacks,
-learning-rate schedules, forward caches, recurrent hidden histories, or
-gathered-length snapshots or original random source state. Loaded dropout
-layers use deterministic local random sources, and loaded recurrent and
-length-aware layers begin with zero gradients and fresh forward state.
-
-## Optional Metal Acceleration
-
-On Darwin with cgo, the optional `metal` build tag enables a transparent
-device-resident path when a default Metal device is available. The initial
-supported graph is:
+Without changing public constructors or method signatures, `Sequential` executes resident on the default Metal device for the initial supported graph:
 
 ```text
 matrix rows -> Dense -> ReLU -> Dense -> Softmax
 ```
 
-That graph can remain resident through `Sequential.Predict`, `Backward`,
-`TrainBatch`, and `Fit` when training uses categorical cross entropy and plain
-SGD. Public constructors and method signatures are unchanged. Small workloads,
-unsupported layers, activations, losses, or optimizers, unavailable devices,
-non-Darwin platforms, and cgo-disabled builds use the existing CPU path.
-On `amd64` and `arm64`, CPU work in a `metal` build still uses SIMD.
+This graph remains device-resident across `Predict`, `Backward`, `TrainBatch`, and `Fit` when trained with categorical cross entropy and plain unwrapped SGD. Small workloads, other layer/loss/optimizer combinations, unavailable Metal devices, non-Darwin targets, or `CGO_ENABLED=0` / `-tags=purego` builds transparently fall back to the CPU path (retaining CPU SIMD on `arm64` and `amd64` unless `-tags=purego` is set). See [docs/metal.md](docs/metal.md), [docs/simd.md](docs/simd.md), and [Benchmarks_gpu.md](Benchmarks_gpu.md).
 
-Build and test the optional path with:
+### 2. Explicit `gpu.Scope` Tensor & LLM Kernel API
 
-```sh
-go test -tags=metal ./...
-```
+The experimental [`gpu`](gpu) package provides explicit device tensor allocation (`Float32`, `Float16`, `BFloat16`, `Q8_0`, `Q4_0`, `Q4_1`), host/device transfers, and coalesced command scopes:
 
-Use `-tags=purego` to opt out of Metal and external SIMD wrappers. See the
-[Metal design](docs/metal.md) for coherence, synchronization, fallback, and
-troubleshooting details; the [SIMD design](docs/simd.md) for hybrid CPU
-selection; and [GPU benchmark evidence](Benchmarks_gpu.md) for reproducible
-end-to-end measurements.
+- **GEMM & GEMV**: `Scope.MatMul` multiplies row-major `[M,K]` and `[K,N]` tensors; `Scope.MatMulRightTranspose` consumes `[N,K]` weights (with `M=1` for single-row GEMV projection). Both write into caller-allocated `[M,N]` device tensors. See [gpu/example_test.go](gpu/example_test.go) for device selection, submission, and readback.
+- **Fused elementwise & FFN scopes**: `Scope.Add`, `Scope.Mul`, `Scope.SiLU`, and fused `Scope.SwiGLU` operate on matching shapes on one logical device, writing into distinct caller-allocated destinations that subsequent operations in the same `Scope` can consume prior to a single explicit submit and wait. Reference patterns: [gate/up example](gpu/gate_up_example_metal_test.go), [full FFN scratch example](gpu/ffn_scratch_test.go), and [concurrent session weight-sharing tests](gpu/ffn_metal_test.go).
+- **Causal attention & resident KV cache**: Composes RMSNorm, Q/K/V projections, adjacent-pair RoPE rotation, grouped-query attention, and output projection in one scope while staging and publishing resident KV-cache rows per sequence—documented in [docs/gpu-attention.md](docs/gpu-attention.md).
+- **Embeddings & tied output projections**: `Scope.GatherRows` copies selected token rows into a distinct device tensor, enabling shared resident embedding/output weights and explicit logit readback—documented in [docs/gpu-output-projection.md](docs/gpu-output-projection.md).
 
-The experimental [`gpu`](gpu) package offers explicit tensor allocation
-(`Float32`, `Float16`, `BFloat16`, `Q8_0`, `Q4_0`, `Q4_1`), transfers, and
-coalesced command scopes on macOS ARM64 with cgo and `-tags=metal`.
-`Scope.MatMul` multiplies row-major `[M,K]` and `[K,N]` tensors, and
-`Scope.MatMulRightTranspose` consumes weights stored as `[N,K]`. Both write
-to a caller-allocated `[M,N]` tensor, with `M=1` for a single-row projection.
-See the [fill example](gpu/example_test.go) for device selection, submission,
-and readback.
+## Runnable Examples
 
-`Scope.Add`, `Scope.Mul`, `Scope.SiLU`, and `Scope.SwiGLU` operate on tensors
-with identical shapes on one logical device. Each fully writes a distinct,
-caller-allocated destination. A later operation in the scope can read these
-results before a single explicit submit and wait. The
-[gate/up example](gpu/gate_up_example_metal_test.go) starts with normalized
-input and reads back only the result of `SiLU(gate) * up`. `Scope.SwiGLU` can
-perform those last two operations in one dispatch with a single destination.
-The [full FFN example](gpu/ffn_scratch_test.go) feeds that destination into
-the down projection in the same scope. The [Metal tests](gpu/ffn_metal_test.go)
-show how to reuse uploaded weights, give each session its own input, output,
-and scratch tensors, and read back only the completed down projection.
+All examples use deterministic synthetic data with zero external downloads:
 
-The [causal attention guide](docs/gpu-attention.md) composes RMSNorm, Q/K/V
-projection, adjacent-pair rotation, grouped-query attention and the output
-projection in one scope. Each caller-managed sequence can keep its KV cache
-resident and publish staged rows only after a successful step.
-
-`Scope.GatherRows` copies selected rows into a distinct device tensor. The
-[output projection guide](docs/gpu-output-projection.md) shows how embedding
-lookup and the final projection can share one resident weight and how to
-download completed logits explicitly.
-
-## Examples
-
-Run the deterministic synthetic CNN classifier with:
-
-```sh
-go run ./examples/cnn
-```
-
-Run the deterministic synthetic RNN temporal-order classifier with:
-
-```sh
-go run ./examples/rnn
-```
-
-Run the deterministic mixed-length padded RNN classifier with:
-
-```sh
-go run ./examples/rnn_lengths
-```
-
-Run the XOR smoke test with:
-
-```sh
-go run ./examples/xor
-```
-
-Run the regression example with:
-
-```sh
-go run ./examples/regression
-```
-
-Run the multiclass classification example with:
-
-```sh
-go run ./examples/multiclass
-```
-
-Run the terminal-art classifier example with:
-
-```sh
-go run ./examples/heart
-```
-
-Run the toy code-generation example with:
-
-```sh
-go run ./examples/toycode
-```
+| Command | Workload Demonstrated | Source |
+| :--- | :--- | :--- |
+| `go run ./examples/xor` | Minimal dense ANN XOR smoke test | [examples/xor/main.go](examples/xor/main.go) |
+| `go run ./examples/regression` | Continuous target regression training | [examples/regression/main.go](examples/regression/main.go) |
+| `go run ./examples/multiclass` | Single-head categorical classification | [examples/multiclass/main.go](examples/multiclass/main.go) |
+| `go run ./examples/multihead` | Multi-head `SegmentedSoftmax` (`2` + `3` class widths) | [examples/multihead/main.go](examples/multihead/main.go) |
+| `go run ./examples/cnn` | Channels-first `CHW` synthetic line-orientation CNN | [examples/cnn/main.go](examples/cnn/main.go) |
+| `go run ./examples/rnn` | Fixed-length time-major `TF` temporal-order `SimpleRNN` + `LastStep` | [examples/rnn/main.go](examples/rnn/main.go) |
+| `go run ./examples/rnn_lengths` | Variable-length padded `SimpleRNN` + `GatherLastValid` | [examples/rnn_lengths/main.go](examples/rnn_lengths/main.go) |
+| `go run ./examples/heart` | Terminal-art binary/visual pattern classifier | [examples/heart/main.go](examples/heart/main.go) |
+| `go run ./examples/toycode` | Toy code-generation sequence/classification demo | [examples/toycode/main.go](examples/toycode/main.go) |
 
 ## GopherML Ecosystem
 
@@ -529,9 +371,6 @@ CGO_ENABLED=0 go test -tags=purego ./...
 CGO_ENABLED=1 GOWORK=off METAL_DEVICE_WRAPPER_TYPE=1 go test -tags=metal ./gpu/...
 ```
 
-Testing policy, floating-point helpers, and the v1 numeric type decision are
-documented in [docs/testing.md](docs/testing.md). Data loading, batching, and
-splitting behavior is documented in [docs/data.md](docs/data.md). Classification
-metric semantics are documented in [docs/metrics.md](docs/metrics.md).
+Follow [AGENTS.md](AGENTS.md), [STYLEGUIDE.md](STYLEGUIDE.md), and [docs/testing.md](docs/testing.md) for contributor and coding-agent conventions.
 
 Licensed under the [MIT License](LICENSE).
