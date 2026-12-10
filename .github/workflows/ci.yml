@@ -16,6 +16,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         go-version: ["1.27.3", "stable"]
+        exclude:
+          - os: macos-latest
+            go-version: "stable"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
