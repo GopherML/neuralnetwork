@@ -97,6 +97,69 @@ func Test_Conv2D_BackwardValidatesInputCacheState(t *testing.T) {
 	}
 }
 
+func Test_Conv2D_BackwardValidatesNilInputCache(t *testing.T) {
+	var (
+		conv *Conv2D
+		err  error
+	)
+
+	conv = mustInternalConv2D(t)
+	if _, err = conv.Forward(mustInternalConv2DMatrix(t, 1, 4)); err != nil {
+		t.Fatalf("Forward returned error: %v", err)
+	}
+
+	conv.inputCache = nil
+	if _, err = conv.Backward(mustInternalConv2DMatrix(t, 1, 1)); err == nil {
+		t.Fatal("Backward error = nil, want nil input cache error")
+	}
+	if !strings.Contains(err.Error(), "input cache is nil") {
+		t.Fatalf("Backward error = %q, want nil input cache context", err)
+	}
+}
+
+func Test_Conv2D_ValidateRejectsInvalidMatrixValues(t *testing.T) {
+	var (
+		conv          *Conv2D
+		invalidMatrix matrix.Matrix
+		err           error
+	)
+
+	conv = mustInternalConv2D(t)
+	conv.weights = &optimizer.Parameter{}
+	if err = conv.validate(); err == nil {
+		t.Fatal("validate error = nil for empty weight parameter, want error")
+	}
+
+	err = validateConv2DMatrix("test matrix", &invalidMatrix, 1, 1)
+	if err == nil || !strings.Contains(err.Error(), "test matrix invalid") {
+		t.Fatalf("validateConv2DMatrix error = %v, want invalid matrix error", err)
+	}
+}
+
+func Test_Conv2DConfig_ValidateRejectsMismatchedOutputShape(t *testing.T) {
+	var (
+		inputShape  SpatialShape
+		outputShape SpatialShape
+		config      Conv2DConfig
+		err         error
+	)
+
+	if inputShape, err = NewSpatialShape(1, 2, 2); err != nil {
+		t.Fatalf("NewSpatialShape returned error: %v", err)
+	}
+	if config, err = NewConv2DConfig(inputShape, 1, 2, 2, 1, 1, 0, 0); err != nil {
+		t.Fatalf("NewConv2DConfig returned error: %v", err)
+	}
+	if outputShape, err = NewSpatialShape(1, 2, 1); err != nil {
+		t.Fatalf("NewSpatialShape output returned error: %v", err)
+	}
+
+	config.outputShape = outputShape
+	if err = config.validate(); err == nil || !strings.Contains(err.Error(), "output shape mismatch") {
+		t.Fatalf("config.validate error = %v, want output shape mismatch", err)
+	}
+}
+
 func mustInternalConv2D(tb testing.TB) (conv *Conv2D) {
 	var (
 		inputShape SpatialShape

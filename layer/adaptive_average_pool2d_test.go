@@ -220,6 +220,172 @@ func Test_AdaptiveAveragePool2D_ValidatesConfigurationAndCallOrder(t *testing.T)
 	}
 }
 
+func Test_AdaptiveAveragePool2D_NilReceiverAndZeroValue(t *testing.T) {
+	var (
+		nilPooling  *layer.AdaptiveAveragePool2D
+		zeroPooling layer.AdaptiveAveragePool2D
+		err         error
+	)
+
+	if nilPooling.Config() != (layer.AdaptiveAveragePool2DConfig{}) {
+		t.Fatal("Config returned value for nil receiver")
+	}
+	if nilPooling.InputShape() != (layer.SpatialShape{}) {
+		t.Fatal("InputShape returned value for nil receiver")
+	}
+	if nilPooling.OutputShape() != (layer.SpatialShape{}) {
+		t.Fatal("OutputShape returned value for nil receiver")
+	}
+	if _, err = nilPooling.Forward(mustMatrix(t, 1, 1, []float32{1})); err == nil || !strings.Contains(err.Error(), "layer is nil") {
+		t.Fatalf("nil Forward error = %v, want nil layer error", err)
+	}
+	if _, err = nilPooling.Backward(mustMatrix(t, 1, 1, []float32{1})); err == nil || !strings.Contains(err.Error(), "layer is nil") {
+		t.Fatalf("nil Backward error = %v, want nil layer error", err)
+	}
+	if _, err = zeroPooling.Forward(mustMatrix(t, 1, 1, []float32{1})); err == nil || !strings.Contains(err.Error(), "configuration invalid") {
+		t.Fatalf("zero Forward error = %v, want configuration error", err)
+	}
+	if _, err = zeroPooling.Backward(mustMatrix(t, 1, 1, []float32{1})); err == nil || !strings.Contains(err.Error(), "configuration invalid") {
+		t.Fatalf("zero Backward error = %v, want configuration error", err)
+	}
+}
+
+func Test_AdaptiveAveragePool2D_ValidatesInputAndOutputGradient(t *testing.T) {
+	type testcase struct {
+		name      string
+		forward   bool
+		operand   *matrix.Matrix
+		wantError string
+	}
+
+	var (
+		pooling       *layer.AdaptiveAveragePool2D
+		invalidMatrix matrix.Matrix
+		err           error
+	)
+
+	if pooling, err = layer.NewAdaptiveAveragePool2D(mustAdaptiveAveragePool2DConfig(t, 1, 2, 2, 1, 2)); err != nil {
+		t.Fatalf("NewAdaptiveAveragePool2D returned error: %v", err)
+	}
+	if _, err = pooling.Forward(mustMatrix(t, 2, 4, make([]float32, 8))); err != nil {
+		t.Fatalf("Forward returned error: %v", err)
+	}
+
+	tests := []testcase{
+		{
+			name:      "nil input",
+			forward:   true,
+			operand:   nil,
+			wantError: "input is nil",
+		},
+		{
+			name:      "invalid input",
+			forward:   true,
+			operand:   &invalidMatrix,
+			wantError: "input invalid",
+		},
+		{
+			name:      "nil output gradient",
+			forward:   false,
+			operand:   nil,
+			wantError: "output gradient is nil",
+		},
+		{
+			name:      "invalid output gradient",
+			forward:   false,
+			operand:   &invalidMatrix,
+			wantError: "output gradient invalid",
+		},
+		{
+			name:      "row mismatch output gradient",
+			forward:   false,
+			operand:   mustMatrix(t, 1, 2, []float32{1, 2}),
+			wantError: "got 1x2, want 2x2",
+		},
+		{
+			name:      "column mismatch output gradient",
+			forward:   false,
+			operand:   mustMatrix(t, 2, 3, make([]float32, 6)),
+			wantError: "got 2x3, want 2x2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var result *matrix.Matrix
+
+			if tt.forward {
+				result, err = pooling.Forward(tt.operand)
+			} else {
+				result, err = pooling.Backward(tt.operand)
+			}
+			if err == nil {
+				t.Fatal("error = nil, want validation error")
+			}
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error = %q, want substring %q", err, tt.wantError)
+			}
+			if result != nil {
+				t.Fatal("returned non-nil matrix on error")
+			}
+		})
+	}
+}
+
+func Test_AdaptiveAveragePool2D_DoesNotAliasLiveOperands(t *testing.T) {
+	var (
+		pooling             *layer.AdaptiveAveragePool2D
+		input               *matrix.Matrix
+		firstOutput         *matrix.Matrix
+		secondOutput        *matrix.Matrix
+		firstInputGradient  *matrix.Matrix
+		secondInputGradient *matrix.Matrix
+		err                 error
+	)
+
+	if pooling, err = layer.NewAdaptiveAveragePool2D(mustAdaptiveAveragePool2DConfig(t, 1, 2, 2, 2, 2)); err != nil {
+		t.Fatalf("NewAdaptiveAveragePool2D returned error: %v", err)
+	}
+	input = mustMatrix(t, 1, 4, []float32{1, 2, 3, 4})
+	if firstOutput, err = pooling.Forward(input); err != nil {
+		t.Fatalf("first Forward returned error: %v", err)
+	}
+	if secondOutput, err = pooling.Forward(firstOutput); err != nil {
+		t.Fatalf("aliased Forward returned error: %v", err)
+	}
+	if secondOutput == firstOutput {
+		t.Fatal("Forward output aliases its live input")
+	}
+	requireMatrixValues(t, secondOutput, []float32{1, 2, 3, 4})
+
+	if firstInputGradient, err = pooling.Backward(mustMatrix(t, 1, 4, []float32{5, 6, 7, 8})); err != nil {
+		t.Fatalf("first Backward returned error: %v", err)
+	}
+	if secondInputGradient, err = pooling.Backward(firstInputGradient); err != nil {
+		t.Fatalf("aliased Backward returned error: %v", err)
+	}
+	if secondInputGradient == firstInputGradient {
+		t.Fatal("Backward input gradient aliases its live output gradient")
+	}
+	requireMatrixValues(t, secondInputGradient, []float32{5, 6, 7, 8})
+}
+
+func Test_NewAdaptiveAveragePool2DConfig_RejectsOverflowingOutputShape(t *testing.T) {
+	var (
+		inputShape layer.SpatialShape
+		maxInt     int
+		err        error
+	)
+
+	if inputShape, err = layer.NewSpatialShape(2, 2, 2); err != nil {
+		t.Fatalf("NewSpatialShape returned error: %v", err)
+	}
+	maxInt = int(^uint(0) >> 1)
+	if _, err = layer.NewAdaptiveAveragePool2DConfig(inputShape, maxInt, 1); err == nil || !strings.Contains(err.Error(), "output shape invalid") {
+		t.Fatalf("NewAdaptiveAveragePool2DConfig error = %v, want output shape overflow", err)
+	}
+}
+
 func mustAdaptiveAveragePool2DConfig(
 	tb testing.TB,
 	inputChannels, inputHeight, inputWidth int,

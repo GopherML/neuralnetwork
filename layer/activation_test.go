@@ -2,6 +2,7 @@ package layer_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/GopherML/neuralnetwork/activation"
@@ -245,4 +246,115 @@ func Test_ActivationLayer_FailedForwardPreservesInputCache(t *testing.T) {
 		t.Fatalf("Backward after failed Forward returned error: %v", err)
 	}
 	requireMatrixValues(t, inputGradient, []float32{10, 21})
+}
+
+func Test_ActivationLayer_ValidatesReceiverAndOperands(t *testing.T) {
+	type testcase struct {
+		name      string
+		build     func(*testing.T) *layer.Activation
+		forward   bool
+		operand   *matrix.Matrix
+		wantError string
+	}
+
+	var (
+		validReLU     *layer.Activation
+		validFallback *layer.Activation
+		zeroLayer     layer.Activation
+		invalidMatrix matrix.Matrix
+		err           error
+	)
+
+	validReLU, err = layer.NewActivation(activation.ReLU{})
+	if err != nil {
+		t.Fatalf("NewActivation(ReLU) returned error: %v", err)
+	}
+	if _, err = validReLU.Forward(mustMatrix(t, 1, 2, []float32{1, 2})); err != nil {
+		t.Fatalf("ReLU Forward returned error: %v", err)
+	}
+
+	validFallback, err = layer.NewActivation(&fallbackActivation{})
+	if err != nil {
+		t.Fatalf("NewActivation(fallback) returned error: %v", err)
+	}
+	if _, err = validFallback.Forward(mustMatrix(t, 1, 2, []float32{1, 2})); err != nil {
+		t.Fatalf("fallback Forward returned error: %v", err)
+	}
+
+	tests := []testcase{
+		{
+			name:      "zero receiver forward",
+			build:     func(*testing.T) *layer.Activation { return &zeroLayer },
+			forward:   true,
+			operand:   mustMatrix(t, 1, 2, []float32{1, 2}),
+			wantError: "activation function is nil",
+		},
+		{
+			name:      "zero receiver backward",
+			build:     func(*testing.T) *layer.Activation { return &zeroLayer },
+			forward:   false,
+			operand:   mustMatrix(t, 1, 2, []float32{1, 2}),
+			wantError: "activation function is nil",
+		},
+		{
+			name:      "nil input",
+			build:     func(*testing.T) *layer.Activation { return validReLU },
+			forward:   true,
+			operand:   nil,
+			wantError: "activation input is nil",
+		},
+		{
+			name:      "invalid input",
+			build:     func(*testing.T) *layer.Activation { return validReLU },
+			forward:   true,
+			operand:   &invalidMatrix,
+			wantError: "activation input invalid",
+		},
+		{
+			name:      "nil output gradient",
+			build:     func(*testing.T) *layer.Activation { return validReLU },
+			forward:   false,
+			operand:   nil,
+			wantError: "activation output gradient is nil",
+		},
+		{
+			name:      "invalid output gradient",
+			build:     func(*testing.T) *layer.Activation { return validReLU },
+			forward:   false,
+			operand:   &invalidMatrix,
+			wantError: "activation output gradient invalid",
+		},
+		{
+			name:      "fallback nil output gradient",
+			build:     func(*testing.T) *layer.Activation { return validFallback },
+			forward:   false,
+			operand:   nil,
+			wantError: "activation output gradient is nil",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				act    *layer.Activation
+				result *matrix.Matrix
+			)
+
+			act = tt.build(t)
+			if tt.forward {
+				result, err = act.Forward(tt.operand)
+			} else {
+				result, err = act.Backward(tt.operand)
+			}
+			if err == nil {
+				t.Fatal("error = nil, want validation error")
+			}
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error = %q, want substring %q", err, tt.wantError)
+			}
+			if result != nil {
+				t.Fatal("returned non-nil matrix on error")
+			}
+		})
+	}
 }

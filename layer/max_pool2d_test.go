@@ -339,6 +339,15 @@ func Test_MaxPool2D_ValidatesForwardAndBackwardShapes(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "got 2x1, want 2x2") {
 		t.Fatalf("Backward error = %q, want diagnostic column shape", err)
 	}
+
+	var invalidMatrix matrix.Matrix
+	if _, err = pool.Forward(&invalidMatrix); err == nil || !strings.Contains(err.Error(), "input invalid") {
+		t.Fatalf("invalid Forward error = %v, want input invalid error", err)
+	}
+
+	if _, err = pool.Backward(&invalidMatrix); err == nil || !strings.Contains(err.Error(), "output gradient invalid") {
+		t.Fatalf("invalid Backward error = %v, want output gradient invalid error", err)
+	}
 }
 
 func Test_MaxPool2D_BackwardUsesForwardArgmaxAfterInputMutation(t *testing.T) {

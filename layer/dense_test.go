@@ -1,6 +1,7 @@
 package layer_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -173,6 +174,15 @@ func Test_NewDense_ValidatesConfig(t *testing.T) {
 			initializer: func(inputSize, outputSize int) (weights *matrix.Matrix, err error) {
 				weights, err = matrix.New(1, outputSize)
 				return weights, err
+			},
+		},
+		{
+			name:       "initializer error",
+			inputSize:  2,
+			outputSize: 3,
+			initializer: func(inputSize, outputSize int) (weights *matrix.Matrix, err error) {
+				err = errors.New("initializer failed")
+				return nil, err
 			},
 		},
 	}
@@ -478,4 +488,141 @@ func requireMatrixValues(tb testing.TB, got *matrix.Matrix, want []float32) {
 	}
 
 	testutil.RequireSliceAlmostEqual(tb, values, want, epsilon)
+}
+
+func Test_Dense_ValidatesReceiverAndOperands(t *testing.T) {
+	type testcase struct {
+		name      string
+		build     func(*testing.T) *layer.Dense
+		action    func(*layer.Dense) error
+		wantError string
+	}
+
+	var (
+		beforeForward *layer.Dense
+		afterForward  *layer.Dense
+		nilDense      *layer.Dense
+		zeroDense     layer.Dense
+		invalidMatrix matrix.Matrix
+		err           error
+	)
+
+	beforeForward = mustDense(t, 2, 3, make([]float32, 6), make([]float32, 3))
+	afterForward = mustDense(t, 2, 3, make([]float32, 6), make([]float32, 3))
+	if _, err = afterForward.Forward(mustMatrix(t, 2, 2, []float32{1, 2, 3, 4})); err != nil {
+		t.Fatalf("Forward returned error: %v", err)
+	}
+
+	tests := []testcase{
+		{
+			name:  "nil receiver forward",
+			build: func(*testing.T) *layer.Dense { return nilDense },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Forward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "dense layer is nil",
+		},
+		{
+			name:  "nil receiver backward",
+			build: func(*testing.T) *layer.Dense { return nilDense },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Backward(mustMatrix(t, 1, 3, []float32{1, 2, 3}))
+				return callErr
+			},
+			wantError: "dense layer is nil",
+		},
+		{
+			name:      "nil receiver reset gradients",
+			build:     func(*testing.T) *layer.Dense { return nilDense },
+			action:    func(d *layer.Dense) error { return d.ResetGradients() },
+			wantError: "dense layer is nil",
+		},
+		{
+			name:  "zero receiver forward",
+			build: func(*testing.T) *layer.Dense { return &zeroDense },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Forward(mustMatrix(t, 1, 2, []float32{1, 2}))
+				return callErr
+			},
+			wantError: "input size must be positive",
+		},
+		{
+			name:  "nil input",
+			build: func(*testing.T) *layer.Dense { return afterForward },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Forward(nil)
+				return callErr
+			},
+			wantError: "dense input is nil",
+		},
+		{
+			name:  "invalid input",
+			build: func(*testing.T) *layer.Dense { return afterForward },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Forward(&invalidMatrix)
+				return callErr
+			},
+			wantError: "dense input invalid",
+		},
+		{
+			name:  "backward before forward",
+			build: func(*testing.T) *layer.Dense { return beforeForward },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Backward(mustMatrix(t, 1, 3, []float32{1, 2, 3}))
+				return callErr
+			},
+			wantError: "backward called before forward",
+		},
+		{
+			name:  "nil output gradient",
+			build: func(*testing.T) *layer.Dense { return afterForward },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Backward(nil)
+				return callErr
+			},
+			wantError: "dense output gradient is nil",
+		},
+		{
+			name:  "invalid output gradient",
+			build: func(*testing.T) *layer.Dense { return afterForward },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Backward(&invalidMatrix)
+				return callErr
+			},
+			wantError: "dense output gradient invalid",
+		},
+		{
+			name:  "output gradient row mismatch",
+			build: func(*testing.T) *layer.Dense { return afterForward },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Backward(mustMatrix(t, 1, 3, []float32{1, 2, 3}))
+				return callErr
+			},
+			wantError: "got 1x3, want 2x3",
+		},
+		{
+			name:  "output gradient column mismatch",
+			build: func(*testing.T) *layer.Dense { return afterForward },
+			action: func(d *layer.Dense) error {
+				_, callErr := d.Backward(mustMatrix(t, 2, 2, []float32{1, 2, 3, 4}))
+				return callErr
+			},
+			wantError: "got 2x2, want 2x3",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var callErr error
+
+			callErr = tt.action(tt.build(t))
+			if callErr == nil {
+				t.Fatal("error = nil, want validation error")
+			}
+			if !strings.Contains(callErr.Error(), tt.wantError) {
+				t.Fatalf("error = %q, want substring %q", callErr, tt.wantError)
+			}
+		})
+	}
 }

@@ -710,3 +710,50 @@ func mustDeterministicSimpleRNN(tb testing.TB) (recurrent *layer.SimpleRNN) {
 
 	return recurrent
 }
+
+func Test_SimpleRNN_DoesNotAliasLiveOperands(t *testing.T) {
+	var (
+		config              layer.SimpleRNNConfig
+		recurrent           *layer.SimpleRNN
+		input               *matrix.Matrix
+		firstOutput         *matrix.Matrix
+		secondOutput        *matrix.Matrix
+		firstInputGradient  *matrix.Matrix
+		secondInputGradient *matrix.Matrix
+		err                 error
+	)
+
+	config, err = layer.NewSimpleRNNConfig(mustSequenceShape(t, 2, 1), 1)
+	if err != nil {
+		t.Fatalf("NewSimpleRNNConfig returned error: %v", err)
+	}
+	recurrent = mustSimpleRNN(t, config, []float32{0.5}, []float32{0.25}, []float32{0})
+	input = mustMatrix(t, 1, 2, []float32{0.4, -0.2})
+
+	firstOutput, err = recurrent.Forward(input)
+	if err != nil {
+		t.Fatalf("first Forward returned error: %v", err)
+	}
+	secondOutput, err = recurrent.Forward(firstOutput)
+	if err != nil {
+		t.Fatalf("aliased Forward returned error: %v", err)
+	}
+	if secondOutput == firstOutput {
+		t.Fatal("Forward output aliases its live input")
+	}
+
+	if _, err = recurrent.Forward(input); err != nil {
+		t.Fatalf("Forward before Backward returned error: %v", err)
+	}
+	firstInputGradient, err = recurrent.Backward(mustMatrix(t, 1, 2, []float32{0.7, -0.3}))
+	if err != nil {
+		t.Fatalf("first Backward returned error: %v", err)
+	}
+	secondInputGradient, err = recurrent.Backward(firstInputGradient)
+	if err != nil {
+		t.Fatalf("aliased Backward returned error: %v", err)
+	}
+	if secondInputGradient == firstInputGradient {
+		t.Fatal("Backward input gradient aliases its live output gradient")
+	}
+}
