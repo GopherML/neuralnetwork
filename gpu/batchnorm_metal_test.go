@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func batchNormReferenceFP64(input, scale, bias, mean, variance []float32, shape []int64, epsilon float32) (out []float64) {

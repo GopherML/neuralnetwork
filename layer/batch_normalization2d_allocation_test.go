@@ -3,8 +3,8 @@ package layer_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_BatchNormalization2D_SteadyStateAllocations(t *testing.T) {

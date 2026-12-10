@@ -2,6 +2,6 @@
 
 package matrix
 
-import "github.com/itsmontoya/neuralnetwork/internal/device"
+import "github.com/GopherML/neuralnetwork/internal/device"
 
 func recordExecutionActivity(device.ExecutionSnapshot) {}

@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // BenchmarkEqualShapeArithmetic includes tensor validation and host dispatch.

@@ -3,9 +3,9 @@ package activation_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
-	"github.com/itsmontoya/neuralnetwork/internal/testutil"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/internal/testutil"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 const (

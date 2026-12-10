@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_Arithmetic_EqualShapeMatrixBits(t *testing.T) {

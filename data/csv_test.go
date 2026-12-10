@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_LoadCSV_ReadsDatasetWithHeader(t *testing.T) {

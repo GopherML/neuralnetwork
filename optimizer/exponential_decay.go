@@ -1,6 +1,6 @@
 package optimizer
 
-import "github.com/itsmontoya/neuralnetwork/internal/f32"
+import "github.com/GopherML/neuralnetwork/internal/f32"
 
 // NewExponentialDecay constructs a schedule that decays every epoch by decayRate.
 func NewExponentialDecay(initialLearningRate, decayRate float32) (out *ExponentialDecay, err error) {

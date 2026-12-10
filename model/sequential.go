@@ -8,13 +8,13 @@ import (
 	"io"
 	"sync"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/internal/scratch"
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/loss"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/scratch"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/loss"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 // NewSequential constructs a Sequential model with training mode enabled.

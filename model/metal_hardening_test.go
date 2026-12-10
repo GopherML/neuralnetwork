@@ -8,13 +8,13 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/internal/metaltest"
-	"github.com/itsmontoya/neuralnetwork/loss"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/model"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/metaltest"
+	"github.com/GopherML/neuralnetwork/loss"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/model"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_SequentialResidentSteadyStateAllocationsAndResources(t *testing.T) {

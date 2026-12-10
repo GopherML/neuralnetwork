@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // Benchmark_Pool2DMetal measures isolated Scope.MaxPool2D and Scope.AvgPool2D

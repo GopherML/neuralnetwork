@@ -1,6 +1,6 @@
 # NN-10 Report: FP16 / BF16 Resident Weights with FP32-Accumulated Metal Projections
 
-**Task:** NN-10 (`github.com/itsmontoya/neuralnetwork`)  
+**Task:** NN-10 (`github.com/GopherML/neuralnetwork`)  
 **Base commit:** `main` (`1dc533a1143de6afc880b62b2a4a8f8e74ca89cd`)  
 **Hardware / Environment:** Apple M3 (`Mac15,13`, 10-core GPU, 24 GiB unified memory), macOS `26.5.2 (25F84)`, Darwin `25.5.0 arm64`, Go `1.27.3` (`GOWORK=off`, `CGO_ENABLED=1`)
 

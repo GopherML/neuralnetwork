@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func validateMatrixPair(leftName string, left *matrix.Matrix, rightName string, right *matrix.Matrix) (err error) {

@@ -1,6 +1,6 @@
 # NN-12 Report: Block-Quantized Weight Tensors (`Q8_0` / `Q4_0`) & FP32-Accumulated Metal GEMV/GEMM
 
-**Task:** NN-12 (`github.com/itsmontoya/neuralnetwork`)  
+**Task:** NN-12 (`github.com/GopherML/neuralnetwork`)  
 **Base commit:** `main` (`3c40a385497af418d81446a5c942e068e36515b1`)  
 **Hardware / Environment:** Apple M3 (`Mac15,13`, 10-core GPU, 24 GiB unified memory), macOS `26.5.2 (25F84)`, Darwin `25.5.0 arm64`, Go `1.27.3` (`GOWORK=off`, `CGO_ENABLED=1`)
 

@@ -3,7 +3,7 @@ package activation_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/activation"
 )
 
 func Test_Name_BuiltInActivations(t *testing.T) {

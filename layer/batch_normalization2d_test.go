@@ -4,10 +4,10 @@ import (
 	"math"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_BatchNormalization2D_ImplementsLayer(t *testing.T) {

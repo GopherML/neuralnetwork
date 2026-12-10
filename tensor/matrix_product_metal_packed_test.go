@@ -5,7 +5,7 @@ package tensor
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32product"
+	"github.com/GopherML/neuralnetwork/internal/float32product"
 )
 
 func Test_MatrixProduct_MetalPacksOnARM64(t *testing.T) {

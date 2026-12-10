@@ -8,12 +8,12 @@ import (
 	"math"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
-	"github.com/itsmontoya/neuralnetwork/internal/metaltest"
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/metric"
-	"github.com/itsmontoya/neuralnetwork/model"
+	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/internal/metaltest"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/metric"
+	"github.com/GopherML/neuralnetwork/model"
 )
 
 const metalInferenceTolerance = 2e-4

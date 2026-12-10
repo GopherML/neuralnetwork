@@ -3,8 +3,8 @@ package tensor
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // ReLUInto writes the float32 rectified input into a disjoint destination.

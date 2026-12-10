@@ -1,6 +1,6 @@
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // CategoricalMacroF1 reports macro-averaged F1 for one-hot targets.
 type CategoricalMacroF1 struct{}

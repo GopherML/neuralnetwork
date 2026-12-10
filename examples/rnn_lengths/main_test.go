@@ -5,12 +5,12 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/loss"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/metric"
-	"github.com/itsmontoya/neuralnetwork/model"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/loss"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/metric"
+	"github.com/GopherML/neuralnetwork/model"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_NewVariableLengthDatasetKeepsMixedLengthsAligned(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/f32"
 )
 
 func validateRegularizers(regularizers []Regularizer) (err error) {

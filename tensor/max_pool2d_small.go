@@ -1,6 +1,6 @@
 package tensor
 
-import "github.com/itsmontoya/neuralnetwork/internal/f32"
+import "github.com/GopherML/neuralnetwork/internal/f32"
 
 // maxPool2DSmallWindowsInto removes geometry for complete, unpadded 2x2/3x3 windows.
 // The caller validates geometry and returns early for empty output, so every

@@ -165,7 +165,7 @@ Their different iteration counts prevent comparing raw allocation totals.
 ## Identity and reproduction
 
 - Backend base: `d0e5c475b750fea5c453f2ab0437f6c3e708448f`; baseline is published
-  `github.com/itsmontoya/neuralnetwork v0.9.0`, checksum
+  `github.com/GopherML/neuralnetwork v0.9.0`, checksum
   `h1:4WNDbwFxz1AVZCVDk60KqBDRtzqFzAgNa+euNttE+2M=`.
 - ONNX: `b3e2cc8078ece856bfd8296e07f8b383458bfb63`, still pinned to v0.9.0.
 - ONNX baseline binaries select the published module with `GOWORK=off`;

@@ -1,6 +1,6 @@
 # NN-11 Report: Parallel SIMD `RMSNorm`, Tied FP16/BF16 `GatherRows`, and Optional FP16 `KVCache`
 
-**Task:** NN-11 (`github.com/itsmontoya/neuralnetwork`)  
+**Task:** NN-11 (`github.com/GopherML/neuralnetwork`)  
 **Base commit:** `main` (`0c24093b595ad74de7a0fd34ea0e484da3f0b21f`)  
 **Hardware / Environment:** Apple M3 (`Mac15,13`, 10-core GPU, 24 GiB unified memory), macOS `26.5.2 (25F84)`, Darwin `25.5.0 arm64`, Go `1.27.3` (`GOWORK=off`, `CGO_ENABLED=1`)
 

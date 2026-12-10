@@ -1,7 +1,7 @@
 // Package layer defines neural network layer contracts and implementations.
 package layer
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // Layer transforms batched inputs during forward passes and propagates output
 // gradients during backward passes.

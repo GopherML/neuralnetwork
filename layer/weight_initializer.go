@@ -3,7 +3,7 @@ package layer
 import (
 	"math/rand"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // WeightInitializer constructs a fan-in by fan-out weight matrix.

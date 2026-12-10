@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // NewParameter constructs a Parameter with copied values and a zero gradient.

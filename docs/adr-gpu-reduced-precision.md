@@ -7,7 +7,7 @@
 
 ## Context
 
-`github.com/itsmontoya/neuralnetwork/gpu` currently allocates and transfers
+`github.com/GopherML/neuralnetwork/gpu` currently allocates and transfers
 contiguous row-major FP32 (`4` bytes/element) tensors only. Profiling Llama 3.2
 1B on Apple M3 (`100 GB/s` unified memory) established that single-token (`M=1`)
 FP32 Metal decode is bandwidth-bound (`4.943 GB` of weights read per token across

@@ -1,7 +1,7 @@
 # NN-30: Rank-2 `Float32 × Float32` SIMD GEMV (`M == 1`) & `simdgroup_float8x8` Tiled GEMM (`M > 1`)
 
 **Date:** 2026-11-27  
-**Repository:** `github.com/itsmontoya/neuralnetwork`  
+**Repository:** `github.com/GopherML/neuralnetwork`  
 **Hardware:** Apple M3 (`darwin/arm64`, 8-core CPU / 10-core GPU, unified memory)  
 **Base:** `gpu-nn-29` @ `6ff23b96af10511612b38f939726e7e93b4e780b` (PR #170)  
 **Public API changes:** None  

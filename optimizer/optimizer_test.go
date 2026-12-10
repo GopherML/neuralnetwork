@@ -3,7 +3,7 @@ package optimizer_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_Optimizer_Interface(t *testing.T) {

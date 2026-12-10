@@ -3,7 +3,7 @@ package optimizer
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/f32"
 )
 
 func validateLearningRate(learningRate float32) (err error) {

@@ -7,7 +7,7 @@
 ## Context
 
 Phase 1 (`v0.11.x`) and Phase 2 (`v0.12.1`) established explicit Metal execution
-in `github.com/itsmontoya/neuralnetwork/gpu` for Llama-style decoder workloads
+in `github.com/GopherML/neuralnetwork/gpu` for Llama-style decoder workloads
 (`Float32`/`Float16`/`BFloat16`/`Q8_0`/`Q4_0` weights, rank-2 projections,
 `RMSNorm`, `GatherRows`, `RotatePairs`, `SiLU`/`SwiGLU`, `KVCache`, and
 `CausalAttention`).

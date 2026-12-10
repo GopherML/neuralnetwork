@@ -29,7 +29,7 @@ artifacts = Path(os.environ['CONV_ARTIFACTS'])
 for variant in ['before', 'after']:
     source = (onnx/'go.mod').read_text()
     if variant == 'after':
-        source += '\nreplace github.com/itsmontoya/neuralnetwork => ' + str(repo) + '\n'
+        source += '\nreplace github.com/GopherML/neuralnetwork => ' + str(repo) + '\n'
     (artifacts/f'onnx-{variant}.mod').write_text(source)
     shutil.copyfile(onnx/'go.sum', artifacts/f'onnx-{variant}.sum')
 PY
@@ -103,16 +103,16 @@ for conv_variant in before after; do
         "$conv_artifacts/cpu-$conv_variant.pprof" > "$conv_artifacts/cpu-$conv_variant.txt"
 done
 
-go test -gcflags=github.com/itsmontoya/neuralnetwork/tensor=-d=ssa/check_bce/debug=1 -c -o "$conv_artifacts/bce.test" ./tensor 2> "$conv_artifacts/bce.txt"
-go test -gcflags=github.com/itsmontoya/neuralnetwork/tensor=-m -c -o "$conv_artifacts/escape.test" ./tensor 2> "$conv_artifacts/escape.txt"
+go test -gcflags=github.com/GopherML/neuralnetwork/tensor=-d=ssa/check_bce/debug=1 -c -o "$conv_artifacts/bce.test" ./tensor 2> "$conv_artifacts/bce.txt"
+go test -gcflags=github.com/GopherML/neuralnetwork/tensor=-m -c -o "$conv_artifacts/escape.test" ./tensor 2> "$conv_artifacts/escape.txt"
 ```
 
 On this host Go 1.27.2 does not include `go tool objdump`; LLVM 19 was used:
 
 ```sh
 conv_objdump=/opt/homebrew/opt/llvm@19/bin/llvm-objdump
-"$conv_objdump" --disassemble-symbols=_github.com/itsmontoya/neuralnetwork/tensor.conv2DFourValues "$conv_artifacts/kernel-before.test"
-"$conv_objdump" --disassemble-symbols=_github.com/itsmontoya/neuralnetwork/tensor.conv2DInteriorTile.abi0 "$conv_artifacts/kernel-after.test"
+"$conv_objdump" --disassemble-symbols=_github.com/GopherML/neuralnetwork/tensor.conv2DFourValues "$conv_artifacts/kernel-before.test"
+"$conv_objdump" --disassemble-symbols=_github.com/GopherML/neuralnetwork/tensor.conv2DInteriorTile.abi0 "$conv_artifacts/kernel-after.test"
 ```
 
 To reproduce the rejected checked-Go candidate, combine the checked wrapper and

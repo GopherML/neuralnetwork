@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_Conv2D_ValidatesInternalParameterState(t *testing.T) {

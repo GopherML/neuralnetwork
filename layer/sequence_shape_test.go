@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/layer"
 )
 
 func Test_NewSequenceShape(t *testing.T) {

@@ -3,8 +3,8 @@
 package model
 
 import (
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func deviceExecutionEligible(

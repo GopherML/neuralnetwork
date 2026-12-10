@@ -1,6 +1,6 @@
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // NewBinaryPrecision constructs BinaryPrecision with the provided finite threshold.
 func NewBinaryPrecision(threshold float32) (b BinaryPrecision, err error) {

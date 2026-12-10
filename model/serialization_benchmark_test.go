@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/model"
+	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/model"
 )
 
 var benchmarkSerializedModel *model.Sequential

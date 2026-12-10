@@ -9,7 +9,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 func Test_MetalTensorSmoke(t *testing.T) {

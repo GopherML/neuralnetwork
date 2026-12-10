@@ -1,7 +1,7 @@
 # NN-29: `MTLComputeCommandEncoder` Coalescing per `Scope`
 
 **Date:** 2026-11-27  
-**Repository:** `github.com/itsmontoya/neuralnetwork`  
+**Repository:** `github.com/GopherML/neuralnetwork`  
 **Base:** `main` @ `c6e3ae1fa305f065f2fc958ee040700fa84e00a3` (`v0.16.0`)  
 **Public API changes:** None
 

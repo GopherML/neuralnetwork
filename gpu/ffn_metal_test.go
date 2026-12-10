@@ -8,7 +8,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 // Test_MetalFFN demonstrates allocating independent scratch, sharing uploaded

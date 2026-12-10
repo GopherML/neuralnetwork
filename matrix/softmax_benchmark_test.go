@@ -3,7 +3,7 @@ package matrix_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Benchmark_SoftmaxRowsInto_MediumBatch(b *testing.B) {

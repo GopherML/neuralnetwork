@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/model"
+	"github.com/GopherML/neuralnetwork/model"
 )
 
 func Benchmark_SequentialArtifactLoad(b *testing.B) {

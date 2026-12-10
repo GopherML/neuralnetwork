@@ -1,6 +1,6 @@
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // NewBinaryRecall constructs BinaryRecall with the provided finite threshold.
 func NewBinaryRecall(threshold float32) (b BinaryRecall, err error) {

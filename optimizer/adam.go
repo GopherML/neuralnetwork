@@ -3,7 +3,7 @@ package optimizer
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 const (

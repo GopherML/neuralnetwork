@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/internal/scratch"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/scratch"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 // NewSimpleRNN constructs a stateless tanh recurrent layer with zero biases.

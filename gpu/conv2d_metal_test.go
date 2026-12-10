@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func refConv2DFP64(input []float32, inShape []int64, weights []float32, wShape []int64, bias []float32, cfg Conv2DConfig) (out []float64) {

@@ -1,8 +1,8 @@
 package activation
 
 import (
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // Sigmoid applies the logistic activation.

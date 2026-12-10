@@ -3,9 +3,9 @@ package loss
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // CategoricalCrossEntropy computes cross entropy for one-hot classification targets.

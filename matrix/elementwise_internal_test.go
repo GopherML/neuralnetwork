@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32elementwise"
+	"github.com/GopherML/neuralnetwork/internal/float32elementwise"
 )
 
 const elementwiseEpsilon = 1e-5

@@ -3,8 +3,8 @@ package loss_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/loss"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/loss"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_DestinationGradient_Interface(t *testing.T) {

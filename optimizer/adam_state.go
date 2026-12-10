@@ -1,6 +1,6 @@
 package optimizer
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 type adamState struct {
 	firstMoment  *matrix.Matrix

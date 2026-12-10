@@ -1,6 +1,6 @@
 package tensor
 
-import "github.com/itsmontoya/neuralnetwork/internal/f32"
+import "github.com/GopherML/neuralnetwork/internal/f32"
 
 // MaxPool2DInto writes float32 NCHW maxima into a disjoint destination.
 // Padding is excluded; windows without input samples produce negative infinity.

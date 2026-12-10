@@ -3,7 +3,7 @@ package tensor
 import (
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/f32"
 )
 
 const (

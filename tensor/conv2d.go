@@ -6,7 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32product"
+	"github.com/GopherML/neuralnetwork/internal/float32product"
 )
 
 const (

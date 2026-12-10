@@ -3,7 +3,7 @@ package loss
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 const predictionEpsilon = 1e-7

@@ -3,7 +3,7 @@ package tensor
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32elementwise"
+	"github.com/GopherML/neuralnetwork/internal/float32elementwise"
 )
 
 // AddInto writes the broadcast float32 sum into a disjoint destination.

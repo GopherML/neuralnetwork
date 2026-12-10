@@ -1,6 +1,6 @@
 package tensor
 
-import "github.com/itsmontoya/neuralnetwork/internal/f32"
+import "github.com/GopherML/neuralnetwork/internal/f32"
 
 const (
 	reductionSum = iota

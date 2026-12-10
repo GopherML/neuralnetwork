@@ -3,7 +3,7 @@ package activation
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // Linear leaves input values unchanged.

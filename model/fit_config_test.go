@@ -4,8 +4,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/loss"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/loss"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_FitConfigValidateRejectsInvalidEarlyStopping(t *testing.T) {

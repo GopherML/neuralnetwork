@@ -3,7 +3,7 @@ package layer_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/layer"
 )
 
 var benchmarkConstructedDense *layer.Dense

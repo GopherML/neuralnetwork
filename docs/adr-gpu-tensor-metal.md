@@ -8,7 +8,7 @@ separate experimental package boundary.
 
 ## Decision
 
-Introduce `github.com/itsmontoya/neuralnetwork/gpu` as an explicit device
+Introduce `github.com/GopherML/neuralnetwork/gpu` as an explicit device
 tensor API, backed by the existing `internal/device` Metal runtime. Callers
 request the default Metal device, own device tensors, group operations in
 scopes, and choose when to transfer or wait. The first consumer is Llama.

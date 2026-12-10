@@ -1,4 +1,4 @@
-module github.com/itsmontoya/neuralnetwork
+module github.com/GopherML/neuralnetwork
 
 go 1.27.3
 

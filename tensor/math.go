@@ -1,6 +1,6 @@
 package tensor
 
-import "github.com/itsmontoya/neuralnetwork/internal/f32"
+import "github.com/GopherML/neuralnetwork/internal/f32"
 
 // ExpInto writes float32 exponentials into a disjoint, shape-matched destination.
 // Floating overflow produces infinity; all argument errors preserve destination.

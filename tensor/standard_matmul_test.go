@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func TestMatMulIntoStandardFP64(t *testing.T) {

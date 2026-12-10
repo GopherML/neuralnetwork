@@ -1,6 +1,6 @@
 package loss
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // DestinationGradient optionally writes a loss gradient into caller-owned storage.
 //

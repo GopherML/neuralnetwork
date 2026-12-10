@@ -1,6 +1,6 @@
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // CategoricalMacroPrecision reports macro-averaged precision for one-hot targets.
 type CategoricalMacroPrecision struct{}

@@ -5,7 +5,7 @@ package matrix
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 func addRowVectorInPlaceDevice(

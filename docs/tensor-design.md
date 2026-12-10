@@ -14,7 +14,7 @@ its shipped subset, numerical limits, and checks.
 
 ## Boundary and compatibility
 
-Add `github.com/itsmontoya/neuralnetwork/tensor` for concrete, contiguous,
+Add `github.com/GopherML/neuralnetwork/tensor` for concrete, contiguous,
 row-major CPU values and forward numerical kernels. Keep storage and kernels in
 one package so kernels can use private typed storage without publishing mutable
 slices or introducing a backend interface. Use one file per primary type and

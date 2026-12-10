@@ -1,6 +1,6 @@
 package activation
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // DestinationActivation writes activation results into caller-owned matrices.
 // Destinations must match the input shape and are fully overwritten on success.

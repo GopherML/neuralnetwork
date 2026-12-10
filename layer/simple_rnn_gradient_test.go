@@ -3,9 +3,9 @@ package layer_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/testutil"
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/testutil"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 const (

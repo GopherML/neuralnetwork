@@ -1,6 +1,6 @@
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // NewBinaryF1 constructs BinaryF1 with the provided finite threshold.
 func NewBinaryF1(threshold float32) (b BinaryF1, err error) {

@@ -3,7 +3,7 @@ package data
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // newBatch stores matrices that are already owned by the data package.

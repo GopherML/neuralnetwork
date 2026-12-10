@@ -4,8 +4,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/testutil"
-	"github.com/itsmontoya/neuralnetwork/model"
+	"github.com/GopherML/neuralnetwork/internal/testutil"
+	"github.com/GopherML/neuralnetwork/model"
 )
 
 func Test_NewEarlyStopping(t *testing.T) {

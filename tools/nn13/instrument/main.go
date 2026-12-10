@@ -15,7 +15,7 @@ import (
 	"strings"
 )
 
-const traceImport = "github.com/itsmontoya/neuralnetwork/tools/nn13/trace"
+const traceImport = "github.com/GopherML/neuralnetwork/tools/nn13/trace"
 
 func main() {
 	if len(os.Args) != 2 {
