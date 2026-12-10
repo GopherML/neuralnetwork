@@ -251,6 +251,31 @@ func Test_LoadCSV_RejectsInvalidInput(t *testing.T) {
 				TargetColumns: 1,
 			},
 		},
+		{
+			name:   "empty with header",
+			reader: strings.NewReader(""),
+			config: data.CSVConfig{
+				InputColumns:  1,
+				TargetColumns: 1,
+				HasHeader:     true,
+			},
+		},
+		{
+			name:   "malformed quote",
+			reader: strings.NewReader("\"unclosed\n"),
+			config: data.CSVConfig{
+				InputColumns:  1,
+				TargetColumns: 1,
+			},
+		},
+		{
+			name:   "input parse error",
+			reader: strings.NewReader("nope,1\n"),
+			config: data.CSVConfig{
+				InputColumns:  1,
+				TargetColumns: 1,
+			},
+		},
 	}
 
 	for _, tt := range tests {

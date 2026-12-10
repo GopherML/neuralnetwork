@@ -653,6 +653,83 @@ func Test_DatasetSelectionViewsSupportDistinctOwnerConcurrency(t *testing.T) {
 	}
 }
 
+func Test_Batch_WithSelectedRowsAndViewSplitErrors(t *testing.T) {
+	type invalidBatchCase struct {
+		name    string
+		indexes []int
+		policy  data.ViewPolicy
+		use     data.DatasetViewFunc
+	}
+
+	var (
+		dataset  *data.Dataset
+		batches  []*data.Batch
+		batch    *data.Batch
+		tests    []invalidBatchCase
+		tt       invalidBatchCase
+		gotIDs   []int
+		injected error
+		err      error
+	)
+
+	dataset = mustDatasetWithSamples(t, 4)
+	if batches, err = dataset.Batches(4, nil); err != nil {
+		t.Fatalf("Batches returned error: %v", err)
+	}
+	batch = batches[0]
+
+	err = batch.WithSelectedRows([]int{1, 2}, data.ViewOnly, func(view *data.DatasetView) error {
+		if view.Copied() {
+			t.Fatal("contiguous batch selection reported Copied() = true")
+		}
+		gotIDs = datasetViewIDs(t, view)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Batch.WithSelectedRows contiguous returned error: %v", err)
+	}
+	if !reflect.DeepEqual(gotIDs, []int{2, 3}) {
+		t.Fatalf("contiguous batch selection IDs = %v, want [2 3]", gotIDs)
+	}
+
+	tests = []invalidBatchCase{
+		{
+			name:    "empty indexes",
+			indexes: []int{},
+			policy:  data.ViewOnly,
+			use:     func(*data.DatasetView) error { return nil },
+		},
+		{
+			name:    "invalid policy",
+			indexes: []int{0, 1},
+			policy:  data.ViewPolicy(99),
+			use:     func(*data.DatasetView) error { return nil },
+		},
+		{
+			name:    "nil callback",
+			indexes: []int{0, 1},
+			policy:  data.ViewOnly,
+			use:     nil,
+		},
+	}
+
+	for _, tt = range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err = batch.WithSelectedRows(tt.indexes, tt.policy, tt.use); err == nil {
+				t.Fatal("Batch.WithSelectedRows error = nil, want error")
+			}
+		})
+	}
+
+	injected = errors.New("injected split failure")
+	err = dataset.ViewSplit(0.5, nil, data.ViewOnly, func(_, _ *data.DatasetView) error {
+		return injected
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("Dataset.ViewSplit error = %v, want injected error", err)
+	}
+}
+
 func datasetViewIDs(tb testing.TB, view *data.DatasetView) (ids []int) {
 	var (
 		inputs *matrix.Matrix

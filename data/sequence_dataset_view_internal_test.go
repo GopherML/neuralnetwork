@@ -409,3 +409,65 @@ func mustOwnedSequenceDatasetWithSamples(
 	}
 	return dataset
 }
+
+func Test_SequenceInternalValidationHelpers(t *testing.T) {
+	var (
+		validInputs  *matrix.Matrix
+		narrowInputs *matrix.Matrix
+		validTargets *matrix.Matrix
+		shortTargets *matrix.Matrix
+		validLengths *SequenceLengths
+		shortLengths *SequenceLengths
+		zeroSeqView  SequenceDatasetView
+		err          error
+	)
+
+	validInputs = mustOwnedMatrix(t, 2, 4, make([]float32, 8))
+	narrowInputs = mustOwnedMatrix(t, 2, 3, make([]float32, 6))
+	validTargets = mustOwnedMatrix(t, 2, 1, []float32{1, 2})
+	shortTargets = mustOwnedMatrix(t, 1, 1, []float32{1})
+	if validLengths, err = NewSequenceLengths(2, []int{1, 2}); err != nil {
+		t.Fatalf("NewSequenceLengths returned error: %v", err)
+	}
+
+	if _, err = newSequenceDataset(validInputs, shortTargets, validLengths); err == nil {
+		t.Fatal("newSequenceDataset mismatched error = nil, want error")
+	}
+	if _, err = newSequenceBatch(validInputs, shortTargets, validLengths); err == nil {
+		t.Fatal("newSequenceBatch mismatched error = nil, want error")
+	}
+	if _, err = newSequenceDatasetView("data: test view", validInputs, shortTargets, 2, []int{1, 2}, false); err == nil {
+		t.Fatal("newSequenceDatasetView mismatched error = nil, want error")
+	}
+	if err = withSelectedSequenceDatasetRows("data: test view", validInputs, validTargets, validLengths, []int{99}, nil); err == nil {
+		t.Fatal("withSelectedSequenceDatasetRows invalid input index error = nil, want error")
+	}
+	if err = withSelectedSequenceDatasetRows("data: test view", validInputs, shortTargets, validLengths, []int{1}, nil); err == nil {
+		t.Fatal("withSelectedSequenceDatasetRows invalid target index error = nil, want error")
+	}
+	if shortLengths, err = NewSequenceLengths(2, []int{1}); err != nil {
+		t.Fatalf("NewSequenceLengths returned error: %v", err)
+	}
+	if err = withSelectedSequenceDatasetRows("data: test view", validInputs, validTargets, shortLengths, []int{1}, nil); err == nil {
+		t.Fatal("withSelectedSequenceDatasetRows invalid length index error = nil, want error")
+	}
+	if _, err = newSequenceLengths(0, []int{1}); err == nil {
+		t.Fatal("newSequenceLengths invalid steps error = nil, want error")
+	}
+	if _, err = validLengths.selectRows([]int{99}); err == nil {
+		t.Fatal("selectRows(out of range) error = nil, want error")
+	}
+
+	(*SequenceDatasetView)(nil).expire()
+	zeroSeqView.expire()
+
+	if err = validateSequenceViewData(validInputs, shortTargets, 2, []int{1, 2}); err == nil {
+		t.Fatal("validateSequenceViewData pair mismatch error = nil, want error")
+	}
+	if err = validateSequenceViewData(validInputs, validTargets, 2, []int{1}); err == nil {
+		t.Fatal("validateSequenceViewData sample mismatch error = nil, want error")
+	}
+	if err = validateSequenceViewData(narrowInputs, validTargets, 2, []int{1, 2}); err == nil {
+		t.Fatal("validateSequenceViewData width divisibility error = nil, want error")
+	}
+}

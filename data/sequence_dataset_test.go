@@ -565,10 +565,49 @@ func Test_SequenceDataset_ValidatesNilAndZeroValues(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var err error
+			var (
+				dstInputs  *matrix.Matrix
+				dstTargets *matrix.Matrix
+				dstLengths []int
+				err        error
+			)
+
+			dstInputs = mustMatrix(t, 1, 4, make([]float32, 4))
+			dstTargets = mustMatrix(t, 1, 1, []float32{0})
+			dstLengths = make([]int, 1)
 
 			if err = tt.dataset.Validate(); err == nil {
 				t.Fatal("Validate error = nil, want error")
+			}
+			if err = tt.dataset.WithRowView(0, 1, func(*data.SequenceDatasetView) error { return nil }); err == nil {
+				t.Fatal("WithRowView error = nil, want error")
+			}
+			if _, err = tt.dataset.Inputs(); err == nil {
+				t.Fatal("Inputs error = nil, want error")
+			}
+			if _, err = tt.dataset.Targets(); err == nil {
+				t.Fatal("Targets error = nil, want error")
+			}
+			if _, err = tt.dataset.Lengths(); err == nil {
+				t.Fatal("Lengths error = nil, want error")
+			}
+			if err = tt.dataset.InputsInto(dstInputs); err == nil {
+				t.Fatal("InputsInto error = nil, want error")
+			}
+			if err = tt.dataset.TargetsInto(dstTargets); err == nil {
+				t.Fatal("TargetsInto error = nil, want error")
+			}
+			if err = tt.dataset.LengthsInto(dstLengths); err == nil {
+				t.Fatal("LengthsInto error = nil, want error")
+			}
+			if err = tt.dataset.SelectRowsInto([]int{0}, dstInputs, dstTargets, dstLengths); err == nil {
+				t.Fatal("SelectRowsInto error = nil, want error")
+			}
+			if _, err = tt.dataset.Batches(1, nil); err == nil {
+				t.Fatal("Batches error = nil, want error")
+			}
+			if _, _, err = tt.dataset.Split(0.5, nil); err == nil {
+				t.Fatal("Split error = nil, want error")
 			}
 
 			if tt.dataset.SampleCount() != 0 || tt.dataset.InputSize() != 0 ||
@@ -577,6 +616,26 @@ func Test_SequenceDataset_ValidatesNilAndZeroValues(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("SelectRowsInto rejects aliased matrix destinations", func(t *testing.T) {
+		var (
+			validLengths *data.SequenceLengths
+			shared       *matrix.Matrix
+			sequence     *data.SequenceDataset
+			dstLengths   []int
+			err          error
+		)
+
+		validLengths = mustSequenceLengths(t, 2, []int{1, 2})
+		shared = mustMatrix(t, 2, 2, []float32{1, 2, 3, 4})
+		if sequence, err = data.NewSequenceDataset(shared, shared, validLengths); err != nil {
+			t.Fatalf("NewSequenceDataset returned error: %v", err)
+		}
+		dstLengths = make([]int, 2)
+		if err = sequence.SelectRowsInto([]int{0, 1}, shared, shared, dstLengths); err == nil {
+			t.Fatal("SelectRowsInto with aliased destinations error = nil, want error")
+		}
+	})
 }
 
 func mustSequenceLengths(tb testing.TB, steps int, values []int) (lengths *data.SequenceLengths) {

@@ -263,6 +263,39 @@ func Test_SequenceLengths_DestinationOperationsRejectInvalidArgumentsBeforeWrite
 			requireIntValues(t, tt.destination, before)
 		})
 	}
+
+	t.Run("nil and zero destination methods return error", func(t *testing.T) {
+		var (
+			zeroLengths data.SequenceLengths
+			cases       []struct {
+				name    string
+				lengths *data.SequenceLengths
+			}
+			dst []int
+		)
+
+		cases = []struct {
+			name    string
+			lengths *data.SequenceLengths
+		}{
+			{name: "nil", lengths: nil},
+			{name: "zero", lengths: &zeroLengths},
+		}
+		dst = []int{9}
+
+		for _, tt := range cases {
+			if err = tt.lengths.ValuesInto(dst); err == nil {
+				t.Fatalf("%s ValuesInto error = nil, want error", tt.name)
+			}
+			if err = tt.lengths.SelectRowsInto([]int{0}, dst); err == nil {
+				t.Fatalf("%s SelectRowsInto error = nil, want error", tt.name)
+			}
+		}
+
+		if (*data.SequenceLengths)(nil).Steps() != 0 || (*data.SequenceLengths)(nil).SampleCount() != 0 {
+			t.Fatal("nil SequenceLengths Steps/SampleCount != 0")
+		}
+	})
 }
 
 func requireIntValues(tb testing.TB, got, want []int) {

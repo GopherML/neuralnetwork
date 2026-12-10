@@ -177,9 +177,16 @@ func Test_SequenceBatch_ValidatesNilAndZeroValues(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var (
-				inputs *matrix.Matrix
-				err    error
+				inputs     *matrix.Matrix
+				dstInputs  *matrix.Matrix
+				dstTargets *matrix.Matrix
+				dstLengths []int
+				err        error
 			)
+
+			dstInputs = mustMatrix(t, 1, 4, make([]float32, 4))
+			dstTargets = mustMatrix(t, 1, 1, []float32{0})
+			dstLengths = make([]int, 1)
 
 			inputs, err = tt.batch.Inputs()
 			if err == nil {
@@ -188,6 +195,24 @@ func Test_SequenceBatch_ValidatesNilAndZeroValues(t *testing.T) {
 
 			if inputs != nil {
 				t.Fatal("Inputs returned a matrix on error")
+			}
+			if _, err = tt.batch.Targets(); err == nil {
+				t.Fatal("Targets error = nil, want error")
+			}
+			if _, err = tt.batch.Lengths(); err == nil {
+				t.Fatal("Lengths error = nil, want error")
+			}
+			if err = tt.batch.WithRowView(0, 1, func(*data.SequenceDatasetView) error { return nil }); err == nil {
+				t.Fatal("WithRowView error = nil, want error")
+			}
+			if err = tt.batch.InputsInto(dstInputs); err == nil {
+				t.Fatal("InputsInto error = nil, want error")
+			}
+			if err = tt.batch.TargetsInto(dstTargets); err == nil {
+				t.Fatal("TargetsInto error = nil, want error")
+			}
+			if err = tt.batch.LengthsInto(dstLengths); err == nil {
+				t.Fatal("LengthsInto error = nil, want error")
 			}
 
 			if tt.batch.SampleCount() != 0 || tt.batch.Steps() != 0 {
