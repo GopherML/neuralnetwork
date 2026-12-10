@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GopherML/neuralnetwork/layer"
 	"github.com/GopherML/neuralnetwork/loss"
 	"github.com/GopherML/neuralnetwork/matrix"
 	"github.com/GopherML/neuralnetwork/model"
@@ -557,4 +558,429 @@ func resizeSourceOrder(order []int, count int) (out []int) {
 		order = order[:count]
 	}
 	return order
+}
+
+func Test_Sequential_FitWithBatchSourceAdditionalErrorAndUnsizedPaths(t *testing.T) {
+	t.Run("unsized batch source succeeds", func(t *testing.T) {
+		var (
+			network *model.Sequential
+			source  *unsizedBatchSource
+			history model.TrainingHistory
+			err     error
+		)
+
+		if network, err = model.NewSequential(mustDense(t)); err != nil {
+			t.Fatalf("NewSequential returned error: %v", err)
+		}
+		source = &unsizedBatchSource{inner: validReusingBatchSource()}
+		history, err = network.FitWithBatchSource(context.Background(), source, validBatchSourceFitConfig())
+		if err != nil {
+			t.Fatalf("FitWithBatchSource returned error: %v", err)
+		}
+		requireEpochCount(t, history, 1)
+	})
+
+	t.Run("typed nil source rejected", func(t *testing.T) {
+		var (
+			network   *model.Sequential
+			nilSource *reusingBatchSource
+			err       error
+		)
+
+		if network, err = model.NewSequential(mustDense(t)); err != nil {
+			t.Fatalf("NewSequential returned error: %v", err)
+		}
+		if _, err = network.FitWithBatchSource(context.Background(), nilSource, validBatchSourceFitConfig()); err == nil || !strings.Contains(err.Error(), "source is nil") {
+			t.Fatalf("FitWithBatchSource error = %v, want nil source error", err)
+		}
+	})
+
+	t.Run("model and config validation errors", func(t *testing.T) {
+		var (
+			emptyNetwork  *model.Sequential
+			seqShape      layer.SequenceShape
+			gatherLayer   *layer.GatherLastValid
+			gatherNetwork *model.Sequential
+			denseNetwork  *model.Sequential
+			badConfig     model.BatchSourceFitConfig
+			err           error
+		)
+
+		if emptyNetwork, err = model.NewSequential(); err != nil {
+			t.Fatalf("NewSequential empty returned error: %v", err)
+		}
+		if _, err = emptyNetwork.FitWithBatchSource(context.Background(), validReusingBatchSource(), validBatchSourceFitConfig()); err == nil {
+			t.Fatal("empty model FitWithBatchSource error = nil, want error")
+		}
+
+		if seqShape, err = layer.NewSequenceShape(2, 2); err != nil {
+			t.Fatalf("NewSequenceShape returned error: %v", err)
+		}
+		if gatherLayer, err = layer.NewGatherLastValid(seqShape); err != nil {
+			t.Fatalf("NewGatherLastValid returned error: %v", err)
+		}
+		if gatherNetwork, err = model.NewSequential(gatherLayer); err != nil {
+			t.Fatalf("NewSequential gather returned error: %v", err)
+		}
+		if _, err = gatherNetwork.FitWithBatchSource(context.Background(), validReusingBatchSource(), validBatchSourceFitConfig()); err == nil {
+			t.Fatal("gather model FitWithBatchSource error = nil, want error")
+		}
+
+		if denseNetwork, err = model.NewSequential(mustDense(t)); err != nil {
+			t.Fatalf("NewSequential dense returned error: %v", err)
+		}
+		badConfig = validBatchSourceFitConfig()
+		badConfig.Epochs = 0
+		if _, err = denseNetwork.FitWithBatchSource(context.Background(), validReusingBatchSource(), badConfig); err == nil {
+			t.Fatal("invalid config FitWithBatchSource error = nil, want error")
+		}
+
+		badConfig = validBatchSourceFitConfig()
+		badConfig.LearningRateSchedule = &recordingSchedule{err: errors.New("schedule failed")}
+		if _, err = denseNetwork.FitWithBatchSource(context.Background(), validReusingBatchSource(), badConfig); err == nil || !strings.Contains(err.Error(), "learning rate schedule failed") {
+			t.Fatalf("schedule error = %v, want schedule failure", err)
+		}
+
+		badConfig = validBatchSourceFitConfig()
+		badConfig.LearningRateSchedule = &recordingSchedule{rates: []float32{0.1}}
+		badConfig.Optimizer = &recordingOptimizer{setLearningRateErr: errors.New("bad lr")}
+		if _, err = denseNetwork.FitWithBatchSource(context.Background(), validReusingBatchSource(), badConfig); err == nil || !strings.Contains(err.Error(), "learning rate update failed") {
+			t.Fatalf("set lr error = %v, want lr update failure", err)
+		}
+	})
+
+	t.Run("cancellation checkpoints", func(t *testing.T) {
+		var (
+			network *model.Sequential
+			err     error
+		)
+
+		if network, err = model.NewSequential(mustDense(t)); err != nil {
+			t.Fatalf("NewSequential returned error: %v", err)
+		}
+
+		t.Run("before training", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, err = network.FitWithBatchSource(ctx, validReusingBatchSource(), validBatchSourceFitConfig()); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+		})
+
+		t.Run("before second next in training", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			src := &scriptedBatchSource{
+				batches: []scriptedBatch{
+					{inputs: mustMatrix(t, 2, 2, []float32{0, 0, 1, 0}), targets: mustMatrix(t, 2, 1, []float32{1, 3})},
+					{done: true},
+				},
+			}
+			cfg := validBatchSourceFitConfig()
+			cfg.Optimizer = &cancelingOptimizer{cancel: cancel}
+			if _, err = network.FitWithBatchSource(ctx, src, cfg); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+		})
+
+		t.Run("after next returns nil error in training", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			src := &scriptedBatchSource{
+				batches: []scriptedBatch{
+					{
+						inputs:  mustMatrix(t, 2, 2, []float32{0, 0, 1, 0}),
+						targets: mustMatrix(t, 2, 1, []float32{1, 3}),
+						hook:    cancel,
+					},
+				},
+			}
+			if _, err = network.FitWithBatchSource(ctx, src, validBatchSourceFitConfig()); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+		})
+
+		t.Run("before evaluation reset", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			src := &scriptedBatchSource{
+				batches: []scriptedBatch{
+					{inputs: mustMatrix(t, 2, 2, []float32{0, 0, 1, 0}), targets: mustMatrix(t, 2, 1, []float32{1, 3})},
+					{done: true, hook: cancel},
+				},
+			}
+			if _, err = network.FitWithBatchSource(ctx, src, validBatchSourceFitConfig()); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+		})
+
+		t.Run("before evaluation next", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			val := &scriptedBatchSource{
+				batches: []scriptedBatch{
+					{inputs: mustMatrix(t, 2, 2, []float32{0, 0, 1, 0}), targets: mustMatrix(t, 2, 1, []float32{1, 3})},
+					{done: true},
+				},
+			}
+			cfg := validBatchSourceFitConfig()
+			cfg.ValidationSource = val
+			cfg.Accuracy = func(predictions, targets *matrix.Matrix) (float32, error) {
+				cancel()
+				return 1, nil
+			}
+			if _, err = network.FitWithBatchSource(ctx, validReusingBatchSource(), cfg); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+		})
+
+		t.Run("after evaluation next returns nil error", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			val := &scriptedBatchSource{
+				batches: []scriptedBatch{
+					{
+						inputs:  mustMatrix(t, 2, 2, []float32{0, 0, 1, 0}),
+						targets: mustMatrix(t, 2, 1, []float32{1, 3}),
+						hook:    cancel,
+					},
+				},
+			}
+			cfg := validBatchSourceFitConfig()
+			cfg.ValidationSource = val
+			if _, err = network.FitWithBatchSource(ctx, validReusingBatchSource(), cfg); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+		})
+	})
+
+	t.Run("batch matrix, count, and evaluation errors", func(t *testing.T) {
+		type testcase struct {
+			name     string
+			train    model.BatchSource
+			val      model.BatchSource
+			lossFunc loss.Loss
+			accuracy model.AccuracyFunc
+			wantText string
+		}
+
+		validBatch := scriptedBatch{
+			inputs:  mustMatrix(t, 2, 2, []float32{0, 0, 1, 0}),
+			targets: mustMatrix(t, 2, 1, []float32{1, 3}),
+		}
+
+		tests := []testcase{
+			{
+				name: "training nil input",
+				train: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: nil, targets: mustMatrix(t, 1, 1, []float32{1})}},
+				},
+				wantText: "input matrix is nil",
+			},
+			{
+				name: "training invalid input",
+				train: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: &matrix.Matrix{}, targets: mustMatrix(t, 1, 1, []float32{1})}},
+				},
+				wantText: "input matrix:",
+			},
+			{
+				name: "training nil target",
+				train: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: mustMatrix(t, 1, 2, []float32{0, 0}), targets: nil}},
+				},
+				wantText: "target matrix is nil",
+			},
+			{
+				name: "training invalid target",
+				train: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: mustMatrix(t, 1, 2, []float32{0, 0}), targets: &matrix.Matrix{}}},
+				},
+				wantText: "target matrix:",
+			},
+			{
+				name: "training target row mismatch",
+				train: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: mustMatrix(t, 2, 2, []float32{0, 0, 1, 0}), targets: mustMatrix(t, 1, 1, []float32{1})}},
+				},
+				wantText: "target row count mismatch",
+			},
+			{
+				name: "training batch forward mismatch",
+				train: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: mustMatrix(t, 2, 3, []float32{0, 0, 0, 1, 0, 0}), targets: mustMatrix(t, 2, 1, []float32{1, 3})}},
+				},
+				wantText: "training batch 1 failed",
+			},
+			{
+				name: "negative reported sample count",
+				train: &scriptedBatchSource{
+					batches:         []scriptedBatch{validBatch, {done: true}},
+					sampleCount:     -1,
+					sampleCountKnow: true,
+				},
+				wantText: "negative sample count",
+			},
+			{
+				name: "negative reported batch count",
+				train: &scriptedBatchSource{
+					batches:        []scriptedBatch{validBatch, {done: true}},
+					batchCount:     -1,
+					batchCountKnow: true,
+				},
+				wantText: "negative batch count",
+			},
+			{
+				name: "mismatched reported batch count",
+				train: &scriptedBatchSource{
+					batches:        []scriptedBatch{validBatch, {done: true}},
+					batchCount:     3,
+					batchCountKnow: true,
+				},
+				wantText: "batch count mismatch",
+			},
+			{
+				name:  "validation done with matrices",
+				train: validReusingBatchSource(),
+				val: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: mustMatrix(t, 1, 2, []float32{0, 0}), done: true}},
+				},
+				wantText: "source returned matrices with done",
+			},
+			{
+				name:  "validation invalid matrices",
+				train: validReusingBatchSource(),
+				val: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: nil, targets: mustMatrix(t, 1, 1, []float32{1})}},
+				},
+				wantText: "validation evaluation batch 1 invalid",
+			},
+			{
+				name:  "validation prediction failure",
+				train: validReusingBatchSource(),
+				val: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: mustMatrix(t, 1, 3, []float32{0, 0, 0}), targets: mustMatrix(t, 1, 1, []float32{1})}},
+				},
+				wantText: "validation evaluation batch 1 prediction failed",
+			},
+			{
+				name:  "validation loss failure",
+				train: validReusingBatchSource(),
+				val: &scriptedBatchSource{
+					batches: []scriptedBatch{{inputs: mustMatrix(t, 1, 2, []float32{0, 0}), targets: mustMatrix(t, 1, 2, []float32{1, 2})}},
+				},
+				wantText: "validation evaluation batch 1 loss failed",
+			},
+			{
+				name:     "validation accuracy failure",
+				train:    validReusingBatchSource(),
+				val:      validReusingBatchSource(),
+				accuracy: func(*matrix.Matrix, *matrix.Matrix) (float32, error) { return 0, errors.New("accuracy boom") },
+				wantText: "accuracy failed",
+			},
+			{
+				name:     "validation empty pass",
+				train:    validReusingBatchSource(),
+				val:      newReusingBatchSource(0, 2, 1, 2, nil, nil),
+				wantText: "validation evaluation source returned no batches",
+			},
+			{
+				name:  "validation count mismatch",
+				train: validReusingBatchSource(),
+				val: &scriptedBatchSource{
+					batches:         []scriptedBatch{validBatch, {done: true}},
+					sampleCount:     9,
+					sampleCountKnow: true,
+				},
+				wantText: "validation evaluation sample count mismatch",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				var (
+					network *model.Sequential
+					cfg     model.BatchSourceFitConfig
+					err     error
+				)
+
+				if network, err = model.NewSequential(mustDense(t)); err != nil {
+					t.Fatalf("NewSequential returned error: %v", err)
+				}
+				cfg = validBatchSourceFitConfig()
+				cfg.ValidationSource = tt.val
+				if tt.lossFunc != nil {
+					cfg.Loss = tt.lossFunc
+				}
+				cfg.Accuracy = tt.accuracy
+				if _, err = network.FitWithBatchSource(context.Background(), tt.train, cfg); err == nil || !strings.Contains(err.Error(), tt.wantText) {
+					t.Fatalf("FitWithBatchSource error = %v, want substring %q", err, tt.wantText)
+				}
+			})
+		}
+	})
+}
+
+type unsizedBatchSource struct {
+	inner *reusingBatchSource
+}
+
+func (u *unsizedBatchSource) Reset(epoch int, random *rand.Rand) error {
+	return u.inner.Reset(epoch, random)
+}
+
+func (u *unsizedBatchSource) Next(ctx context.Context) (*matrix.Matrix, *matrix.Matrix, bool, error) {
+	return u.inner.Next(ctx)
+}
+
+type cancelingOptimizer struct {
+	recordingOptimizer
+	cancel context.CancelFunc
+}
+
+func (c *cancelingOptimizer) Update(parameters []*optimizer.Parameter) error {
+	if c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
+	}
+	return c.recordingOptimizer.Update(parameters)
+}
+
+type scriptedBatch struct {
+	inputs  *matrix.Matrix
+	targets *matrix.Matrix
+	done    bool
+	err     error
+	hook    func()
+}
+
+type scriptedBatchSource struct {
+	batches         []scriptedBatch
+	index           int
+	sampleCount     int
+	sampleCountKnow bool
+	batchCount      int
+	batchCountKnow  bool
+}
+
+func (s *scriptedBatchSource) Reset(int, *rand.Rand) error {
+	s.index = 0
+	return nil
+}
+
+func (s *scriptedBatchSource) Next(context.Context) (*matrix.Matrix, *matrix.Matrix, bool, error) {
+	var b scriptedBatch
+
+	if s.index >= len(s.batches) {
+		return nil, nil, true, nil
+	}
+	b = s.batches[s.index]
+	s.index++
+	if b.hook != nil {
+		b.hook()
+	}
+	return b.inputs, b.targets, b.done, b.err
+}
+
+func (s *scriptedBatchSource) SampleCount() (int, bool) {
+	return s.sampleCount, s.sampleCountKnow
+}
+
+func (s *scriptedBatchSource) BatchCount() (int, bool) {
+	return s.batchCount, s.batchCountKnow
 }
