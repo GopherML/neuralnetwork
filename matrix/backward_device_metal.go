@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 func addIntoDevice(left, right, result *Matrix) (handled bool, err error) {

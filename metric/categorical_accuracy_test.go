@@ -3,8 +3,8 @@ package metric_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/metric"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/metric"
 )
 
 func Test_CategoricalAccuracy_ValueUsesArgmax(t *testing.T) {

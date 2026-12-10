@@ -4,7 +4,7 @@ import (
 	"slices"
 	"sync/atomic"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 type fakeBackend struct {

@@ -6,8 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32product"
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/internal/float32product"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func BenchmarkRightTranspose(b *testing.B) {

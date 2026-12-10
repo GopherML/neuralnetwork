@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 const poolEntryLimit = 4

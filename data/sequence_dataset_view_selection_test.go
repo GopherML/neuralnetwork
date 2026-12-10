@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_SequenceDatasetAndBatchWithSelectedRowsApplyViewPolicy(t *testing.T) {

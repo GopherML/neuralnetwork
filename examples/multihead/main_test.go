@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_SegmentArgmax(t *testing.T) {

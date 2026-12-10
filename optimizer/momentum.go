@@ -1,6 +1,6 @@
 package optimizer
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 const defaultMomentumCoefficient = 0.9
 

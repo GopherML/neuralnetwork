@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func main() {

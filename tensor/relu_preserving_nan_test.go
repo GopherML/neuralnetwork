@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func Test_ReLUPreservingNaNInto_ExceptionalBits(t *testing.T) {

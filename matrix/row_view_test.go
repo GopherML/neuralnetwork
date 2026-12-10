@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_MatrixWithRowViewReturnsContiguousRows(t *testing.T) {

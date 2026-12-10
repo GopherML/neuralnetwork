@@ -3,8 +3,8 @@ package metric
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func configuredBinaryThreshold(metricName string, threshold float32, hasThreshold bool) (configured float32, err error) {

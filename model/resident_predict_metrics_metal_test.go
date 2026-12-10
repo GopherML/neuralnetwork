@@ -5,7 +5,7 @@ package model_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/metaltest"
+	"github.com/GopherML/neuralnetwork/internal/metaltest"
 )
 
 func beginResidentPredictMetrics() {

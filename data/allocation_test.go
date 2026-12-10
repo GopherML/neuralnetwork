@@ -4,8 +4,8 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 var allocationDataBatches []*data.Batch

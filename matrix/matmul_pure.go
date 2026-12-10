@@ -1,6 +1,6 @@
 package matrix
 
-import "github.com/itsmontoya/neuralnetwork/internal/float32product"
+import "github.com/GopherML/neuralnetwork/internal/float32product"
 
 func matMulIntoPure(left, right, result *Matrix) {
 	float32product.Standard(left.data, right.data, result.data, left.rows, left.cols, right.cols)

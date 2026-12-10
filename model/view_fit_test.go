@@ -8,11 +8,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/loss"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/loss"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 const viewFitTestTolerance = 1e-6

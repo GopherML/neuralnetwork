@@ -4,7 +4,7 @@ import (
 	"context"
 	"math/rand"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // BatchSource lazily supplies one supervised batch at a time.

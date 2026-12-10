@@ -3,8 +3,8 @@ package layer_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_Conv2DForwardSteadyStateAllocations(t *testing.T) {

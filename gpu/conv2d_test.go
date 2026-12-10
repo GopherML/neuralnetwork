@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func Test_Conv2DShape(t *testing.T) {

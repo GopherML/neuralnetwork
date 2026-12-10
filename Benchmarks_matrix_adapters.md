@@ -22,7 +22,7 @@ subsequent fix for this mechanism. The initial worktree was clean.
 Commits `2065cd6`, `fa87db8` and `718560b` establish the tests, initial adapter
 change and initial report. The follow-up records the final slice-header form
 and fresh measurements/validation. The complete commit list is in
-[PR #128](https://github.com/itsmontoya/neuralnetwork/pull/128).
+[PR #128](https://github.com/GopherML/neuralnetwork/pull/128).
 No release, tag, or merge is performed.
 
 Production changes are confined to `tensor/arithmetic.go`. Reusable benchmarks

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func Test_Gemm_RightTransposeSingleRowConcurrentRetry(t *testing.T) {

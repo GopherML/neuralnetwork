@@ -1,6 +1,6 @@
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // MeanSquaredError reports the mean squared difference over all prediction values.
 type MeanSquaredError struct{}

@@ -50,19 +50,19 @@ The core packages should be public subpackages rather than Go `internal` package
 
 ## Top-Level Package Shape
 
-The module path should be `github.com/itsmontoya/neuralnetwork`.
+The module path should be `github.com/GopherML/neuralnetwork`.
 
 For v1, most behavior should live in focused subpackages. The top-level package can remain minimal and documentation-oriented until the lower-level APIs stabilize.
 
 Expected import style:
 
-* `github.com/itsmontoya/neuralnetwork/model` for sequential model composition.
-* `github.com/itsmontoya/neuralnetwork/layer` for dense layers.
-* `github.com/itsmontoya/neuralnetwork/activation` for activation choices.
-* `github.com/itsmontoya/neuralnetwork/loss` for loss functions.
-* `github.com/itsmontoya/neuralnetwork/optimizer` for training updates.
-* `github.com/itsmontoya/neuralnetwork/matrix` for numeric primitives.
-* `github.com/itsmontoya/neuralnetwork/data` for datasets and batching.
+* `github.com/GopherML/neuralnetwork/model` for sequential model composition.
+* `github.com/GopherML/neuralnetwork/layer` for dense layers.
+* `github.com/GopherML/neuralnetwork/activation` for activation choices.
+* `github.com/GopherML/neuralnetwork/loss` for loss functions.
+* `github.com/GopherML/neuralnetwork/optimizer` for training updates.
+* `github.com/GopherML/neuralnetwork/matrix` for numeric primitives.
+* `github.com/GopherML/neuralnetwork/data` for datasets and batching.
 
 This keeps package responsibilities explicit and avoids forcing all concepts through a broad root package before the API has earned that shape.
 

@@ -7,9 +7,9 @@ import (
 	"io"
 	"math/rand"
 
-	activationpkg "github.com/itsmontoya/neuralnetwork/activation"
-	layerpkg "github.com/itsmontoya/neuralnetwork/layer"
-	matrixpkg "github.com/itsmontoya/neuralnetwork/matrix"
+	activationpkg "github.com/GopherML/neuralnetwork/activation"
+	layerpkg "github.com/GopherML/neuralnetwork/layer"
+	matrixpkg "github.com/GopherML/neuralnetwork/matrix"
 )
 
 const (

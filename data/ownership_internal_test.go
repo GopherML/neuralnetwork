@@ -3,7 +3,7 @@ package data
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_newDataset_StoresOwnedMatrices(t *testing.T) {

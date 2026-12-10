@@ -1,6 +1,6 @@
 package activation
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 const leakyReLUSlope = 0.01
 

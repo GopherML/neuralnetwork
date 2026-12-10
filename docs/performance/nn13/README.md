@@ -10,7 +10,7 @@ No public tensor/storage API changes.
 
 - Runtime: [`4d5a000c20ffae3e053190a4cd04322529851800`](https://github.com/itsmontoya/onnx/commit/4d5a000c20ffae3e053190a4cd04322529851800), merged on `main`.
 - Before backend: `v0.7.0`, `6048452c57a0a293db4591cd2e2febd7d6b743a3`.
-- After backend: [`a64fa687e269c3a1bf3ac345434b46c8ed4a59fc`](https://github.com/itsmontoya/neuralnetwork/commit/a64fa687e269c3a1bf3ac345434b46c8ed4a59fc), fetched as `v0.7.1-0.20261109154142-a64fa687e269` with `go get`. Timing/profile/consumer checks use no local replacement.
+- After backend: [`a64fa687e269c3a1bf3ac345434b46c8ed4a59fc`](https://github.com/GopherML/neuralnetwork/commit/a64fa687e269c3a1bf3ac345434b46c8ed4a59fc), fetched as `v0.7.1-0.20261109154142-a64fa687e269` with `go get`. Timing/profile/consumer checks use no local replacement.
 - Go `go1.27.2 darwin/arm64`; macOS 26.5.2 (25F84); Apple M3.
 - Performance samples: `GOMAXPROCS=1`, `CGO_ENABLED=0`, default and `purego` builds; ten 100 ms samples per case/phase. No other benchmark/test workload ran concurrently with those samples.
 - Model/input/expected-output TensorProto paths and SHA-256 hashes are in [fixtures.json](fixtures.json), copied from the pinned runtime provenance. Both graphs run batches 1 and 3; existing fixture loaders check every artifact hash.
@@ -151,7 +151,7 @@ git checkout --detach 4d5a000c20ffae3e053190a4cd04322529851800
 GOMAXPROCS=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkInference$' -benchtime=100ms -benchmem -count=10 .
 GOMAXPROCS=1 CGO_ENABLED=0 go test -tags=purego -run '^$' -bench '^BenchmarkInference$' -benchtime=100ms -benchmem -count=10 .
 GOMAXPROCS=1 CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkInference/mlp_batch_3/Warm$' -benchtime=1s -memprofile=before.pprof -memprofilerate=1 .
-go get github.com/itsmontoya/neuralnetwork@a64fa687e269c3a1bf3ac345434b46c8ed4a59fc
+go get github.com/GopherML/neuralnetwork@a64fa687e269c3a1bf3ac345434b46c8ed4a59fc
 # Repeat both ten-sample commands and the profile command (after.pprof).
 go tool pprof -top -nodecount=30 -alloc_space before.pprof
 go tool pprof -top -nodecount=30 -alloc_space after.pprof

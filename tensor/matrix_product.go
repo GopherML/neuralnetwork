@@ -1,6 +1,6 @@
 package tensor
 
-import "github.com/itsmontoya/neuralnetwork/internal/float32product"
+import "github.com/GopherML/neuralnetwork/internal/float32product"
 
 // matrixProductValues stages the product so a failed call cannot partially
 // change its destination. The validated inputs remain private and read-only.

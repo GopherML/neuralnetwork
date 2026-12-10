@@ -3,7 +3,7 @@ package optimizer
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/f32"
 )
 
 // LearningRateSchedule computes the optimizer learning rate for a Fit epoch.

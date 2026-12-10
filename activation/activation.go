@@ -1,7 +1,7 @@
 // Package activation provides stateless activation functions for neural network layers.
 package activation
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // Activation transforms matrix values during a forward pass and propagates
 // output gradients back to input gradients.

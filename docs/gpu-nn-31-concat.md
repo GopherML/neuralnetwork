@@ -1,7 +1,7 @@
 # NN-31: `Scope.Concat` (Rank 1–6 Non-Quantized) & `GATE-K` Release Readiness Checklist
 
 **Date:** 2026-11-27  
-**Repository:** `github.com/itsmontoya/neuralnetwork`  
+**Repository:** `github.com/GopherML/neuralnetwork`  
 **Hardware:** Apple M3 (`darwin/arm64`, 8-core CPU / 10-core GPU, unified memory)  
 **Base:** `gpu-nn-30` @ `d6021b99df6ab7728739f12a6901a14264d43b59` (PR #171)  
 **Raw benchmark logs:** `.benchmarks/gpu-nn-31/run1/concat.txt` (gitignored)

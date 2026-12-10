@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func BenchmarkReLUPreservingNaNInto(b *testing.B) {

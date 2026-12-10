@@ -6,7 +6,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 // OpenDefault opens a logical handle to the system's default Metal device.

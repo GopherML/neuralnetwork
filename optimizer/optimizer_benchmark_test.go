@@ -3,8 +3,8 @@ package optimizer_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 var benchmarkOptimizerParameters []*optimizer.Parameter

@@ -1,6 +1,6 @@
 package model
 
-import "github.com/itsmontoya/neuralnetwork/data"
+import "github.com/GopherML/neuralnetwork/data"
 
 // SequenceViewFitConfig configures explicitly opt-in aligned sequence fitting.
 //

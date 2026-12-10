@@ -92,15 +92,15 @@ CGO_ENABLED=1 GOWORK=off go test -run '^$' \
 
 | Task | PR / Branch | Delivered APIs & Artifacts | FP64 / Verification Summary | Status |
 | --- | --- | --- | --- | --- |
-| **NN-13** | [#154](https://github.com/itsmontoya/neuralnetwork/pull/154) (`gpu-nn-13`) | `docs/adr-gpu-onnx-primitives.md`, `Tensor.View(shape []int64)`, `tensorStorage` lease/alias tracking | Zero added device bytes on views, view alias rejection, deferred native release, zero leaks | PR OPEN |
-| **NN-14** | [#155](https://github.com/itsmontoya/neuralnetwork/pull/155) (`gpu-nn-14`) | `Scope.ReLU`, `Scope.Sigmoid`, `Scope.Tanh`, `Scope.Softmax`, `Scope.SoftmaxAxis`, `docs/gpu-nn-14-activations-softmax.md` | FP64 verified across 1D–4D & prime widths, disjoint `shared[34]` SIMD softmax, 1-scope MLP | PR OPEN |
-| **NN-15** | [#156](https://github.com/itsmontoya/neuralnetwork/pull/156) (`gpu-nn-15`) | `Scope.Sub`, `Scope.Div`, `Scope.Scale`, `Scope.{Add,Sub,Mul,Div}Broadcast`, `docs/gpu-nn-15-broadcast-ops.md` | FP64 verified ranks 1..6, row-bias/scalar/contiguous fast paths, eliminates `GatherRows` bias scratch | PR OPEN |
-| **NN-16** | [#157](https://github.com/itsmontoya/neuralnetwork/pull/157) (`gpu-nn-16`) | `Scope.LayerNorm(input, weight, bias, dst, eps)`, `docs/gpu-nn-16-layernorm.md` | Two-pass `x0`-shifted FP32 reduction, disjoint `shared[34]`, optional bias, FP32/FP16/BF16 params, max err `≤ 4.05e-07` | PR OPEN |
+| **NN-13** | [#154](https://github.com/GopherML/neuralnetwork/pull/154) (`gpu-nn-13`) | `docs/adr-gpu-onnx-primitives.md`, `Tensor.View(shape []int64)`, `tensorStorage` lease/alias tracking | Zero added device bytes on views, view alias rejection, deferred native release, zero leaks | PR OPEN |
+| **NN-14** | [#155](https://github.com/GopherML/neuralnetwork/pull/155) (`gpu-nn-14`) | `Scope.ReLU`, `Scope.Sigmoid`, `Scope.Tanh`, `Scope.Softmax`, `Scope.SoftmaxAxis`, `docs/gpu-nn-14-activations-softmax.md` | FP64 verified across 1D–4D & prime widths, disjoint `shared[34]` SIMD softmax, 1-scope MLP | PR OPEN |
+| **NN-15** | [#156](https://github.com/GopherML/neuralnetwork/pull/156) (`gpu-nn-15`) | `Scope.Sub`, `Scope.Div`, `Scope.Scale`, `Scope.{Add,Sub,Mul,Div}Broadcast`, `docs/gpu-nn-15-broadcast-ops.md` | FP64 verified ranks 1..6, row-bias/scalar/contiguous fast paths, eliminates `GatherRows` bias scratch | PR OPEN |
+| **NN-16** | [#157](https://github.com/GopherML/neuralnetwork/pull/157) (`gpu-nn-16`) | `Scope.LayerNorm(input, weight, bias, dst, eps)`, `docs/gpu-nn-16-layernorm.md` | Two-pass `x0`-shifted FP32 reduction, disjoint `shared[34]`, optional bias, FP32/FP16/BF16 params, max err `≤ 4.05e-07` | PR OPEN |
 | **NN-17** | `gpu-nn-17` (this PR) | `Scope.Transpose`, `Scope.MatMulLeftTranspose`, `Scope.BatchedMatMul`, `Scope.BatchedMatMulRightTranspose`, `docs/gpu-nn-17-batched-matmul-transpose.md` | Bit-exact transpose, FP64 verified 2D–6D batched & left-T matmul, 1-scope BERT-base Transformer encoder block (`14.28–14.50 ms/op`) | PR OPEN |
 
 ### Owner `GATE-F` Pre-Release Checklist
 - [ ] Review and merge PRs `#154` (`NN-13`), `#155` (`NN-14`), `#156` (`NN-15`), `#157` (`NN-16`), and the `NN-17` PR in order into `main`.
 - [ ] Confirm all 14 entries of the Required Test Matrix pass on `main` after merge (including `-race -tags=metal` and Linux `amd64` cross-build).
 - [ ] Confirm backward compatibility of all `v0.12.1` `gpu` APIs and zero regressions on `llama` / ANN `Sequential` paths.
-- [ ] Tag and publish immutable release `v0.13.0` on `github.com/itsmontoya/neuralnetwork`.
+- [ ] Tag and publish immutable release `v0.13.0` on `github.com/GopherML/neuralnetwork`.
 - [ ] Record exact Git tag, commit SHA, module checksum, and `go.mod` checksum in `TODO.md` under `GATE-F` before dispatching `ONNX-02`.

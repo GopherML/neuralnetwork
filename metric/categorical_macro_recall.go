@@ -1,6 +1,6 @@
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // CategoricalMacroRecall reports macro-averaged recall for one-hot targets.
 type CategoricalMacroRecall struct{}

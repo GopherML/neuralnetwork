@@ -112,5 +112,5 @@ Prepared for owner review before merging `NN-19` (`#160`) and `NN-20` and taggin
   - Zero public API breaking changes; all `v0.12.1` / `v0.13.x` contracts and ANN Metal paths preserved unchanged.
 - [ ] **Owner actions for `GATE-G`:**
   1. Review and merge `NN-19` (`#160`) and `NN-20` into `main`.
-  2. Tag and publish immutable release `v0.14.0` on `github.com/itsmontoya/neuralnetwork`.
+  2. Tag and publish immutable release `v0.14.0` on `github.com/GopherML/neuralnetwork`.
   3. Record exact Git tag, commit SHA, and Go module checksums in `TODO.md` before dispatching `LL-07`.

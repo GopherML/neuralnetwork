@@ -1,6 +1,6 @@
 package optimizer
 
-import "github.com/itsmontoya/neuralnetwork/internal/device"
+import "github.com/GopherML/neuralnetwork/internal/device"
 
 // NewSGD constructs stochastic gradient descent with the provided learning rate.
 func NewSGD(learningRate float32) (out *SGD, err error) {

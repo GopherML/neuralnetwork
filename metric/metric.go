@@ -1,7 +1,7 @@
 // Package metric defines reporting metrics separate from optimization losses.
 package metric
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // Metric evaluates predictions against targets for reporting.
 type Metric interface {

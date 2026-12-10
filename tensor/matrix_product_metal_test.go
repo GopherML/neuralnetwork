@@ -5,8 +5,8 @@ package tensor
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/internal/float32product"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/float32product"
 )
 
 func Test_MatrixProduct_MetalUsesHostPath(t *testing.T) {

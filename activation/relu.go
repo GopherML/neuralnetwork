@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // ReLU applies the rectified linear unit activation.

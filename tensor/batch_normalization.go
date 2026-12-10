@@ -3,7 +3,7 @@ package tensor
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/f32"
 )
 
 // BatchNormalizationInto writes stored-statistics float32 normalization over

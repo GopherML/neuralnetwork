@@ -3,8 +3,8 @@ package scratch_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/scratch"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/scratch"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 var benchmarkMatrixPool scratch.MatrixPool

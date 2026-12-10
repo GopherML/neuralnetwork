@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/scratch"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/scratch"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 // NewAveragePool2D constructs a parameter-free two-dimensional average-pooling

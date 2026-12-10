@@ -3,7 +3,7 @@ package metric
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func matrixShapePair(predictions, targets *matrix.Matrix) (rows, cols int, err error) {

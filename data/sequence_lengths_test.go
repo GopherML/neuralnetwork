@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/data"
 )
 
 func Test_NewSequenceLengths_ValidatesValues(t *testing.T) {

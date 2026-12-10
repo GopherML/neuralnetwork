@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // Benchmark_FFNCPU measures prepared host projections and the CPU SwiGLU

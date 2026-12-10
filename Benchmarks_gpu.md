@@ -96,7 +96,7 @@ it captures matrix multiplication, dense layer, and synthetic dense model paths.
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulRightTransposeDotCandidate/Small2x2-8         	98413033	        12.04 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulRightTransposeDotCandidate/Small4x4-8         	20434154	        59.34 ns/op	       0 B/op	       0 allocs/op
@@ -121,25 +121,25 @@ Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8   	     354	   33659
 Benchmark_MatMulRightTransposeIntoShapes/Uneven17x33x19-8     	  174900	      6863 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulRightTransposeIntoShapes/Uneven63x65x31-8     	   15339	     77823 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	31.102s
+ok  	github.com/GopherML/neuralnetwork/matrix	31.102s
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/layer
+pkg: github.com/GopherML/neuralnetwork/layer
 cpu: Apple M3
 Benchmark_DenseForward_XOR-8            	11521470	        90.14 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DenseForward_MediumBatch-8    	    7064	    163792 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DenseBackward_XOR-8           	 8076812	       147.1 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DenseBackward_MediumBatch-8   	    3817	    313680 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/layer	6.053s
+ok  	github.com/GopherML/neuralnetwork/layer	6.053s
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialTrainBatch_SyntheticDense-8   	    1315	    770740 ns/op	  147965 B/op	      10 allocs/op
 Benchmark_SequentialFit_SyntheticDense-8          	    1123	   1062330 ns/op	  634014 B/op	      93 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/model	2.578s
+ok  	github.com/GopherML/neuralnetwork/model	2.578s
 ```
 
 ### Interpretation
@@ -191,7 +191,7 @@ go test ./matrix ./layer ./model -run '^$' -bench='(MatMul|Dense|SequentialTrain
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulRightTransposeDotCandidate/Small2x2-8         	99316678	        11.84 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulRightTransposeDotCandidate/Small4x4-8         	19874596	        59.04 ns/op	       0 B/op	       0 allocs/op
@@ -216,25 +216,25 @@ Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8   	     352	   33888
 Benchmark_MatMulRightTransposeIntoShapes/Uneven17x33x19-8     	  172966	      6888 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulRightTransposeIntoShapes/Uneven63x65x31-8     	   15422	     77654 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	31.072s
+ok  	github.com/GopherML/neuralnetwork/matrix	31.072s
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/layer
+pkg: github.com/GopherML/neuralnetwork/layer
 cpu: Apple M3
 Benchmark_DenseForward_XOR-8            	13318743	        93.55 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DenseForward_MediumBatch-8    	    7113	    167625 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DenseBackward_XOR-8           	 8117529	       145.8 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DenseBackward_MediumBatch-8   	    3804	    314956 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/layer	6.348s
+ok  	github.com/GopherML/neuralnetwork/layer	6.348s
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialTrainBatch_SyntheticDense-8   	    1314	    773359 ns/op	  147961 B/op	      10 allocs/op
 Benchmark_SequentialFit_SyntheticDense-8          	    1126	   1059163 ns/op	  634013 B/op	      93 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/model	2.581s
+ok  	github.com/GopherML/neuralnetwork/model	2.581s
 ```
 
 ### Interpretation
@@ -298,13 +298,13 @@ Metal matrix multiplication:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMul-8         	     802	    169413 ns/op	   32823 B/op	       2 allocs/op
 Benchmark_MatMulInto-8     	     742	    152871 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulShapes/Large128x256x128-8         	     243	    460492 ns/op	  131120 B/op	       2 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	0.890s
+ok  	github.com/GopherML/neuralnetwork/matrix	0.890s
 ```
 
 Metal-tagged dot product scalar fallback:
@@ -312,12 +312,12 @@ Metal-tagged dot product scalar fallback:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_DotProduct/Length4096-8         	   25279	      4190 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DotProduct/Length65537-8        	    1664	     72261 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	0.475s
+ok  	github.com/GopherML/neuralnetwork/matrix	0.475s
 ```
 
 Metal-tagged elementwise scalar fallback:
@@ -325,13 +325,13 @@ Metal-tagged elementwise scalar fallback:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_ElementwiseCandidates/Large1024x1024/AddInto/Active-8         	     266	    435876 ns/op	       0 B/op	       0 allocs/op
 Benchmark_ElementwiseCandidates/Large1024x1024/MultiplyElementsInto/Active-8         	     273	    440326 ns/op	       0 B/op	       0 allocs/op
 Benchmark_ElementwiseCandidates/Large1024x1024/MultiplyScalarInPlace/Active-8        	     420	    278138 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	0.944s
+ok  	github.com/GopherML/neuralnetwork/matrix	0.944s
 ```
 
 CPU/SIMD comparison:
@@ -339,24 +339,24 @@ CPU/SIMD comparison:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_DotProduct/Length4096-8         	  106303	      1130 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DotProduct/Length65537-8        	    6505	     18587 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	0.790s
+ok  	github.com/GopherML/neuralnetwork/matrix	0.790s
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMul-8         	     778	    156478 ns/op	   32816 B/op	       2 allocs/op
 Benchmark_MatMulInto-8     	     770	    154639 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulShapes/Large128x256x128-8         	      44	   2715264 ns/op	  131120 B/op	       2 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	0.798s
+ok  	github.com/GopherML/neuralnetwork/matrix	0.798s
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_ElementwiseCandidates/Medium256x256/AddInto/Active-8         	   10544	     14148 ns/op	       0 B/op	       0 allocs/op
 Benchmark_ElementwiseCandidates/Medium256x256/MultiplyElementsInto/Active-8         	    8056	     13206 ns/op	       0 B/op	       0 allocs/op
@@ -365,7 +365,7 @@ Benchmark_ElementwiseCandidates/Large1024x1024/AddInto/Active-8                 
 Benchmark_ElementwiseCandidates/Large1024x1024/MultiplyElementsInto/Active-8        	     466	    229687 ns/op	       0 B/op	       0 allocs/op
 Benchmark_ElementwiseCandidates/Large1024x1024/MultiplyScalarInPlace/Active-8       	     847	    140716 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	1.207s
+ok  	github.com/GopherML/neuralnetwork/matrix	1.207s
 ```
 
 ### Interpretation
@@ -442,7 +442,7 @@ Default SIMD matrix multiplication:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulShapes/Large128x256x128-8    	     237	   2390595 ns/op	   65584 B/op	       2 allocs/op
 Benchmark_MatMulShapes/Large128x256x128-8    	     249	   2399690 ns/op	   65584 B/op	       2 allocs/op
@@ -451,7 +451,7 @@ Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	     198	  
 Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	     204	   2946825 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	     204	   2941662 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	5.445s
+ok  	github.com/GopherML/neuralnetwork/matrix	5.445s
 ```
 
 Metal matrix multiplication:
@@ -459,7 +459,7 @@ Metal matrix multiplication:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulShapes/Large128x256x128-8    	    2475	    248374 ns/op	   65584 B/op	       2 allocs/op
 Benchmark_MatMulShapes/Large128x256x128-8    	    2433	    252089 ns/op	   65584 B/op	       2 allocs/op
@@ -468,7 +468,7 @@ Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	    2290	  
 Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	    2148	    279050 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	    2144	    277826 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	4.848s
+ok  	github.com/GopherML/neuralnetwork/matrix	4.848s
 ```
 
 Pure Go matrix multiplication:
@@ -476,7 +476,7 @@ Pure Go matrix multiplication:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulShapes/Large128x256x128-8    	     230	   2407651 ns/op	   65584 B/op	       2 allocs/op
 Benchmark_MatMulShapes/Large128x256x128-8    	     247	   2444372 ns/op	   65584 B/op	       2 allocs/op
@@ -485,7 +485,7 @@ Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	     201	  
 Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	     199	   2977714 ns/op	       0 B/op	       0 allocs/op
 Benchmark_MatMulRightTransposeIntoShapes/Large128x256x128-8         	     196	   2987144 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	5.384s
+ok  	github.com/GopherML/neuralnetwork/matrix	5.384s
 ```
 
 Default SIMD dot product:
@@ -493,7 +493,7 @@ Default SIMD dot product:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_DotProduct/Length4096-8         	 1164004	       470.0 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DotProduct/Length4096-8         	 1277492	       470.3 ns/op	       0 B/op	       0 allocs/op
@@ -502,7 +502,7 @@ Benchmark_DotProduct/Length65537-8        	   80709	      7478 ns/op	       0 B/
 Benchmark_DotProduct/Length65537-8        	   79885	      7603 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DotProduct/Length65537-8        	   78700	      7573 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	5.211s
+ok  	github.com/GopherML/neuralnetwork/matrix	5.211s
 ```
 
 Pure Go dot product:
@@ -510,7 +510,7 @@ Pure Go dot product:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_DotProduct/Length4096-8         	  168363	      3531 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DotProduct/Length4096-8         	  169690	      3536 ns/op	       0 B/op	       0 allocs/op
@@ -519,7 +519,7 @@ Benchmark_DotProduct/Length65537-8        	   10000	     56949 ns/op	       0 B/
 Benchmark_DotProduct/Length65537-8        	   10000	     57041 ns/op	       0 B/op	       0 allocs/op
 Benchmark_DotProduct/Length65537-8        	   10000	     56977 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	4.217s
+ok  	github.com/GopherML/neuralnetwork/matrix	4.217s
 ```
 
 Elementwise Pure and Active SIMD candidates:
@@ -527,7 +527,7 @@ Elementwise Pure and Active SIMD candidates:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_ElementwiseCandidates/Large1024x1024/AddInto/Pure-8         	    1514	    404354 ns/op	       0 B/op	       0 allocs/op
 Benchmark_ElementwiseCandidates/Large1024x1024/AddInto/Pure-8         	    1479	    407924 ns/op	       0 B/op	       0 allocs/op
@@ -566,7 +566,7 @@ Benchmark_ElementwiseCandidates/Large1024x1024/MultiplyScalarInPlace/Active-8   
 Benchmark_ElementwiseCandidates/Large1024x1024/MultiplyScalarInPlace/Active-8      	    8588	     70516 ns/op	       0 B/op	       0 allocs/op
 Benchmark_ElementwiseCandidates/Large1024x1024/MultiplyScalarInPlace/Active-8      	    8582	     70235 ns/op	       0 B/op	       0 allocs/op
 PASS
-ok  	github.com/itsmontoya/neuralnetwork/matrix	23.310s
+ok  	github.com/GopherML/neuralnetwork/matrix	23.310s
 ```
 
 ### Interpretation
@@ -714,7 +714,7 @@ Default:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialMetalBaseline/Predict/SmallBelowThreshold/ColdFirstUse-8                 1       77916 ns/op     11136 B/op    16 allocs/op
 Benchmark_SequentialMetalBaseline/Predict/DirectlyBelowThreshold/ColdFirstUse-8              1     3781333 ns/op    262528 B/op    16 allocs/op
@@ -733,7 +733,7 @@ Benchmark_SequentialMetalBaseline/Fit/DirectlyBelowThreshold/ColdFirstUse-8     
 Benchmark_SequentialMetalBaseline/Fit/AtThreshold/ColdFirstUse-8                             1     5530582 ns/op    689648 B/op    42 allocs/op
 Benchmark_SequentialMetalBaseline/Fit/LargeAboveThreshold/ColdFirstUse-8                     1    15665668 ns/op   1574896 B/op    42 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  0.316s
+ok  github.com/GopherML/neuralnetwork/model  0.316s
 ```
 
 Metal:
@@ -741,7 +741,7 @@ Metal:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialMetalBaseline/Predict/SmallBelowThreshold/ColdFirstUse-8                 1       86875 ns/op     11136 B/op    16 allocs/op
 Benchmark_SequentialMetalBaseline/Predict/DirectlyBelowThreshold/ColdFirstUse-8              1     3744083 ns/op    262528 B/op    16 allocs/op
@@ -760,7 +760,7 @@ Benchmark_SequentialMetalBaseline/Fit/DirectlyBelowThreshold/ColdFirstUse-8     
 Benchmark_SequentialMetalBaseline/Fit/AtThreshold/ColdFirstUse-8                             1     3295999 ns/op    689648 B/op    42 allocs/op
 Benchmark_SequentialMetalBaseline/Fit/LargeAboveThreshold/ColdFirstUse-8                     1     4949125 ns/op   1574896 B/op    42 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  0.316s
+ok  github.com/GopherML/neuralnetwork/model  0.316s
 ```
 
 ### Raw Warmed Output
@@ -770,7 +770,7 @@ Default:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialMetalBaseline/Predict/SmallBelowThreshold/Warmed-8                 7099       16484 ns/op         0 B/op     0 allocs/op
 Benchmark_SequentialMetalBaseline/Predict/DirectlyBelowThreshold/Warmed-8                97     1271927 ns/op         0 B/op     0 allocs/op
@@ -789,7 +789,7 @@ Benchmark_SequentialMetalBaseline/Fit/DirectlyBelowThreshold/Warmed-8           
 Benchmark_SequentialMetalBaseline/Fit/AtThreshold/Warmed-8                               20     5476875 ns/op    131824 B/op    10 allocs/op
 Benchmark_SequentialMetalBaseline/Fit/LargeAboveThreshold/Warmed-8                        7    16256714 ns/op    394480 B/op    10 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  2.486s
+ok  github.com/GopherML/neuralnetwork/model  2.486s
 ```
 
 Metal:
@@ -797,7 +797,7 @@ Metal:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialMetalBaseline/Predict/SmallBelowThreshold/Warmed-8                 7110       17026 ns/op         0 B/op     0 allocs/op
 Benchmark_SequentialMetalBaseline/Predict/DirectlyBelowThreshold/Warmed-8                92     1297257 ns/op         0 B/op     0 allocs/op
@@ -816,7 +816,7 @@ Benchmark_SequentialMetalBaseline/Fit/DirectlyBelowThreshold/Warmed-8           
 Benchmark_SequentialMetalBaseline/Fit/AtThreshold/Warmed-8                               54     2184204 ns/op    131824 B/op    10 allocs/op
 Benchmark_SequentialMetalBaseline/Fit/LargeAboveThreshold/Warmed-8                       44     2772700 ns/op    394480 B/op    10 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  2.872s
+ok  github.com/GopherML/neuralnetwork/model  2.872s
 ```
 
 ### Raw Hybrid CPU Kernel Output
@@ -931,7 +931,7 @@ each case has ten measurements.
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/internal/device
+pkg: github.com/GopherML/neuralnetwork/internal/device
 cpu: Apple M3
 Benchmark_MetalRuntime/ColdBufferAndScope-8          2114  110939 ns/op  128 B/op  2 allocs/op
 Benchmark_MetalRuntime/ColdBufferAndScope-8          2166  113779 ns/op  128 B/op  2 allocs/op
@@ -954,7 +954,7 @@ Benchmark_MetalRuntime/WarmBufferReuse-8             2072  106918 ns/op   64 B/o
 Benchmark_MetalRuntime/WarmBufferReuse-8             2096  106121 ns/op   64 B/op  1 allocs/op
 Benchmark_MetalRuntime/WarmBufferReuse-8             2088  106204 ns/op   64 B/op  1 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/internal/device  5.830s
+ok  github.com/GopherML/neuralnetwork/internal/device  5.830s
 ```
 
 ### Interpretation
@@ -1029,7 +1029,7 @@ Default:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulInto-8       1536  148870 ns/op       0 B/op  0 allocs/op
 Benchmark_MatMulInto-8       1668  148778 ns/op       0 B/op  0 allocs/op
@@ -1047,7 +1047,7 @@ Benchmark_AddInto-8         34452    6963 ns/op       0 B/op  0 allocs/op
 Benchmark_AddInto-8         34446    6992 ns/op       0 B/op  0 allocs/op
 Benchmark_AddInto-8         34455    6994 ns/op       0 B/op  0 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/matrix  5.427s
+ok  github.com/GopherML/neuralnetwork/matrix  5.427s
 ```
 
 `purego`:
@@ -1055,7 +1055,7 @@ ok  github.com/itsmontoya/neuralnetwork/matrix  5.427s
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulInto-8       1513  149061 ns/op       0 B/op  0 allocs/op
 Benchmark_MatMulInto-8       1609  148283 ns/op       0 B/op  0 allocs/op
@@ -1073,7 +1073,7 @@ Benchmark_AddInto-8          9756   26071 ns/op       0 B/op  0 allocs/op
 Benchmark_AddInto-8          9584   26169 ns/op       0 B/op  0 allocs/op
 Benchmark_AddInto-8          9115   26471 ns/op       0 B/op  0 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/matrix  4.806s
+ok  github.com/GopherML/neuralnetwork/matrix  4.806s
 ```
 
 Metal-tagged CPU fallback:
@@ -1081,7 +1081,7 @@ Metal-tagged CPU fallback:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulInto-8       1524  148764 ns/op       0 B/op  0 allocs/op
 Benchmark_MatMulInto-8       1646  149113 ns/op       0 B/op  0 allocs/op
@@ -1099,7 +1099,7 @@ Benchmark_AddInto-8         34215    7099 ns/op       0 B/op  0 allocs/op
 Benchmark_AddInto-8         34353    7008 ns/op       0 B/op  0 allocs/op
 Benchmark_AddInto-8         34248    7069 ns/op       0 B/op  0 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/matrix  5.127s
+ok  github.com/GopherML/neuralnetwork/matrix  5.127s
 ```
 
 ### Raw Resident Metal Output
@@ -1107,7 +1107,7 @@ ok  github.com/itsmontoya/neuralnetwork/matrix  5.127s
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MetalMatrixResidency/WarmedUnobserved-8   417   601761 ns/op  128 B/op  2 allocs/op
 Benchmark_MetalMatrixResidency/WarmedUnobserved-8   955   215378 ns/op  128 B/op  2 allocs/op
@@ -1130,7 +1130,7 @@ Benchmark_MetalMatrixResidency/WarmedObserved-8    1075   232878 ns/op  128 B/op
 Benchmark_MetalMatrixResidency/WarmedObserved-8    1023   229489 ns/op  128 B/op  2 allocs/op
 Benchmark_MetalMatrixResidency/WarmedObserved-8    1095   225536 ns/op  128 B/op  2 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/matrix  5.761s
+ok  github.com/GopherML/neuralnetwork/matrix  5.761s
 ```
 
 Existing allocating benchmark:
@@ -1138,7 +1138,7 @@ Existing allocating benchmark:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MatMulShapes/Large128x256x128-8  464  463098 ns/op  65889 B/op  5 allocs/op
 Benchmark_MatMulShapes/Large128x256x128-8  966  247387 ns/op  65888 B/op  5 allocs/op
@@ -1151,7 +1151,7 @@ Benchmark_MatMulShapes/Large128x256x128-8  984  246462 ns/op  65888 B/op  5 allo
 Benchmark_MatMulShapes/Large128x256x128-8  964  247400 ns/op  65888 B/op  5 allocs/op
 Benchmark_MatMulShapes/Large128x256x128-8  962  247131 ns/op  65888 B/op  5 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/matrix  3.096s
+ok  github.com/GopherML/neuralnetwork/matrix  3.096s
 ```
 
 ### Interpretation
@@ -1219,7 +1219,7 @@ new host revision on every operation and therefore reports one upload.
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/matrix
+pkg: github.com/GopherML/neuralnetwork/matrix
 cpu: Apple M3
 Benchmark_MetalCommandBatch/StandaloneTwoMatMuls-8          277   799207 ns/op  2.000 commands/op  0 downloads/op  0 uploads/op  2.000 waits/op  1216 B/op  22 allocs/op
 Benchmark_MetalCommandBatch/StandaloneTwoMatMuls-8          414   510737 ns/op  2.000 commands/op  0 downloads/op  0 uploads/op  2.000 waits/op  1216 B/op  22 allocs/op
@@ -1252,7 +1252,7 @@ Benchmark_MetalCommandBatch/CPUFallbackBoundary-8           570   429395 ns/op  
 Benchmark_MetalCommandBatch/CPUFallbackBoundary-8           564   428477 ns/op  2.000 commands/op  1.000 downloads/op  1.000 uploads/op  2.000 waits/op   976 B/op  19 allocs/op
 Benchmark_MetalCommandBatch/CPUFallbackBoundary-8           559   431760 ns/op  2.000 commands/op  1.000 downloads/op  1.000 uploads/op  2.000 waits/op   976 B/op  19 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/matrix  9.002s
+ok  github.com/GopherML/neuralnetwork/matrix  9.002s
 ```
 
 ### Interpretation
@@ -1351,7 +1351,7 @@ default control.
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialResidentPredict/Small/ColdFirstUse-8          3070  35082 ns/op  20736 B/op  16 allocs/op
 Benchmark_SequentialResidentPredict/Small/ColdFirstUse-8          3417  34627 ns/op  20737 B/op  16 allocs/op
@@ -1394,7 +1394,7 @@ Benchmark_SequentialResidentPredict/Large/Warmed-8                   3  42493236
 Benchmark_SequentialResidentPredict/Large/Warmed-8                   3  42584945 ns/op        0 B/op   0 allocs/op
 Benchmark_SequentialResidentPredict/Large/Warmed-8                   3  42897333 ns/op        0 B/op   0 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  11.407s
+ok  github.com/GopherML/neuralnetwork/model  11.407s
 ```
 
 ### Raw Metal Output
@@ -1402,7 +1402,7 @@ ok  github.com/itsmontoya/neuralnetwork/model  11.407s
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialResidentPredict/Small/ColdFirstUse-8          2809  35793 ns/op  0 buffers/op  0 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  0 waits/op  23104 B/op  31 allocs/op
 Benchmark_SequentialResidentPredict/Small/ColdFirstUse-8          3190  35184 ns/op  0 buffers/op  0 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  0 waits/op  23104 B/op  31 allocs/op
@@ -1445,7 +1445,7 @@ Benchmark_SequentialResidentPredict/Large/Warmed-8                  75  1845369 
 Benchmark_SequentialResidentPredict/Large/Warmed-8                  62  2589017 ns/op   8.000 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op        0 upload-bytes/op  0 uploads/op  1.000 waits/op      960 B/op  25 allocs/op
 Benchmark_SequentialResidentPredict/Large/Warmed-8                  51  4080181 ns/op   8.000 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op        0 upload-bytes/op  0 uploads/op  1.000 waits/op      960 B/op  25 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  9.633s
+ok  github.com/GopherML/neuralnetwork/model  9.633s
 ```
 
 Longer warmed confirmation:
@@ -1453,7 +1453,7 @@ Longer warmed confirmation:
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialResidentPredict/Large/Warmed-8  613  3988034 ns/op  8.000 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  1.000 waits/op  960 B/op  25 allocs/op
 Benchmark_SequentialResidentPredict/Large/Warmed-8  247  4601772 ns/op  8.000 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  1.000 waits/op  960 B/op  25 allocs/op
@@ -1466,7 +1466,7 @@ Benchmark_SequentialResidentPredict/Large/Warmed-8  302  4391673 ns/op  8.000 bu
 Benchmark_SequentialResidentPredict/Large/Warmed-8  616  3604161 ns/op  8.000 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  1.000 waits/op  960 B/op  25 allocs/op
 Benchmark_SequentialResidentPredict/Large/Warmed-8  373  4266702 ns/op  8.000 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  1.000 waits/op  960 B/op  25 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  22.057s
+ok  github.com/GopherML/neuralnetwork/model  22.057s
 ```
 
 ### Legacy-Shape Raw Output
@@ -1587,7 +1587,7 @@ resident result is more than 17x faster than its corresponding default sample.
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialResidentBackward/Small/ColdFirstUse-8    1742  67237 ns/op  22048 B/op  12 allocs/op
 Benchmark_SequentialResidentBackward/Small/ColdFirstUse-8    1783  67065 ns/op  22048 B/op  12 allocs/op
@@ -1630,7 +1630,7 @@ Benchmark_SequentialResidentBackward/Large/Warmed-8             1  104632667 ns/
 Benchmark_SequentialResidentBackward/Large/Warmed-8             2   98997896 ns/op        0 B/op   0 allocs/op
 Benchmark_SequentialResidentBackward/Large/Warmed-8             1  104330166 ns/op        0 B/op   0 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  10.361s
+ok  github.com/GopherML/neuralnetwork/model  10.361s
 ```
 
 ### Raw Metal Output
@@ -1638,7 +1638,7 @@ ok  github.com/itsmontoya/neuralnetwork/model  10.361s
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialResidentBackward/Small/ColdFirstUse-8    1513  69096 ns/op   0 buffers/op  0 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  0 waits/op  23987 B/op  23 allocs/op
 Benchmark_SequentialResidentBackward/Small/ColdFirstUse-8    1714  69628 ns/op   0 buffers/op  0 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  0 waits/op  23984 B/op  23 allocs/op
@@ -1681,7 +1681,7 @@ Benchmark_SequentialResidentBackward/Large/Warmed-8            30  4097750 ns/op
 Benchmark_SequentialResidentBackward/Large/Warmed-8            32  4056811 ns/op  10.00 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  1.000 waits/op  1184 B/op  31 allocs/op
 Benchmark_SequentialResidentBackward/Large/Warmed-8            31  3621923 ns/op  10.00 buffers/op  1.000 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  1.000 waits/op  1184 B/op  31 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  10.442s
+ok  github.com/GopherML/neuralnetwork/model  10.442s
 ```
 
 ## Step 8: Complete Device-Resident Dense Training
@@ -1762,7 +1762,7 @@ training workload.
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialResidentTraining/TrainBatch/Small/ColdFirstUse-8  1132  96217 ns/op  43744 B/op  35 allocs/op
 Benchmark_SequentialResidentTraining/TrainBatch/Small/ColdFirstUse-8  1166  96803 ns/op  43748 B/op  35 allocs/op
@@ -1805,7 +1805,7 @@ Benchmark_SequentialResidentTraining/Fit/Large/Warmed-8                  1  1846
 Benchmark_SequentialResidentTraining/Fit/Large/Warmed-8                  1  184021625 ns/op  1181936 B/op  10 allocs/op
 Benchmark_SequentialResidentTraining/Fit/Large/Warmed-8                  1  185102875 ns/op  1181936 B/op  10 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  8.572s
+ok  github.com/GopherML/neuralnetwork/model  8.572s
 ```
 
 ### Raw Resident Metal Output
@@ -1813,7 +1813,7 @@ ok  github.com/itsmontoya/neuralnetwork/model  8.572s
 ```text
 goos: darwin
 goarch: arm64
-pkg: github.com/itsmontoya/neuralnetwork/model
+pkg: github.com/GopherML/neuralnetwork/model
 cpu: Apple M3
 Benchmark_SequentialResidentTraining/TrainBatch/Small/ColdFirstUse-8  1024  100209 ns/op  0 buffers/op  0 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  0 waits/op  49440 B/op  67 allocs/op
 Benchmark_SequentialResidentTraining/TrainBatch/Small/ColdFirstUse-8  1190  101374 ns/op  0 buffers/op  0 commands/op  0 download-bytes/op  0 downloads/op  0 upload-bytes/op  0 uploads/op  0 waits/op  49445 B/op  67 allocs/op
@@ -1856,7 +1856,7 @@ Benchmark_SequentialResidentTraining/Fit/Large/Warmed-8               15  670438
 Benchmark_SequentialResidentTraining/Fit/Large/Warmed-8               18  6787965 ns/op  35.00 buffers/op  3.000 commands/op  65556 download-bytes/op  2.000 downloads/op  1114112 upload-bytes/op  3.000 uploads/op  3.000 waits/op  1186408 B/op  114 allocs/op
 Benchmark_SequentialResidentTraining/Fit/Large/Warmed-8               18  6664167 ns/op  35.00 buffers/op  3.000 commands/op  65556 download-bytes/op  2.000 downloads/op  1114112 upload-bytes/op  3.000 uploads/op  3.000 waits/op  1186408 B/op  114 allocs/op
 PASS
-ok  github.com/itsmontoya/neuralnetwork/model  7.088s
+ok  github.com/GopherML/neuralnetwork/model  7.088s
 ```
 
 ### Raw Same-Shape Warmed Controls

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/testutil"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/internal/testutil"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_GradientClipping_ImplementsOptimizer(t *testing.T) {

@@ -11,7 +11,7 @@ with the package implementation. Prefer table-driven tests when behavior is
 deterministic and the expected values can be stated explicitly.
 
 Floating-point assertions should use helpers from
-`github.com/itsmontoya/neuralnetwork/internal/testutil` so tolerance choices and
+`github.com/GopherML/neuralnetwork/internal/testutil` so tolerance choices and
 failure messages stay consistent across packages.
 
 Benchmarks should wait until the implementation under test has correctness

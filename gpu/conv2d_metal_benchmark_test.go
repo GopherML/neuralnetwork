@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // Benchmark_Conv2DMetal measures isolated Scope.Conv2D across Float32, Float16,

@@ -3,7 +3,7 @@ package matrix_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Benchmark_ReductionCandidates(b *testing.B) {

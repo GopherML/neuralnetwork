@@ -3,7 +3,7 @@ package scratch_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/scratch"
+	"github.com/GopherML/neuralnetwork/internal/scratch"
 )
 
 var float32PoolResult []float32

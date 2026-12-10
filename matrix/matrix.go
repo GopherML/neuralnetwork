@@ -8,9 +8,9 @@ import (
 	"math/rand"
 	"runtime"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/internal/float32elementwise"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/float32elementwise"
 )
 
 const columnReductionAddMinCols = 16

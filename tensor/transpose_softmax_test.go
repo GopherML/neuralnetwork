@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func Test_TransposeInto_FastPathsBitExact(t *testing.T) {

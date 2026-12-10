@@ -3,7 +3,7 @@ package tensor
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32product"
+	"github.com/GopherML/neuralnetwork/internal/float32product"
 )
 
 // GemmShape returns the checked rank-two float32 product shape after explicit

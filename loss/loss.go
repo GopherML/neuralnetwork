@@ -1,7 +1,7 @@
 // Package loss defines training loss contracts and implementations.
 package loss
 
-import "github.com/itsmontoya/neuralnetwork/matrix"
+import "github.com/GopherML/neuralnetwork/matrix"
 
 // Loss evaluates predictions against targets and computes prediction gradients.
 type Loss interface {

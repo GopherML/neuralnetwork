@@ -3,8 +3,8 @@ package data_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_SequenceBatch_AccessorsReturnOwnedCopies(t *testing.T) {

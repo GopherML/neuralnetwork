@@ -8,7 +8,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 func newScope(device *deviceState, commands commandBuffer) (out *Scope) {

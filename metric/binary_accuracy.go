@@ -3,8 +3,8 @@ package metric
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 const defaultBinaryThreshold = 0.5

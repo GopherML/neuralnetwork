@@ -3,7 +3,7 @@ package tensor_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func Benchmark_TransposeInto(b *testing.B) {

@@ -1,6 +1,6 @@
 package gpu
 
-import "github.com/itsmontoya/neuralnetwork/internal/device"
+import "github.com/GopherML/neuralnetwork/internal/device"
 
 type backend interface {
 	newBuffer(count, bytes uint64, dtype DType) (buffer allocation, err error)

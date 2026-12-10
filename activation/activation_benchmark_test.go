@@ -3,8 +3,8 @@ package activation_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 var benchmarkActivationResult *matrix.Matrix

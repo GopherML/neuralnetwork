@@ -5,10 +5,10 @@ package scratch_test
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
-	"github.com/itsmontoya/neuralnetwork/internal/metaltest"
-	"github.com/itsmontoya/neuralnetwork/internal/scratch"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/metaltest"
+	"github.com/GopherML/neuralnetwork/internal/scratch"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_MatrixPool_EvictionReleasesResidency(t *testing.T) {

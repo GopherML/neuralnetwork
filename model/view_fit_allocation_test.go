@@ -3,7 +3,7 @@ package model
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/data"
+	"github.com/GopherML/neuralnetwork/data"
 )
 
 var allocationViewFitMetrics EpochMetrics

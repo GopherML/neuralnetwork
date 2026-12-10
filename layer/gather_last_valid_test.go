@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/testutil"
-	"github.com/itsmontoya/neuralnetwork/layer"
-	"github.com/itsmontoya/neuralnetwork/matrix"
-	"github.com/itsmontoya/neuralnetwork/model"
+	"github.com/GopherML/neuralnetwork/internal/testutil"
+	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/model"
 )
 
 func Test_GatherLastValid_ImplementsLayer(t *testing.T) {

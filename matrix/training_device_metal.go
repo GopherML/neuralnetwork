@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/internal/device"
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
 func categoricalCrossEntropyValueDevice(

@@ -1,6 +1,6 @@
 package optimizer
 
-import "github.com/itsmontoya/neuralnetwork/internal/f32"
+import "github.com/GopherML/neuralnetwork/internal/f32"
 
 // NewStepDecay constructs a schedule that decays by factor every stepSize epochs.
 func NewStepDecay(initialLearningRate, factor float32, stepSize int) (out *StepDecay, err error) {

@@ -3,7 +3,7 @@ package matrix
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32elementwise"
+	"github.com/GopherML/neuralnetwork/internal/float32elementwise"
 )
 
 var benchmarkElementwiseValuesSink []float32

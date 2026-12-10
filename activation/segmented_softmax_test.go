@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/activation"
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/internal/testutil"
-	"github.com/itsmontoya/neuralnetwork/matrix"
+	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/testutil"
+	"github.com/GopherML/neuralnetwork/matrix"
 )
 
 func Test_SegmentedSoftmax_Interfaces(t *testing.T) {

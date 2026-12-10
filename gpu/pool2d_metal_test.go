@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func refMaxPool2DFP64(input []float32, shape []int64, cfg Pool2DConfig) (out []float64) {

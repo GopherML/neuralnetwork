@@ -4,9 +4,9 @@ import (
 	"math"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/f32"
-	"github.com/itsmontoya/neuralnetwork/internal/testutil"
-	"github.com/itsmontoya/neuralnetwork/optimizer"
+	"github.com/GopherML/neuralnetwork/internal/f32"
+	"github.com/GopherML/neuralnetwork/internal/testutil"
+	"github.com/GopherML/neuralnetwork/optimizer"
 )
 
 func Test_NewAdam_UsesDefaults(t *testing.T) {

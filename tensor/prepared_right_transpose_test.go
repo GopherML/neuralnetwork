@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/internal/float32product"
+	"github.com/GopherML/neuralnetwork/internal/float32product"
 )
 
 func Test_Gemm_PreparedRightTranspose(t *testing.T) {

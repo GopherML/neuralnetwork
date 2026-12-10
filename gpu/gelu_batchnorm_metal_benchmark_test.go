@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // Benchmark_GELUMetal measures isolated Scope.GELU and Scope.GELUTanh latency
