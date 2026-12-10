@@ -2,6 +2,7 @@ package data_test
 
 import (
 	"errors"
+	"math"
 	"math/rand"
 	"reflect"
 	"sync"
@@ -566,6 +567,141 @@ func Test_SequenceSelectionViewsSupportDistinctOwnerConcurrency(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent distinct ViewSplit returned error: %v", err)
 		}
+	}
+}
+
+func Test_SequenceViews_BatchSelectionAndValidationErrors(t *testing.T) {
+	type invalidCall struct {
+		name string
+		run  func(*data.SequenceDataset, *data.SequenceBatch) error
+	}
+
+	var (
+		dataset  *data.SequenceDataset
+		batches  []*data.SequenceBatch
+		batch    *data.SequenceBatch
+		gotIDs   []int
+		injected error
+		calls    int
+		tests    []invalidCall
+		tt       invalidCall
+		err      error
+	)
+
+	dataset = mustSequenceDatasetWithSamples(t, 4)
+	if batches, err = dataset.Batches(4, nil); err != nil {
+		t.Fatalf("Batches returned error: %v", err)
+	}
+	batch = batches[0]
+
+	err = batch.WithSelectedRows([]int{1, 2}, data.ViewOnly, func(view *data.SequenceDatasetView) error {
+		if view.Copied() {
+			t.Fatal("contiguous sequence batch selection reported Copied() = true")
+		}
+		gotIDs, _ = sequenceDatasetViewIDs(t, view)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("SequenceBatch.WithSelectedRows contiguous returned error: %v", err)
+	}
+	if !reflect.DeepEqual(gotIDs, []int{2, 3}) {
+		t.Fatalf("contiguous sequence batch selection IDs = %v, want [2 3]", gotIDs)
+	}
+
+	tests = []invalidCall{
+		{
+			name: "dataset WithSelectedRows nil callback",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.WithSelectedRows([]int{0}, data.ViewOnly, nil)
+			},
+		},
+		{
+			name: "batch WithSelectedRows empty indexes",
+			run: func(_ *data.SequenceDataset, b *data.SequenceBatch) error {
+				return b.WithSelectedRows([]int{}, data.ViewOnly, func(*data.SequenceDatasetView) error { return nil })
+			},
+		},
+		{
+			name: "batch WithSelectedRows invalid policy",
+			run: func(_ *data.SequenceDataset, b *data.SequenceBatch) error {
+				return b.WithSelectedRows([]int{0}, data.ViewPolicy(99), func(*data.SequenceDatasetView) error { return nil })
+			},
+		},
+		{
+			name: "batch WithSelectedRows nil callback",
+			run: func(_ *data.SequenceDataset, b *data.SequenceBatch) error {
+				return b.WithSelectedRows([]int{0}, data.ViewOnly, nil)
+			},
+		},
+		{
+			name: "ViewBatches invalid policy",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.ViewBatches(2, nil, data.ViewPolicy(99), func(*data.SequenceDatasetView) error { return nil })
+			},
+		},
+		{
+			name: "ViewBatches nil callback",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.ViewBatches(2, nil, data.ViewOnly, nil)
+			},
+		},
+		{
+			name: "ViewSplit zero fraction",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.ViewSplit(0, nil, data.ViewOnly, func(_, _ *data.SequenceDatasetView) error { return nil })
+			},
+		},
+		{
+			name: "ViewSplit one fraction",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.ViewSplit(1, nil, data.ViewOnly, func(_, _ *data.SequenceDatasetView) error { return nil })
+			},
+		},
+		{
+			name: "ViewSplit NaN fraction",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.ViewSplit(float32(math.NaN()), nil, data.ViewOnly, func(_, _ *data.SequenceDatasetView) error { return nil })
+			},
+		},
+		{
+			name: "ViewSplit invalid policy",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.ViewSplit(0.5, nil, data.ViewPolicy(99), func(_, _ *data.SequenceDatasetView) error { return nil })
+			},
+		},
+		{
+			name: "ViewSplit nil callback",
+			run: func(d *data.SequenceDataset, _ *data.SequenceBatch) error {
+				return d.ViewSplit(0.5, nil, data.ViewOnly, nil)
+			},
+		},
+	}
+
+	for _, tt = range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err = tt.run(dataset, batch); err == nil {
+				t.Fatal("expected error, got nil")
+			}
+		})
+	}
+
+	injected = errors.New("injected sequence view failure")
+	err = dataset.ViewBatches(2, nil, data.ViewOnly, func(*data.SequenceDatasetView) error {
+		calls++
+		if calls == 2 {
+			return injected
+		}
+		return nil
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("ViewBatches error = %v, want injected error", err)
+	}
+
+	err = dataset.ViewSplit(0.5, nil, data.ViewOnly, func(_, _ *data.SequenceDatasetView) error {
+		return injected
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("ViewSplit error = %v, want injected error", err)
 	}
 }
 

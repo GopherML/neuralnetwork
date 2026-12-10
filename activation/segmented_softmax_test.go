@@ -305,3 +305,63 @@ func Test_SegmentedSoftmax_DestinationAllocations(t *testing.T) {
 		}
 	})
 }
+
+func Test_SegmentedSoftmax_NilZeroAndDestinationErrors(t *testing.T) {
+	type invalidReceiverCase struct {
+		name      string
+		segmented *activation.SegmentedSoftmax
+	}
+
+	var (
+		zeroSegmented activation.SegmentedSoftmax
+		valid         *activation.SegmentedSoftmax
+		input         *matrix.Matrix
+		output        *matrix.Matrix
+		gradient      *matrix.Matrix
+		wrongShape    *matrix.Matrix
+		err           error
+		receivers     []invalidReceiverCase
+		tt            invalidReceiverCase
+	)
+
+	input = mustMatrix(t, 1, 5, []float32{1, 2, 3, 1, -1})
+	output = mustMatrix(t, 1, 5, make([]float32, 5))
+	gradient = mustMatrix(t, 1, 5, []float32{1, -2, 0.5, 2, -1})
+	wrongShape = mustMatrix(t, 1, 4, make([]float32, 4))
+
+	if (*activation.SegmentedSoftmax)(nil).Widths() != nil {
+		t.Fatal("nil SegmentedSoftmax.Widths() != nil")
+	}
+
+	receivers = []invalidReceiverCase{
+		{name: "nil receiver", segmented: nil},
+		{name: "zero receiver", segmented: &zeroSegmented},
+	}
+
+	for _, tt = range receivers {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err = tt.segmented.Forward(input); err == nil {
+				t.Fatal("Forward error = nil, want error")
+			}
+			if err = tt.segmented.ForwardInto(input, output); err == nil {
+				t.Fatal("ForwardInto error = nil, want error")
+			}
+			if _, err = tt.segmented.Backward(input, gradient); err == nil {
+				t.Fatal("Backward error = nil, want error")
+			}
+			if err = tt.segmented.BackwardInto(input, gradient, output); err == nil {
+				t.Fatal("BackwardInto error = nil, want error")
+			}
+		})
+	}
+
+	if valid, err = activation.NewSegmentedSoftmax(2, 3); err != nil {
+		t.Fatalf("NewSegmentedSoftmax returned error: %v", err)
+	}
+	if err = valid.ForwardInto(input, wrongShape); err == nil {
+		t.Fatal("ForwardInto error = nil for wrong output shape")
+	}
+	if err = valid.BackwardInto(input, wrongShape, output); err == nil {
+		t.Fatal("BackwardInto error = nil for wrong gradient shape")
+	}
+}

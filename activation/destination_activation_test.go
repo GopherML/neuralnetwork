@@ -161,3 +161,79 @@ func Test_DestinationActivation_ValidatesDestinations(t *testing.T) {
 		})
 	}
 }
+
+func Test_Activation_ValidatesNilAndMismatchedInputs(t *testing.T) {
+	type testcase struct {
+		name     string
+		function activation.Activation
+	}
+
+	var (
+		tests []testcase
+		tt    testcase
+	)
+
+	tests = []testcase{
+		{name: "ELU", function: activation.ELU{}},
+		{name: "GELU", function: activation.GELU{}},
+		{name: "LeakyReLU", function: activation.LeakyReLU{}},
+		{name: "Linear", function: activation.Linear{}},
+		{name: "ReLU", function: activation.ReLU{}},
+		{name: "Sigmoid", function: activation.Sigmoid{}},
+		{name: "Softmax", function: activation.Softmax{}},
+		{name: "Tanh", function: activation.Tanh{}},
+	}
+
+	for _, tt = range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				destinationFunction activation.DestinationActivation
+				input               *matrix.Matrix
+				output              *matrix.Matrix
+				outputGradient      *matrix.Matrix
+				wrongGradient       *matrix.Matrix
+				inputGradient       *matrix.Matrix
+				zeroMatrix          matrix.Matrix
+				err                 error
+			)
+
+			destinationFunction = tt.function.(activation.DestinationActivation)
+			input = mustMatrix(t, 1, 2, []float32{-1, 2})
+			output = mustMatrix(t, 1, 2, []float32{0, 0})
+			outputGradient = mustMatrix(t, 1, 2, []float32{3, 4})
+			wrongGradient = mustMatrix(t, 2, 1, []float32{3, 4})
+			inputGradient = mustMatrix(t, 1, 2, []float32{0, 0})
+
+			if _, err = tt.function.Forward(nil); err == nil {
+				t.Fatal("Forward(nil) error = nil, want error")
+			}
+			if _, err = tt.function.Forward(&zeroMatrix); err == nil {
+				t.Fatal("Forward(zero) error = nil, want error")
+			}
+			if err = destinationFunction.ForwardInto(nil, output); err == nil {
+				t.Fatal("ForwardInto(nil, output) error = nil, want error")
+			}
+			if err = destinationFunction.ForwardInto(&zeroMatrix, output); err == nil {
+				t.Fatal("ForwardInto(zero, output) error = nil, want error")
+			}
+			if _, err = tt.function.Backward(nil, outputGradient); err == nil {
+				t.Fatal("Backward(nil, grad) error = nil, want error")
+			}
+			if _, err = tt.function.Backward(input, nil); err == nil {
+				t.Fatal("Backward(input, nil) error = nil, want error")
+			}
+			if _, err = tt.function.Backward(input, wrongGradient); err == nil {
+				t.Fatal("Backward(input, wrongGrad) error = nil, want error")
+			}
+			if err = destinationFunction.BackwardInto(nil, outputGradient, inputGradient); err == nil {
+				t.Fatal("BackwardInto(nil, grad, out) error = nil, want error")
+			}
+			if err = destinationFunction.BackwardInto(input, nil, inputGradient); err == nil {
+				t.Fatal("BackwardInto(input, nil, out) error = nil, want error")
+			}
+			if err = destinationFunction.BackwardInto(input, wrongGradient, inputGradient); err == nil {
+				t.Fatal("BackwardInto(input, wrongGrad, out) error = nil, want error")
+			}
+		})
+	}
+}

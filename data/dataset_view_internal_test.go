@@ -260,3 +260,54 @@ func matrixStoragePointer(value *matrix.Matrix) (pointer uintptr) {
 	pointer = storage.Pointer()
 	return pointer
 }
+
+func Test_DatasetInternalValidationHelpers(t *testing.T) {
+	var (
+		valid       *matrix.Matrix
+		mismatched  *matrix.Matrix
+		zeroMatrix  matrix.Matrix
+		zeroView    DatasetView
+		corruptView *DatasetView
+		err         error
+	)
+
+	valid = mustOwnedMatrix(t, 2, 2, []float32{1, 2, 3, 4})
+	mismatched = mustOwnedMatrix(t, 1, 1, []float32{5})
+
+	if _, err = newBatch(valid, mismatched); err == nil {
+		t.Fatal("newBatch mismatched error = nil, want error")
+	}
+	if _, err = newDataset(valid, mismatched); err == nil {
+		t.Fatal("newDataset mismatched error = nil, want error")
+	}
+	if _, err = newDatasetView("data: test view", valid, mismatched, false); err == nil {
+		t.Fatal("newDatasetView mismatched error = nil, want error")
+	}
+	if err = withSelectedDatasetRows("data: test view", valid, valid, []int{99}, nil); err == nil {
+		t.Fatal("withSelectedDatasetRows invalid input index error = nil, want error")
+	}
+	if err = withSelectedDatasetRows("data: test view", valid, mismatched, []int{1}, nil); err == nil {
+		t.Fatal("withSelectedDatasetRows invalid target index error = nil, want error")
+	}
+
+	(*DatasetView)(nil).expire()
+	zeroView.expire()
+
+	if corruptView, err = newDatasetView("data: test view", valid, valid, false); err != nil {
+		t.Fatalf("newDatasetView returned error: %v", err)
+	}
+	corruptView.state.targets = mismatched
+	if err = corruptView.validate(); err == nil {
+		t.Fatal("corrupt DatasetView.validate error = nil, want error")
+	}
+
+	if err = validateMatrix("zero", &zeroMatrix); err == nil {
+		t.Fatal("validateMatrix(zero) error = nil, want error")
+	}
+	if err = validateMatrixShape("nil", nil, 1, 1); err == nil {
+		t.Fatal("validateMatrixShape(nil) error = nil, want error")
+	}
+	if _, err = matrixRows(valid, []int{99}); err == nil {
+		t.Fatal("matrixRows(out of range) error = nil, want error")
+	}
+}

@@ -853,6 +853,112 @@ func Test_Dataset_SplitRejectsInvalidFraction(t *testing.T) {
 	}
 }
 
+func Test_Dataset_ValidateAndNilZeroContracts(t *testing.T) {
+	type receiverCase struct {
+		name    string
+		dataset *data.Dataset
+	}
+
+	type batchCase struct {
+		name  string
+		batch *data.Batch
+	}
+
+	var (
+		valid        *data.Dataset
+		zeroDataset  data.Dataset
+		zeroBatch    data.Batch
+		datasetCases []receiverCase
+		batchCases   []batchCase
+		dstInputs    *matrix.Matrix
+		dstTargets   *matrix.Matrix
+		err          error
+	)
+
+	valid = mustDatasetWithSamples(t, 3)
+	if err = valid.Validate(); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+
+	dstInputs = mustMatrix(t, 1, 2, []float32{0, 0})
+	dstTargets = mustMatrix(t, 1, 1, []float32{0})
+
+	datasetCases = []receiverCase{
+		{name: "nil", dataset: nil},
+		{name: "zero", dataset: &zeroDataset},
+	}
+
+	for _, tt := range datasetCases {
+		t.Run("dataset_"+tt.name, func(t *testing.T) {
+			if err = tt.dataset.Validate(); err == nil {
+				t.Fatal("Validate error = nil, want error")
+			}
+			if err = tt.dataset.WithRowView(0, 1, func(*data.DatasetView) error { return nil }); err == nil {
+				t.Fatal("WithRowView error = nil, want error")
+			}
+			if _, err = tt.dataset.Inputs(); err == nil {
+				t.Fatal("Inputs error = nil, want error")
+			}
+			if _, err = tt.dataset.Targets(); err == nil {
+				t.Fatal("Targets error = nil, want error")
+			}
+			if err = tt.dataset.InputsInto(dstInputs); err == nil {
+				t.Fatal("InputsInto error = nil, want error")
+			}
+			if err = tt.dataset.TargetsInto(dstTargets); err == nil {
+				t.Fatal("TargetsInto error = nil, want error")
+			}
+			if err = tt.dataset.SelectRowsInto([]int{0}, dstInputs, dstTargets); err == nil {
+				t.Fatal("SelectRowsInto error = nil, want error")
+			}
+			if tt.dataset.SampleCount() != 0 || tt.dataset.InputSize() != 0 || tt.dataset.TargetSize() != 0 {
+				t.Fatal("invalid dataset dimensions are not zero")
+			}
+			if _, err = tt.dataset.Batches(1, nil); err == nil {
+				t.Fatal("Batches error = nil, want error")
+			}
+			if _, _, err = tt.dataset.Split(0.5, nil); err == nil {
+				t.Fatal("Split error = nil, want error")
+			}
+		})
+	}
+
+	batchCases = []batchCase{
+		{name: "nil", batch: nil},
+		{name: "zero", batch: &zeroBatch},
+	}
+
+	for _, tt := range batchCases {
+		t.Run("batch_"+tt.name, func(t *testing.T) {
+			if err = tt.batch.WithRowView(0, 1, func(*data.DatasetView) error { return nil }); err == nil {
+				t.Fatal("WithRowView error = nil, want error")
+			}
+			if _, err = tt.batch.Inputs(); err == nil {
+				t.Fatal("Inputs error = nil, want error")
+			}
+			if _, err = tt.batch.Targets(); err == nil {
+				t.Fatal("Targets error = nil, want error")
+			}
+			if err = tt.batch.InputsInto(dstInputs); err == nil {
+				t.Fatal("InputsInto error = nil, want error")
+			}
+			if err = tt.batch.TargetsInto(dstTargets); err == nil {
+				t.Fatal("TargetsInto error = nil, want error")
+			}
+			if tt.batch.SampleCount() != 0 {
+				t.Fatal("invalid batch SampleCount is not zero")
+			}
+		})
+	}
+
+	if err = valid.SelectRowsInto([]int{0}, dstInputs, nil); err == nil {
+		t.Fatal("SelectRowsInto(nil targets) error = nil, want error")
+	}
+	if _, _, err = mustDatasetWithSamples(t, 1).Split(0.5, nil); err == nil {
+		t.Fatal("Split(1 sample, 0.5) error = nil, want empty split error")
+	}
+}
+
 func mustDatasetWithSamples(tb testing.TB, samples int) (dataset *data.Dataset) {
 	var (
 		inputValues  []float32
