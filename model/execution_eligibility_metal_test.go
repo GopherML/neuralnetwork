@@ -26,6 +26,13 @@ func Test_DenseMatMulOperations(t *testing.T) {
 			outputSize: math.MaxInt,
 			want:       math.MaxUint64,
 		},
+		{
+			name:       "second multiply overflow",
+			rows:       2,
+			inputSize:  math.MaxInt,
+			outputSize: 2,
+			want:       math.MaxUint64,
+		},
 	}
 
 	var test testcase

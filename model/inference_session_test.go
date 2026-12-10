@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/GopherML/neuralnetwork/activation"
+	"github.com/GopherML/neuralnetwork/data"
 	"github.com/GopherML/neuralnetwork/layer"
 	"github.com/GopherML/neuralnetwork/loss"
 	"github.com/GopherML/neuralnetwork/matrix"
@@ -405,4 +406,125 @@ func (p *panicOnceActivation) Backward(
 ) (inputGradient *matrix.Matrix, err error) {
 	inputGradient, err = outputGradient.Clone()
 	return inputGradient, err
+}
+
+func Test_InferenceSession_PredictWithLengthsAndErrors(t *testing.T) {
+	t.Run("nil and unready owners", func(t *testing.T) {
+		var (
+			nilOwner   *model.Sequential
+			emptyOwner *model.Sequential
+			custom     *model.Sequential
+			err        error
+		)
+
+		if _, err = nilOwner.NewInferenceSession(); err == nil {
+			t.Fatal("nil owner NewInferenceSession error = nil, want error")
+		}
+		if emptyOwner, err = model.NewSequential(); err != nil {
+			t.Fatalf("NewSequential empty returned error: %v", err)
+		}
+		if _, err = emptyOwner.NewInferenceSession(); err == nil {
+			t.Fatal("empty owner NewInferenceSession error = nil, want error")
+		}
+		if custom, err = model.NewSequential(&recordingLayer{}); err != nil {
+			t.Fatalf("NewSequential custom returned error: %v", err)
+		}
+		if _, err = custom.NewInferenceSession(); err == nil {
+			t.Fatal("unsupported layer NewInferenceSession error = nil, want error")
+		}
+	})
+
+	t.Run("nil session operations", func(t *testing.T) {
+		var (
+			nilSession  *model.InferenceSession
+			input       *matrix.Matrix
+			destination *matrix.Matrix
+			err         error
+		)
+
+		input = mustMatrix(t, 1, 2, []float32{1, 2})
+		destination = mustMatrix(t, 1, 2, []float32{0, 0})
+		if err = nilSession.Close(); err != nil {
+			t.Fatalf("nil Close returned error: %v", err)
+		}
+		if _, err = nilSession.Predict(input); !errors.Is(err, model.ErrInferenceSessionClosed) {
+			t.Fatalf("nil Predict error = %v, want ErrInferenceSessionClosed", err)
+		}
+		if err = nilSession.PredictInto(input, destination); !errors.Is(err, model.ErrInferenceSessionClosed) {
+			t.Fatalf("nil PredictInto error = %v, want ErrInferenceSessionClosed", err)
+		}
+		if _, err = nilSession.PredictWithLengths(input, nil); !errors.Is(err, model.ErrInferenceSessionClosed) {
+			t.Fatalf("nil PredictWithLengths error = %v, want ErrInferenceSessionClosed", err)
+		}
+	})
+
+	t.Run("PredictInto errors", func(t *testing.T) {
+		var (
+			network       *model.Sequential
+			session       *model.InferenceSession
+			input         *matrix.Matrix
+			wrongShapeDst *matrix.Matrix
+			err           error
+		)
+
+		network = newInferenceSessionNetwork(t)
+		if session, err = network.NewInferenceSession(); err != nil {
+			t.Fatalf("NewInferenceSession returned error: %v", err)
+		}
+		defer session.Close()
+
+		input = mustMatrix(t, 1, 2, []float32{1, 2})
+		wrongShapeDst = mustMatrix(t, 2, 2, []float32{0, 0, 0, 0})
+		if err = session.PredictInto(nil, wrongShapeDst); err == nil {
+			t.Fatal("PredictInto error = nil for nil input")
+		}
+		if err = session.PredictInto(input, wrongShapeDst); err == nil {
+			t.Fatal("PredictInto error = nil for shape mismatch destination")
+		}
+	})
+
+	t.Run("PredictWithLengths", func(t *testing.T) {
+		var (
+			shape     layer.SequenceShape
+			gather    *layer.GatherLastValid
+			network   *model.Sequential
+			session   *model.InferenceSession
+			input     *matrix.Matrix
+			lengths   *data.SequenceLengths
+			reference *matrix.Matrix
+			output    *matrix.Matrix
+			err       error
+		)
+
+		if shape, err = layer.NewSequenceShape(3, 2); err != nil {
+			t.Fatalf("NewSequenceShape returned error: %v", err)
+		}
+		if gather, err = layer.NewGatherLastValid(shape); err != nil {
+			t.Fatalf("NewGatherLastValid returned error: %v", err)
+		}
+		if network, err = model.NewSequential(gather); err != nil {
+			t.Fatalf("NewSequential returned error: %v", err)
+		}
+		input = mustMatrix(t, 2, 6, []float32{
+			1, 2, 3, 4, 5, 6,
+			10, 20, 30, 40, 50, 60,
+		})
+		if lengths, err = data.NewSequenceLengths(3, []int{2, 1}); err != nil {
+			t.Fatalf("NewSequenceLengths returned error: %v", err)
+		}
+		if reference, err = network.PredictWithLengths(input, lengths); err != nil {
+			t.Fatalf("reference PredictWithLengths returned error: %v", err)
+		}
+		if session, err = network.NewInferenceSession(); err != nil {
+			t.Fatalf("NewInferenceSession returned error: %v", err)
+		}
+		defer session.Close()
+		if output, err = session.PredictWithLengths(input, lengths); err != nil {
+			t.Fatalf("session PredictWithLengths returned error: %v", err)
+		}
+		requireMatrixValues(t, output, mustValues(t, reference))
+		if _, err = session.PredictWithLengths(input, nil); err == nil {
+			t.Fatal("session PredictWithLengths error = nil for nil lengths")
+		}
+	})
 }

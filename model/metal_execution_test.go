@@ -4,12 +4,15 @@ package model_test
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/GopherML/neuralnetwork/data"
 	"github.com/GopherML/neuralnetwork/internal/device"
 	"github.com/GopherML/neuralnetwork/internal/metaltest"
 	"github.com/GopherML/neuralnetwork/layer"
+	"github.com/GopherML/neuralnetwork/loss"
 	"github.com/GopherML/neuralnetwork/matrix"
 	"github.com/GopherML/neuralnetwork/model"
 )
@@ -351,4 +354,152 @@ func requireModelMetalCounters(
 			waits,
 		)
 	}
+}
+
+func Test_SequentialMetalLengthAwareAndAbortPaths(t *testing.T) {
+	requireModelMetal(t)
+	t.Cleanup(func() {
+		runtime.GC()
+		runtime.GC()
+	})
+
+	const (
+		rows        = 256
+		steps       = 2
+		featureSize = 128
+	)
+
+	seqShape, err := layer.NewSequenceShape(steps, featureSize)
+	if err != nil {
+		t.Fatalf("NewSequenceShape returned error: %v", err)
+	}
+	gather, err := layer.NewGatherLastValid(seqShape)
+	if err != nil {
+		t.Fatalf("NewGatherLastValid returned error: %v", err)
+	}
+	dense, err := layer.NewDense(featureSize, featureSize, metalExecutionInitializer)
+	if err != nil {
+		t.Fatalf("NewDense returned error: %v", err)
+	}
+	net, err := model.NewSequential(gather, dense)
+	if err != nil {
+		t.Fatalf("NewSequential returned error: %v", err)
+	}
+
+	input := metalExecutionMatrix(t, rows, steps*featureSize, 0.25)
+	targets := metalExecutionMatrix(t, rows, featureSize, 0.1)
+	lengthValues := make([]int, rows)
+	for i := range lengthValues {
+		lengthValues[i] = (i % steps) + 1
+	}
+	lengths, err := data.NewSequenceLengths(steps, lengthValues)
+	if err != nil {
+		t.Fatalf("NewSequenceLengths returned error: %v", err)
+	}
+
+	t.Run("PredictWithLengths, BackwardWithLengths, and TrainBatchWithLengths on Metal", func(t *testing.T) {
+		out, err := net.PredictWithLengths(input, lengths)
+		if err != nil {
+			t.Fatalf("PredictWithLengths returned error: %v", err)
+		}
+		if out.Rows() != rows || out.Cols() != featureSize {
+			t.Fatalf("output shape = %dx%d, want %dx%d", out.Rows(), out.Cols(), rows, featureSize)
+		}
+		if _, err = net.BackwardWithLengths(targets); err != nil {
+			t.Fatalf("BackwardWithLengths returned error: %v", err)
+		}
+		// Non-SGD optimizer triggers fallback barrier in trainPreparedWithLengths
+		if _, err = net.TrainBatchWithLengths(input, targets, lengths, loss.MeanSquaredError{}, &recordingOptimizer{}); err != nil {
+			t.Fatalf("TrainBatchWithLengths returned error: %v", err)
+		}
+	})
+
+	t.Run("Error abort paths on Metal", func(t *testing.T) {
+		badDense, _ := layer.NewDense(featureSize+1, featureSize, metalExecutionInitializer)
+		badPredNet, _ := model.NewSequential(gather, dense, badDense)
+		if _, err := badPredNet.PredictWithLengths(input, lengths); err == nil {
+			t.Fatal("PredictWithLengths error = nil, want error")
+		}
+		if _, err := badPredNet.TrainBatchWithLengths(input, targets, lengths, loss.MeanSquaredError{}, &recordingOptimizer{}); err == nil {
+			t.Fatal("TrainBatchWithLengths error = nil, want error")
+		}
+
+		badBwdNet, _ := model.NewSequential(&backwardErrorLayer{err: errors.New("bwd boom")}, gather, dense)
+		if _, err := badBwdNet.PredictWithLengths(input, lengths); err != nil {
+			t.Fatalf("PredictWithLengths returned error: %v", err)
+		}
+		if _, err := badBwdNet.BackwardWithLengths(targets); err == nil {
+			t.Fatal("BackwardWithLengths error = nil, want error")
+		}
+
+		badOrdBwdNet, _ := model.NewSequential(dense, &backwardErrorLayer{err: errors.New("ord bwd boom")})
+		if _, err := badOrdBwdNet.Predict(targets); err != nil {
+			t.Fatalf("Predict returned error: %v", err)
+		}
+		if _, err := badOrdBwdNet.Backward(targets); err == nil {
+			t.Fatal("Backward error = nil, want error")
+		}
+	})
+
+	t.Run("Panic abort paths on Metal", func(t *testing.T) {
+		panicAct, _ := layer.NewActivation(&panicAlwaysActivation{})
+		panicBwdAct, _ := layer.NewActivation(&panicOnBackwardActivation{})
+		panicOrdBwdNet, _ := model.NewSequential(dense, panicBwdAct)
+		if _, err := panicOrdBwdNet.Predict(targets); err != nil {
+			t.Fatalf("Predict returned error: %v", err)
+		}
+		panicOrdNet, _ := model.NewSequential(dense, panicAct)
+		expectPanic := func(name string, fn func()) {
+			t.Helper()
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s did not panic", name)
+				}
+			}()
+			fn()
+		}
+
+		expectPanic("Backward panic", func() {
+			_, _ = panicOrdBwdNet.Backward(targets)
+		})
+		expectPanic("TrainBatch panic", func() {
+			_, _ = panicOrdNet.TrainBatch(targets, targets, loss.MeanSquaredError{}, &recordingOptimizer{})
+		})
+
+		panicSeqNet, _ := model.NewSequential(gather, dense, panicAct)
+		expectPanic("PredictWithLengths panic", func() {
+			_, _ = panicSeqNet.PredictWithLengths(input, lengths)
+		})
+		expectPanic("TrainBatchWithLengths panic", func() {
+			_, _ = panicSeqNet.TrainBatchWithLengths(input, targets, lengths, loss.MeanSquaredError{}, &recordingOptimizer{})
+		})
+
+		panicBwdSeqNet, _ := model.NewSequential(gather, dense, panicBwdAct)
+		if _, err := panicBwdSeqNet.PredictWithLengths(input, lengths); err != nil {
+			t.Fatalf("PredictWithLengths returned error: %v", err)
+		}
+		expectPanic("BackwardWithLengths panic", func() {
+			_, _ = panicBwdSeqNet.BackwardWithLengths(targets)
+		})
+	})
+}
+
+type panicAlwaysActivation struct{}
+
+func (panicAlwaysActivation) Forward(*matrix.Matrix) (*matrix.Matrix, error) {
+	panic("metal forward panic")
+}
+
+func (panicAlwaysActivation) Backward(*matrix.Matrix, *matrix.Matrix) (*matrix.Matrix, error) {
+	panic("metal backward panic")
+}
+
+type panicOnBackwardActivation struct{}
+
+func (panicOnBackwardActivation) Forward(input *matrix.Matrix) (*matrix.Matrix, error) {
+	return input.Clone()
+}
+
+func (panicOnBackwardActivation) Backward(*matrix.Matrix, *matrix.Matrix) (*matrix.Matrix, error) {
+	panic("metal backward-only panic")
 }

@@ -22,4 +22,10 @@ func Test_InferenceSession_InUseLifecycle(t *testing.T) {
 	if err = session.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
+
+	var nilSession *InferenceSession
+	nilSession.endUse()
+	if err = nilSession.Close(); err != nil {
+		t.Fatalf("nil Close returned error: %v", err)
+	}
 }

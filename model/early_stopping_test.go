@@ -24,6 +24,14 @@ func Test_NewEarlyStopping(t *testing.T) {
 	}
 
 	testutil.RequireAlmostEqual(t, earlyStopping.MinDelta(), 0.01, epsilon)
+
+	var nilEarlyStopping *model.EarlyStopping
+	if nilEarlyStopping.Patience() != 0 {
+		t.Fatalf("nil Patience = %d, want 0", nilEarlyStopping.Patience())
+	}
+	if nilEarlyStopping.MinDelta() != 0 {
+		t.Fatalf("nil MinDelta = %g, want 0", nilEarlyStopping.MinDelta())
+	}
 }
 
 func Test_NewEarlyStopping_ValidatesConfig(t *testing.T) {
