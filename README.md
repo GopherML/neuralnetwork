@@ -1,10 +1,21 @@
-# neuralnetwork
+# NeuralNetwork &emsp; [![GoDoc][GoDoc Badge]][GoDoc URL] [![Coverage][Coverage Badge]][Coverage URL] [![CI][CI Badge]][CI URL] [![Go Version][Go Version Badge]][Go Version URL] [![MIT licensed][License Badge]][License URL]
+
+[GoDoc Badge]: https://pkg.go.dev/badge/github.com/GopherML/neuralnetwork
+[GoDoc URL]: https://pkg.go.dev/github.com/GopherML/neuralnetwork
+[Coverage Badge]: https://codecov.io/gh/GopherML/neuralnetwork/branch/main/graph/badge.svg
+[Coverage URL]: https://codecov.io/gh/GopherML/neuralnetwork
+[CI Badge]: https://github.com/GopherML/neuralnetwork/actions/workflows/ci.yml/badge.svg
+[CI URL]: https://github.com/GopherML/neuralnetwork/actions/workflows/ci.yml
+[Go Version Badge]: https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white
+[Go Version URL]: go.mod
+[License Badge]: https://img.shields.io/badge/license-MIT-blue.svg
+[License URL]: https://github.com/itsmontoya/streambuf/blob/main/LICENSE
+
+
+![NeuralNetwork billboard](billboard.webp)
 
 GopherML's core pure-Go tensor, neural network, ARM64 NEON, and Apple Silicon Metal GPU compute engine.
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/GopherML/neuralnetwork.svg)](https://pkg.go.dev/github.com/GopherML/neuralnetwork)
-[![Go Version](https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white)](go.mod)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## Highlights
 
