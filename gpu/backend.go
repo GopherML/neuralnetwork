@@ -27,6 +27,7 @@ type commandBuffer interface {
 	encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error)
 	encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) (err error)
 	encodeScale(input, destination allocation, scale float32) (err error)
+	encodeAddRowVector(values, rowVector allocation, rows, cols uint32) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, weightDType, biasDType DType) (err error)
@@ -139,6 +140,10 @@ func (m metalCommandBuffer) encodeLeakyReLU(input, destination allocation, alpha
 
 func (m metalCommandBuffer) encodeScale(input, destination allocation, scale float32) (err error) {
 	return m.EncodeTensorScale(input.(*device.Buffer), destination.(*device.Buffer), scale)
+}
+
+func (m metalCommandBuffer) encodeAddRowVector(values, rowVector allocation, rows, cols uint32) (err error) {
+	return m.EncodeAddRowVector(values.(*device.Buffer), rowVector.(*device.Buffer), rows, cols)
 }
 
 func (m metalCommandBuffer) encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error) {
