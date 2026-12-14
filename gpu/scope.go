@@ -298,6 +298,63 @@ func (s *Scope) Scale(input, destination *Tensor, scale float32) (err error) {
 	return nil
 }
 
+// AddRowVector records an in-place FP32 row-vector addition
+// (values[..., c] += rowVector[c]) for a tensor of rank 2 or higher and a
+// 1D rowVector matching its trailing dimension. Both tensors must be Float32
+// on the scope's device, must not alias each other (including through
+// Tensor.View), and must have rows, cols, and element count within uint32.
+func (s *Scope) AddRowVector(values, rowVector *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if values == nil || values.state == nil || rowVector == nil || rowVector.state == nil {
+		return state.reject("add row vector", fmt.Errorf("%w: missing values or row vector", ErrInvalid))
+	}
+	var (
+		valStorage = values.state.storage
+		rowStorage = rowVector.state.storage
+	)
+	if valStorage.dtype != Float32 {
+		return state.reject("add row vector", fmt.Errorf("%w: add row vector requires float32 tensors, got %s", ErrInvalid, valStorage.dtype))
+	}
+	if rowStorage.dtype != Float32 {
+		return state.reject("add row vector", fmt.Errorf("%w: add row vector requires float32 tensors, got %s", ErrInvalid, rowStorage.dtype))
+	}
+	if valStorage == rowStorage {
+		return state.reject("add row vector", fmt.Errorf("%w: values and row vector must not alias", ErrInvalid))
+	}
+	if len(values.state.shape) < 2 {
+		return state.reject("add row vector", fmt.Errorf("%w: values must have rank at least 2, got %d", ErrInvalid, len(values.state.shape)))
+	}
+	if len(rowVector.state.shape) != 1 {
+		return state.reject("add row vector", fmt.Errorf("%w: row vector must be 1D, got rank %d", ErrInvalid, len(rowVector.state.shape)))
+	}
+	var (
+		cols = values.state.shape[len(values.state.shape)-1]
+		rows = int64(1)
+	)
+	if rowVector.state.shape[0] != cols {
+		return state.reject("add row vector", fmt.Errorf("%w: row vector length %d does not match trailing dimension %d", ErrInvalid, rowVector.state.shape[0], cols))
+	}
+	for _, dim := range values.state.shape[:len(values.state.shape)-1] {
+		rows *= dim
+	}
+	if rows <= 0 || cols <= 0 || rows > math.MaxUint32 || cols > math.MaxUint32 || valStorage.count > math.MaxUint32 {
+		return state.reject("add row vector", fmt.Errorf("%w: tensor dimensions exceed the Metal add row vector index range", ErrInvalid))
+	}
+	if err = state.acquire(values, rowVector); err != nil {
+		return state.reject("add row vector", err)
+	}
+	if err = state.commands.encodeAddRowVector(valStorage.buffer, rowStorage.buffer, uint32(rows), uint32(cols)); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode add row vector: %w", err)
+	}
+	return nil
+}
+
 // AddBroadcast records an elementwise FP32 sum using ONNX/NumPy right-aligned
 // multidirectional broadcasting for ranks 1 through 6. Operands must be
 // Float32 on the scope's device with at most 2³²−1 elements each, and
