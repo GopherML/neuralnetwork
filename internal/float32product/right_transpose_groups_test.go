@@ -16,9 +16,9 @@ func TestRightTransposeGroupWorkerCount(t *testing.T) {
 		}{
 			{name: "incomplete tile", groups: 2, inner: 1 << 20, cols: 3, threads: 8, want: 1},
 			{name: "one complete tile", groups: 2, inner: 1 << 20, cols: 7, threads: 8, want: 1},
-			{name: "below threshold", groups: 1, inner: 2048, cols: 255, threads: 8, want: 1},
-			{name: "exact threshold", groups: 1, inner: 2048, cols: 256, threads: 8, want: 2},
-			{name: "groups share dispatch", groups: 2, inner: 2048, cols: 129, threads: 8, want: 2},
+			{name: "below threshold", groups: 1, inner: 2048, cols: 63, threads: 8, want: 1},
+			{name: "exact threshold", groups: 1, inner: 2048, cols: 64, threads: 8, want: 2},
+			{name: "groups share dispatch", groups: 2, inner: 2048, cols: 33, threads: 8, want: 2},
 			{name: "one scheduler thread", groups: 9, inner: 2048, cols: 8192, threads: 1, want: 1},
 			{name: "limited scheduler threads", groups: 2, inner: 2048, cols: 8192, threads: 4, want: 4},
 			{name: "worker cap", groups: 2, inner: 2048, cols: 8192, threads: 16, want: 8},
@@ -42,9 +42,9 @@ func TestRightTransposeGroupsAgainstOrderedReference(t *testing.T) {
 			name                       string
 			rows, inner, cols, workers int
 		}{
-			{name: "standalone pair below threshold", rows: 2, inner: 2048, cols: 255, workers: 1},
-			{name: "standalone pair with column tail", rows: 2, inner: 2049, cols: 513, workers: 4},
-			{name: "irregular split and column tail", rows: 3, inner: 2048, cols: 519, workers: 4},
+			{name: "standalone pair below threshold", rows: 2, inner: 2048, cols: 63, workers: 1},
+			{name: "standalone pair with column tail", rows: 2, inner: 2049, cols: 129, workers: 4},
+			{name: "irregular split and column tail", rows: 3, inner: 2048, cols: 135, workers: 4},
 			{name: "one remainder row", rows: 4, inner: 2049, cols: 513, workers: 8},
 			{name: "two remainder rows", rows: 5, inner: 8192, cols: 139, workers: 8},
 			{name: "nine complete groups", rows: 27, inner: 2048, cols: 513, workers: 8},

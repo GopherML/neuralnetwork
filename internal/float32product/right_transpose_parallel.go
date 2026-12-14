@@ -9,7 +9,7 @@ const (
 	rightTransposeColumnTile            = 4
 	rightTransposeWeightsPerWorker      = 1 << 19 // 2 MiB of FP32 weights
 	rightTransposeMaxWorkers            = 8
-	rightTransposeGroupWeightsPerWorker = 1 << 18 // 1 MiB of FP32 weight visits
+	rightTransposeGroupWeightsPerWorker = 1 << 16 // 256 KiB of FP32 weight visits
 	rightTransposeGroupMaxWorkers       = 8
 )
 
