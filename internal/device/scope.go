@@ -417,6 +417,64 @@ func (s *Scope) EncodeTensorLeakyReLUFloat16(input, result *Buffer, alpha float3
 	return err
 }
 
+func validateQuantizeDequantizeParams(scale, zeroPoint, qMin, qMax float32) (err error) {
+	if !(scale > 0 && scale <= math.MaxFloat32) {
+		return errors.New("device: quantize dequantize scale must be finite and positive")
+	}
+	if math.IsNaN(float64(zeroPoint)) || math.IsInf(float64(zeroPoint), 0) ||
+		math.IsNaN(float64(qMin)) || math.IsInf(float64(qMin), 0) ||
+		math.IsNaN(float64(qMax)) || math.IsInf(float64(qMax), 0) ||
+		qMin > qMax {
+		return errors.New("device: quantize dequantize zeroPoint, qMin, and qMax must be finite with qMin <= qMax")
+	}
+	return nil
+}
+
+// EncodeTensorQuantizeDequantize applies fused per-tensor fake quantization
+// ((clamp(rint(x/scale) + zeroPoint, qMin, qMax) - zeroPoint) * scale) to an
+// FP32 buffer into a disjoint FP32 destination buffer of matching length.
+func (s *Scope) EncodeTensorQuantizeDequantize(input, result *Buffer, scale, zeroPoint, qMin, qMax float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = validateQuantizeDequantizeParams(scale, zeroPoint, qMin, qMax); err != nil {
+		return err
+	}
+	if err = s.validateUnaryTensorBuffers(input, result, "quantize dequantize", "quantize dequantize input", "quantize dequantize destination"); err != nil {
+		return err
+	}
+	if err = s.runtime.backend.encodeTensorQuantizeDequantize(s.handle, input.handle, result.handle, scale, zeroPoint, qMin, qMax, uint32(result.count)); err != nil {
+		err = fmt.Errorf("device: encode tensor quantize dequantize: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorQuantizeDequantizeFloat16 applies fused per-tensor fake
+// quantization evaluated in FP32 to a Float16 buffer into a disjoint Float16
+// destination buffer of matching length.
+func (s *Scope) EncodeTensorQuantizeDequantizeFloat16(input, result *Buffer, scale, zeroPoint, qMin, qMax float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = validateQuantizeDequantizeParams(scale, zeroPoint, qMin, qMax); err != nil {
+		return err
+	}
+	var count uint32
+	if count, err = s.validateUnaryFloat16Buffers(input, result, "quantize dequantize", "quantize dequantize float16 input", "quantize dequantize float16 destination"); err != nil {
+		return err
+	}
+	if err = s.runtime.backend.encodeTensorQuantizeDequantizeFloat16(s.handle, input.handle, result.handle, scale, zeroPoint, qMin, qMax, count); err != nil {
+		err = fmt.Errorf("device: encode tensor quantize dequantize float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 func (s *Scope) validateUnaryFloat16Buffers(input, result *Buffer, name, inputLabel, resultLabel string) (count uint32, err error) {
 	if err = s.validateBuffer(input, inputLabel); err != nil {
 		return 0, err
@@ -540,6 +598,63 @@ func (s *Scope) EncodeTensorResizeNearest2DFloat16(input, result *Buffer, outer,
 	}
 	if err = s.runtime.backend.encodeTensorResizeNearest2DFloat16(s.handle, input.handle, result.handle, outer, inH, inW, outH, outW); err != nil {
 		err = fmt.Errorf("device: encode tensor resize nearest 2d float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorResizeBilinear2D resizes a contiguous 4D NCHW FP32 or Float16
+// tensor [Outer, InH, InW] -> [Outer, OutH, OutW] using bilinear interpolation.
+func (s *Scope) EncodeTensorResizeBilinear2D(input, result *Buffer, spec Resize2DSpec) (err error) {
+	return s.encodeTensorResize2D("resize bilinear 2d", input, result, spec, false)
+}
+
+// EncodeTensorResizeBicubic2D resizes a contiguous 4D NCHW FP32 or Float16
+// tensor [Outer, InH, InW] -> [Outer, OutH, OutW] using Keys bicubic interpolation.
+func (s *Scope) EncodeTensorResizeBicubic2D(input, result *Buffer, spec Resize2DSpec) (err error) {
+	return s.encodeTensorResize2D("resize bicubic 2d", input, result, spec, true)
+}
+
+func (s *Scope) encodeTensorResize2D(name string, input, result *Buffer, spec Resize2DSpec, isBicubic bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, name+" input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, name+" destination"); err != nil {
+		return err
+	}
+	if input == result || spec.Outer == 0 || spec.InH == 0 || spec.InW == 0 || spec.OutH == 0 || spec.OutW == 0 ||
+		spec.InH > math.MaxInt32 || spec.InW > math.MaxInt32 || spec.OutH > math.MaxInt32 || spec.OutW > math.MaxInt32 {
+		return fmt.Errorf("device: invalid %s destination or dimensions", name)
+	}
+	if isBicubic && (math.IsNaN(float64(spec.CubicCoeffA)) || math.IsInf(float64(spec.CubicCoeffA), 0)) {
+		return fmt.Errorf("device: %s cubicCoeffA must be finite", name)
+	}
+	var (
+		inCount  = uint64(spec.Outer) * uint64(spec.InH) * uint64(spec.InW)
+		outCount = uint64(spec.Outer) * uint64(spec.OutH) * uint64(spec.OutW)
+	)
+	if inCount > math.MaxUint32 || outCount > math.MaxUint32 {
+		return fmt.Errorf("device: %s element count exceeds uint32", name)
+	}
+	if spec.Float16 {
+		if inCount*2 != input.bytes || outCount*2 != result.bytes {
+			return fmt.Errorf("device: invalid float16 %s buffer length", name)
+		}
+	} else if inCount != input.count || outCount != result.count {
+		return fmt.Errorf("device: invalid %s buffer length", name)
+	}
+	if isBicubic {
+		err = s.runtime.backend.encodeTensorResizeBicubic2D(s.handle, input.handle, result.handle, spec)
+	} else {
+		err = s.runtime.backend.encodeTensorResizeBilinear2D(s.handle, input.handle, result.handle, spec)
+	}
+	if err != nil {
+		err = fmt.Errorf("device: encode tensor %s: %w", name, err)
 		s.fail(err)
 	}
 	return err
@@ -1119,6 +1234,83 @@ func (s *Scope) EncodeTensorConv2D(input, weights, bias, result *Buffer, spec Co
 	}
 	if err = s.runtime.backend.encodeTensorConv2D(s.handle, input.handle, weights.handle, biasHandle, result.handle, spec); err != nil {
 		err = fmt.Errorf("device: encode tensor Conv2D: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorConvTranspose2D appends an NCHW 2D transposed convolution
+// described by spec into a disjoint FP32 or Float16 destination buffer.
+func (s *Scope) EncodeTensorConvTranspose2D(input, weights, bias, result *Buffer, spec ConvTranspose2DSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "ConvTranspose2D input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(weights, "ConvTranspose2D weights"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "ConvTranspose2D bias"); err != nil {
+			return err
+		}
+		biasHandle = bias.handle
+	}
+	if err = s.validateBuffer(result, "ConvTranspose2D destination"); err != nil {
+		return err
+	}
+	if input == result || weights == result || (bias != nil && bias == result) ||
+		spec.HasBias != (bias != nil) ||
+		spec.Batch == 0 || spec.InChannels == 0 || spec.InH == 0 || spec.InW == 0 ||
+		spec.OutChannels == 0 || spec.OutH == 0 || spec.OutW == 0 ||
+		spec.KernelH == 0 || spec.KernelW == 0 ||
+		spec.StrideH == 0 || spec.StrideW == 0 ||
+		spec.DilationH == 0 || spec.DilationW == 0 ||
+		spec.Groups == 0 || spec.InChannels%spec.Groups != 0 || spec.OutChannels%spec.Groups != 0 {
+		return errors.New("device: invalid ConvTranspose2D destination, dimensions, or groups")
+	}
+	if spec.InH > math.MaxInt32 || spec.InW > math.MaxInt32 ||
+		spec.OutH > math.MaxInt32 || spec.OutW > math.MaxInt32 ||
+		spec.KernelH > math.MaxInt32 || spec.KernelW > math.MaxInt32 ||
+		spec.StrideH > math.MaxInt32 || spec.StrideW > math.MaxInt32 ||
+		spec.PadTop > math.MaxInt32 || spec.PadLeft > math.MaxInt32 ||
+		spec.DilationH > math.MaxInt32 || spec.DilationW > math.MaxInt32 {
+		return errors.New("device: ConvTranspose2D parameter exceeds int32 coordinate range")
+	}
+	var (
+		inSpatial           = uint64(spec.InH) * uint64(spec.InW)
+		outSpatial          = uint64(spec.OutH) * uint64(spec.OutW)
+		kernelSpatial       = uint64(spec.KernelH) * uint64(spec.KernelW)
+		outChannelsPerGroup = uint64(spec.OutChannels / spec.Groups)
+		inTotal             = uint64(spec.Batch) * uint64(spec.InChannels) * inSpatial
+		outTotal            = uint64(spec.Batch) * uint64(spec.OutChannels) * outSpatial
+		weightTotal         = uint64(spec.InChannels) * outChannelsPerGroup * kernelSpatial
+	)
+	if inSpatial > math.MaxUint32 || outSpatial > math.MaxUint32 || kernelSpatial > math.MaxUint32 ||
+		inTotal > math.MaxUint32 || outTotal > math.MaxUint32 || weightTotal > math.MaxUint32 {
+		return errors.New("device: ConvTranspose2D element count exceeds uint32")
+	}
+	if spec.Float16 {
+		if input.bytes != inTotal*2 || weights.bytes != weightTotal*2 || result.bytes != outTotal*2 {
+			return errors.New("device: ConvTranspose2D float16 buffer length mismatch")
+		}
+		if bias != nil && bias.bytes != uint64(spec.OutChannels)*2 {
+			return errors.New("device: ConvTranspose2D float16 bias buffer length mismatch")
+		}
+	} else {
+		if input.count != inTotal || weights.count != weightTotal || result.count != outTotal {
+			return errors.New("device: ConvTranspose2D buffer length mismatch")
+		}
+		if bias != nil && bias.count != uint64(spec.OutChannels) {
+			return errors.New("device: ConvTranspose2D bias buffer length mismatch")
+		}
+	}
+	if err = s.runtime.backend.encodeTensorConvTranspose2D(s.handle, input.handle, weights.handle, biasHandle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor ConvTranspose2D: %w", err)
 		s.fail(err)
 	}
 	return err

@@ -26,9 +26,12 @@ type commandBuffer interface {
 	encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error)
 	encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error)
 	encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) (err error)
+	encodeQuantizeDequantize(input, destination allocation, scale, zeroPoint, qMin, qMax float32, dtype DType) (err error)
 	encodeScale(input, destination allocation, scale float32, dtype DType) (err error)
 	encodeAddRowVector(values, rowVector allocation, rows, cols uint32, dtype DType) (err error)
 	encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32, dtype DType) (err error)
+	encodeResizeBilinear2D(input, destination allocation, spec device.Resize2DSpec) (err error)
+	encodeResizeBicubic2D(input, destination allocation, spec device.Resize2DSpec) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
@@ -36,6 +39,7 @@ type commandBuffer interface {
 	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error)
 	encodePool2D(input, destination allocation, spec device.Pool2DSpec) (err error)
 	encodeConv2D(input, weights, bias, destination allocation, spec device.Conv2DSpec) (err error)
+	encodeConvTranspose2D(input, weights, bias, destination allocation, spec device.ConvTranspose2DSpec) (err error)
 	encodeTranspose(input, destination allocation, spec device.TransposeSpec) (err error)
 	encodeConcat(inputs []allocation, destination allocation, spec device.ConcatSpec) (err error)
 	encodeMatMulLeftTranspose(left, right, destination allocation, m, n, k uint32, rightDType DType) (err error)
@@ -144,6 +148,13 @@ func (m metalCommandBuffer) encodeLeakyReLU(input, destination allocation, alpha
 	return m.EncodeTensorLeakyReLU(input.(*device.Buffer), destination.(*device.Buffer), alpha)
 }
 
+func (m metalCommandBuffer) encodeQuantizeDequantize(input, destination allocation, scale, zeroPoint, qMin, qMax float32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeTensorQuantizeDequantizeFloat16(input.(*device.Buffer), destination.(*device.Buffer), scale, zeroPoint, qMin, qMax)
+	}
+	return m.EncodeTensorQuantizeDequantize(input.(*device.Buffer), destination.(*device.Buffer), scale, zeroPoint, qMin, qMax)
+}
+
 func (m metalCommandBuffer) encodeScale(input, destination allocation, scale float32, dtype DType) (err error) {
 	if dtype == Float16 {
 		return m.EncodeTensorScaleFloat16(input.(*device.Buffer), destination.(*device.Buffer), scale)
@@ -163,6 +174,14 @@ func (m metalCommandBuffer) encodeResizeNearest2D(input, destination allocation,
 		return m.EncodeTensorResizeNearest2DFloat16(input.(*device.Buffer), destination.(*device.Buffer), outer, inH, inW, outH, outW)
 	}
 	return m.EncodeTensorResizeNearest2D(input.(*device.Buffer), destination.(*device.Buffer), outer, inH, inW, outH, outW)
+}
+
+func (m metalCommandBuffer) encodeResizeBilinear2D(input, destination allocation, spec device.Resize2DSpec) (err error) {
+	return m.EncodeTensorResizeBilinear2D(input.(*device.Buffer), destination.(*device.Buffer), spec)
+}
+
+func (m metalCommandBuffer) encodeResizeBicubic2D(input, destination allocation, spec device.Resize2DSpec) (err error) {
+	return m.EncodeTensorResizeBicubic2D(input.(*device.Buffer), destination.(*device.Buffer), spec)
 }
 
 func (m metalCommandBuffer) encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error) {
@@ -277,6 +296,20 @@ func (m metalCommandBuffer) encodeConv2D(input, weights, bias, destination alloc
 		biasBuffer = bias.(*device.Buffer)
 	}
 	return m.EncodeTensorConv2D(
+		input.(*device.Buffer),
+		weights.(*device.Buffer),
+		biasBuffer,
+		destination.(*device.Buffer),
+		spec,
+	)
+}
+
+func (m metalCommandBuffer) encodeConvTranspose2D(input, weights, bias, destination allocation, spec device.ConvTranspose2DSpec) (err error) {
+	var biasBuffer *device.Buffer
+	if bias != nil {
+		biasBuffer = bias.(*device.Buffer)
+	}
+	return m.EncodeTensorConvTranspose2D(
 		input.(*device.Buffer),
 		weights.(*device.Buffer),
 		biasBuffer,

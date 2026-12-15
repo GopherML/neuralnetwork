@@ -122,6 +122,10 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 		func() error { return closedScope.EncodeTensorClipFloat16(b8, b8B, 0, 1) },
 		func() error { return closedScope.EncodeTensorLeakyReLU(f4, f4B, 0.1) },
 		func() error { return closedScope.EncodeTensorLeakyReLUFloat16(b8, b8B, 0.1) },
+		func() error { return closedScope.EncodeTensorQuantizeDequantize(f4, f4B, 1, 0, -128, 127) },
+		func() error { return closedScope.EncodeTensorQuantizeDequantizeFloat16(b8, b8B, 1, 0, -128, 127) },
+		func() error { return closedScope.EncodeTensorResizeBilinear2D(f4, f4B, Resize2DSpec{}) },
+		func() error { return closedScope.EncodeTensorResizeBicubic2D(f4, f4B, Resize2DSpec{}) },
 		func() error { return closedScope.EncodeTensorScale(f4, f4B, 2) },
 		func() error { return closedScope.EncodeTensorBroadcast(f4, f4B, f6, BroadcastAdd, BroadcastSpec{}) },
 		func() error { return closedScope.EncodeTensorSoftmax(f4, f4B, 1, 2, 2) },
@@ -130,6 +134,7 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 		func() error { return closedScope.EncodeTensorBatchNormFloat16(b8, f4, f4, f4, f4, b8B, 1, 4, 1, 1e-5) },
 		func() error { return closedScope.EncodeTensorPool2D(f4, f4B, Pool2DSpec{}) },
 		func() error { return closedScope.EncodeTensorConv2D(f4, f4, nil, f4B, Conv2DSpec{}) },
+		func() error { return closedScope.EncodeTensorConvTranspose2D(f4, f4, nil, f4B, ConvTranspose2DSpec{}) },
 		func() error { return closedScope.EncodeTensorTranspose(f4, f4B, TransposeSpec{}) },
 		func() error { return closedScope.EncodeTensorConcat([]*Buffer{f4}, f4B, ConcatSpec{}) },
 		func() error { return closedScope.EncodeTensorMatMulLeftTranspose(f4, f4, f4B, 2, 2, 2, 0) },
@@ -362,6 +367,40 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 				StrideH: 1, StrideW: 1, DilationH: 1, DilationW: 1, Groups: 1, HasBias: true, BiasDType: 1,
 			})
 		}},
+		// EncodeTensorQuantizeDequantize / Float16
+		{"qdq bad scale", func() error { return s.EncodeTensorQuantizeDequantize(f4, f4B, 0, 0, -128, 127) }},
+		{"qdq bad qmin", func() error { return s.EncodeTensorQuantizeDequantize(f4, f4B, 1, 0, 10, 5) }},
+		{"qdq bad zp", func() error {
+			return s.EncodeTensorQuantizeDequantizeFloat16(b8, b8B, 1, float32(math.NaN()), -128, 127)
+		}},
+		{"qdq f16 mismatch", func() error { return s.EncodeTensorQuantizeDequantizeFloat16(b8, b12, 1, 0, -128, 127) }},
+		// EncodeTensorResizeBilinear2D / Bicubic2D
+		{"resize bilinear bad dims", func() error { return s.EncodeTensorResizeBilinear2D(f4, f4B, Resize2DSpec{}) }},
+		{"resize bicubic bad coeff", func() error {
+			return s.EncodeTensorResizeBicubic2D(f4, f4B, Resize2DSpec{
+				Outer: 1, InH: 2, InW: 2, OutH: 2, OutW: 2, CubicCoeffA: float32(math.NaN()),
+			})
+		}},
+		{"resize bilinear f16 mismatch", func() error {
+			return s.EncodeTensorResizeBilinear2D(b8, b12, Resize2DSpec{
+				Outer: 1, InH: 2, InW: 2, OutH: 2, OutW: 2, Float16: true,
+			})
+		}},
+		// EncodeTensorConvTranspose2D
+		{"ct nil in", func() error { return s.EncodeTensorConvTranspose2D(nil, f4, nil, f4B, ConvTranspose2DSpec{}) }},
+		{"ct broken bias", func() error {
+			return s.EncodeTensorConvTranspose2D(f4, f4, &Buffer{}, f4B, ConvTranspose2DSpec{HasBias: true})
+		}},
+		{"ct bad spec", func() error {
+			return s.EncodeTensorConvTranspose2D(f4, f4, nil, f4B, ConvTranspose2DSpec{HasBias: true})
+		}},
+		{"ct f16 mismatch", func() error {
+			return s.EncodeTensorConvTranspose2D(b8, b8B, nil, b12, ConvTranspose2DSpec{
+				Batch: 1, InChannels: 1, InH: 2, InW: 2,
+				OutChannels: 1, OutH: 2, OutW: 2, KernelH: 1, KernelW: 1,
+				StrideH: 1, StrideW: 1, DilationH: 1, DilationW: 1, Groups: 1, Float16: true,
+			})
+		}},
 		// EncodeTensorTranspose
 		{"transpose nil in", func() error { return s.EncodeTensorTranspose(nil, f4B, TransposeSpec{}) }},
 		{"transpose nil dst", func() error { return s.EncodeTensorTranspose(f4, nil, TransposeSpec{}) }},
@@ -478,6 +517,14 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 		{"clipF16", func(sc *Scope) error { return sc.EncodeTensorClipFloat16(b8, b8B, -1, 1) }},
 		{"leaky", func(sc *Scope) error { return sc.EncodeTensorLeakyReLU(f4, f4B, 0.1) }},
 		{"leakyF16", func(sc *Scope) error { return sc.EncodeTensorLeakyReLUFloat16(b8, b8B, 0.1) }},
+		{"qdq", func(sc *Scope) error { return sc.EncodeTensorQuantizeDequantize(f4, f4B, 1, 0, -128, 127) }},
+		{"qdqF16", func(sc *Scope) error { return sc.EncodeTensorQuantizeDequantizeFloat16(b8, b8B, 1, 0, -128, 127) }},
+		{"resizeBilinear", func(sc *Scope) error {
+			return sc.EncodeTensorResizeBilinear2D(f4, f4B, Resize2DSpec{Outer: 1, InH: 2, InW: 2, OutH: 2, OutW: 2})
+		}},
+		{"resizeBicubic", func(sc *Scope) error {
+			return sc.EncodeTensorResizeBicubic2D(f4, f4B, Resize2DSpec{Outer: 1, InH: 2, InW: 2, OutH: 2, OutW: 2, CubicCoeffA: -0.75})
+		}},
 		{"scale", func(sc *Scope) error { return sc.EncodeTensorScale(f4, f4B, 2) }},
 		{"bcast", func(sc *Scope) error {
 			return sc.EncodeTensorBroadcast(f4, f4B, f6, BroadcastAdd, BroadcastSpec{
@@ -496,6 +543,14 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 		}},
 		{"conv2d", func(sc *Scope) error {
 			return sc.EncodeTensorConv2D(f4, f4, f1, f4B, Conv2DSpec{
+				Batch: 1, InChannels: 1, InH: 2, InW: 2,
+				OutChannels: 1, OutH: 2, OutW: 2, KernelH: 2, KernelW: 2,
+				StrideH: 1, StrideW: 1, DilationH: 1, DilationW: 1, Groups: 1,
+				HasBias: true,
+			})
+		}},
+		{"convTranspose2d", func(sc *Scope) error {
+			return sc.EncodeTensorConvTranspose2D(f4, f4, f1, f4B, ConvTranspose2DSpec{
 				Batch: 1, InChannels: 1, InH: 2, InW: 2,
 				OutChannels: 1, OutH: 2, OutW: 2, KernelH: 2, KernelW: 2,
 				StrideH: 1, StrideW: 1, DilationH: 1, DilationW: 1, Groups: 1,

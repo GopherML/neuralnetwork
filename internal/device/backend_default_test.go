@@ -77,6 +77,18 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		{name: "encodeTensorLeakyReLUFloat16", fn: func() error {
 			return runtimeBackend.encodeTensorLeakyReLUFloat16(nil, nil, nil, 0.1, 0)
 		}},
+		{name: "encodeTensorQuantizeDequantize", fn: func() error {
+			return runtimeBackend.encodeTensorQuantizeDequantize(nil, nil, nil, 1, 0, 0, 255, 0)
+		}},
+		{name: "encodeTensorQuantizeDequantizeFloat16", fn: func() error {
+			return runtimeBackend.encodeTensorQuantizeDequantizeFloat16(nil, nil, nil, 1, 0, 0, 255, 0)
+		}},
+		{name: "encodeTensorResizeBilinear2D", fn: func() error {
+			return runtimeBackend.encodeTensorResizeBilinear2D(nil, nil, nil, Resize2DSpec{})
+		}},
+		{name: "encodeTensorResizeBicubic2D", fn: func() error {
+			return runtimeBackend.encodeTensorResizeBicubic2D(nil, nil, nil, Resize2DSpec{})
+		}},
 		{name: "encodeTensorScale", fn: func() error { return runtimeBackend.encodeTensorScale(nil, nil, nil, 1, 0) }},
 		{name: "encodeTensorBroadcast", fn: func() error {
 			return runtimeBackend.encodeTensorBroadcast(nil, nil, nil, nil, BroadcastAdd, BroadcastSpec{})
@@ -96,6 +108,9 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		}},
 		{name: "encodeTensorConv2D", fn: func() error {
 			return runtimeBackend.encodeTensorConv2D(nil, nil, nil, nil, nil, Conv2DSpec{})
+		}},
+		{name: "encodeTensorConvTranspose2D", fn: func() error {
+			return runtimeBackend.encodeTensorConvTranspose2D(nil, nil, nil, nil, nil, ConvTranspose2DSpec{})
 		}},
 		{name: "encodeTensorTranspose", fn: func() error {
 			return runtimeBackend.encodeTensorTranspose(nil, nil, nil, TransposeSpec{})

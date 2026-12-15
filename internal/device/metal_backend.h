@@ -135,6 +135,26 @@ int nn_metal_scope_encode_tensor_leaky_relu_f16(
 	float alpha,
 	uint32_t count
 );
+int nn_metal_scope_encode_tensor_quantize_dequantize(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float scale,
+	float zeroPoint,
+	float qMin,
+	float qMax,
+	uint32_t count
+);
+int nn_metal_scope_encode_tensor_quantize_dequantize_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float scale,
+	float zeroPoint,
+	float qMin,
+	float qMax,
+	uint32_t count
+);
 int nn_metal_scope_encode_tensor_softmax(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -284,6 +304,34 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 	NNMetalConv2DParams params
 );
 typedef struct {
+	uint32_t batch;
+	uint32_t inChannels;
+	uint32_t inH;
+	uint32_t inW;
+	uint32_t outChannels;
+	uint32_t outH;
+	uint32_t outW;
+	uint32_t kernelH;
+	uint32_t kernelW;
+	uint32_t strideH;
+	uint32_t strideW;
+	uint32_t padTop;
+	uint32_t padLeft;
+	uint32_t dilationH;
+	uint32_t dilationW;
+	uint32_t groups;
+	uint32_t hasBias;
+} NNMetalConvTranspose2DParams;
+int nn_metal_scope_encode_tensor_conv_transpose2d(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer weights,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	NNMetalConvTranspose2DParams params,
+	uint32_t isFloat16
+);
+typedef struct {
 	uint32_t rank;
 	uint32_t count;
 	uint32_t dims[6];
@@ -387,6 +435,31 @@ int nn_metal_scope_encode_tensor_resize_nearest_2d_f16(
 	uint32_t inW,
 	uint32_t outH,
 	uint32_t outW
+);
+typedef struct {
+	uint32_t outer;
+	uint32_t inH;
+	uint32_t inW;
+	uint32_t outH;
+	uint32_t outW;
+	uint32_t count;
+	uint32_t alignCorners;
+	float cubicCoeffA;
+	uint32_t excludeOutside;
+} NNMetalResize2DParams;
+int nn_metal_scope_encode_tensor_resize_bilinear_2d(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	NNMetalResize2DParams params,
+	uint32_t isFloat16
+);
+int nn_metal_scope_encode_tensor_resize_bicubic_2d(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	NNMetalResize2DParams params,
+	uint32_t isFloat16
 );
 int nn_metal_scope_encode_tensor_broadcast(
 	NNMetalScope scope,

@@ -421,6 +421,109 @@ func (s *Scope) ResizeNearest2D(input, destination *Tensor) (err error) {
 	return nil
 }
 
+// ResizeBilinear2D records a 4D NCHW bilinear spatial resize
+// ([N, C, inH, inW] -> [N, C, outH, outW]) for matching Float32 or Float16
+// tensors using align_corners or half_pixel coordinate transformation with FP32
+// interpolation arithmetic.
+func (s *Scope) ResizeBilinear2D(dst, src *Tensor, alignCorners bool) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	var spec device.Resize2DSpec
+	if spec, err = acquireResize2D(state, "resize bilinear 2d", dst, src, alignCorners, 0, false); err != nil {
+		return err
+	}
+	if err = state.commands.encodeResizeBilinear2D(src.state.storage.buffer, dst.state.storage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode resize bilinear 2d: %w", err)
+	}
+	return nil
+}
+
+// ResizeBicubic2D records a 4D NCHW Keys bicubic spatial resize
+// ([N, C, inH, inW] -> [N, C, outH, outW]) for matching Float32 or Float16
+// tensors using align_corners or half_pixel coordinate transformation,
+// cubicCoeffA, and optional excludeOutside boundary normalization.
+func (s *Scope) ResizeBicubic2D(dst, src *Tensor, alignCorners bool, cubicCoeffA float32, excludeOutside bool) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if !isFiniteFloat32(cubicCoeffA) {
+		return state.reject("resize bicubic 2d", fmt.Errorf("%w: resize bicubic 2d cubicCoeffA must be finite, got %g", ErrInvalid, cubicCoeffA))
+	}
+	var spec device.Resize2DSpec
+	if spec, err = acquireResize2D(state, "resize bicubic 2d", dst, src, alignCorners, cubicCoeffA, excludeOutside); err != nil {
+		return err
+	}
+	if err = state.commands.encodeResizeBicubic2D(src.state.storage.buffer, dst.state.storage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode resize bicubic 2d: %w", err)
+	}
+	return nil
+}
+
+func acquireResize2D(
+	state *scopeState,
+	name string,
+	dst, src *Tensor,
+	alignCorners bool,
+	cubicCoeffA float32,
+	excludeOutside bool,
+) (spec device.Resize2DSpec, err error) {
+	if dst == nil || dst.state == nil || src == nil || src.state == nil {
+		return spec, state.reject(name, fmt.Errorf("%w: missing src or dst", ErrInvalid))
+	}
+	var (
+		srcStorage = src.state.storage
+		dstStorage = dst.state.storage
+	)
+	if (srcStorage.dtype != Float32 && srcStorage.dtype != Float16) || dstStorage.dtype != srcStorage.dtype {
+		return spec, state.reject(name, fmt.Errorf("%w: %s requires matching float32 or float16 tensors", ErrInvalid, name))
+	}
+	if srcStorage == dstStorage {
+		return spec, state.reject(name, fmt.Errorf("%w: src and dst must not alias", ErrInvalid))
+	}
+	if len(src.state.shape) != 4 || len(dst.state.shape) != 4 {
+		return spec, state.reject(name, fmt.Errorf("%w: %s requires rank-4 NCHW tensors", ErrInvalid, name))
+	}
+	if src.state.shape[0] != dst.state.shape[0] || src.state.shape[1] != dst.state.shape[1] {
+		return spec, state.reject(name, fmt.Errorf("%w: batch and channel dimensions must match", ErrInvalid))
+	}
+	var (
+		outer = src.state.shape[0] * src.state.shape[1]
+		inH   = src.state.shape[2]
+		inW   = src.state.shape[3]
+		outH  = dst.state.shape[2]
+		outW  = dst.state.shape[3]
+	)
+	if outer <= 0 || inH <= 0 || inW <= 0 || outH <= 0 || outW <= 0 ||
+		outer > math.MaxUint32 ||
+		inH > math.MaxInt32 || inW > math.MaxInt32 ||
+		outH > math.MaxInt32 || outW > math.MaxInt32 ||
+		srcStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return spec, state.reject(name, fmt.Errorf("%w: dimensions exceed Metal resize index range", ErrInvalid))
+	}
+	if err = state.acquire(dst, src); err != nil {
+		return spec, state.reject(name, err)
+	}
+	spec.Outer = uint32(outer)
+	spec.InH = uint32(inH)
+	spec.InW = uint32(inW)
+	spec.OutH = uint32(outH)
+	spec.OutW = uint32(outW)
+	spec.AlignCorners = alignCorners
+	spec.CubicCoeffA = cubicCoeffA
+	spec.ExcludeOutside = excludeOutside
+	spec.Float16 = dstStorage.dtype == Float16
+	return spec, nil
+}
+
 // AddBroadcast records an elementwise FP32 sum using ONNX/NumPy right-aligned
 // multidirectional broadcasting for ranks 1 through 6. Operands must be
 // Float32 on the scope's device with at most 2³²−1 elements each, and
@@ -722,6 +825,60 @@ func (s *Scope) LeakyReLU(input, destination *Tensor, alpha float32) (err error)
 		return fmt.Errorf("gpu: encode leaky relu: %w", err)
 	}
 	return nil
+}
+
+// QuantizeDequantize records fused scalar per-tensor fake quantization
+// (clamp(rint(x/scale) + zeroPoint, qMin, qMax) - zeroPoint) * scale into dst
+// for matching Float32 or Float16 tensors evaluated in FP32. scale must be
+// finite and positive; zeroPoint, qMin, and qMax must be finite with
+// qMin <= qMax.
+func (s *Scope) QuantizeDequantize(dst, src *Tensor, scale, zeroPoint, qMin, qMax float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if !(scale > 0 && scale <= math.MaxFloat32) {
+		return state.reject("quantize dequantize", fmt.Errorf("%w: scale must be finite and positive, got %g", ErrInvalid, scale))
+	}
+	if !isFiniteFloat32(zeroPoint) || !isFiniteFloat32(qMin) || !isFiniteFloat32(qMax) || qMin > qMax {
+		return state.reject("quantize dequantize", fmt.Errorf("%w: zeroPoint, qMin, and qMax must be finite with qMin <= qMax", ErrInvalid))
+	}
+	if dst == nil || dst.state == nil || src == nil || src.state == nil {
+		return state.reject("quantize dequantize", fmt.Errorf("%w: missing src or dst", ErrInvalid))
+	}
+	var (
+		srcStorage = src.state.storage
+		dstStorage = dst.state.storage
+	)
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return state.reject("quantize dequantize", fmt.Errorf("%w: quantize dequantize requires float32 or float16 tensors, got %s", ErrInvalid, srcStorage.dtype))
+	}
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject("quantize dequantize", fmt.Errorf("%w: quantize dequantize requires matching tensor dtypes, got %s and %s", ErrInvalid, srcStorage.dtype, dstStorage.dtype))
+	}
+	if !slices.Equal(src.state.shape, dst.state.shape) {
+		return state.reject("quantize dequantize", fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
+	}
+	if dstStorage.count > math.MaxUint32 {
+		return state.reject("quantize dequantize", fmt.Errorf("%w: tensor element count exceeds the Metal quantize dequantize index range", ErrInvalid))
+	}
+	if err = state.acquire(dst, src); err != nil {
+		return state.reject("quantize dequantize", err)
+	}
+	if dstStorage.count == 0 {
+		return nil
+	}
+	if err = state.commands.encodeQuantizeDequantize(srcStorage.buffer, dstStorage.buffer, scale, zeroPoint, qMin, qMax, dstStorage.dtype); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode quantize dequantize: %w", err)
+	}
+	return nil
+}
+
+func isFiniteFloat32(value float32) (finite bool) {
+	return !math.IsNaN(float64(value)) && !math.IsInf(float64(value), 0)
 }
 
 func (s *Scope) acquireUnaryFloat32OrFloat16(state *scopeState, name string, input, destination *Tensor) (srcBuffer, dstBuffer allocation, dtype DType, err error) {
@@ -2062,6 +2219,133 @@ func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DC
 	); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode Conv2D: %w", err)
+	}
+	return nil
+}
+
+// ConvTranspose2D records NCHW 2D transposed convolution from Float32 or
+// Float16 input [N, C_in, Hin, Win] and weight [C_in, C_out/Group, KH, KW]
+// with optional bias [C_out] into a disjoint matching-dtype dst
+// [N, C_out, Hout, Wout]. Accumulation proceeds in FP32 and converts to
+// Float16 on store when operands are Float16.
+func (s *Scope) ConvTranspose2D(dst, input, weight, bias *Tensor, cfg ConvTranspose2DConfig) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if dst == nil || dst.state == nil || input == nil || input.state == nil || weight == nil || weight.state == nil {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: missing dst, input or weight", ErrInvalid))
+	}
+	var (
+		inDType     = input.state.storage.dtype
+		weightDType = weight.state.storage.dtype
+		dstDType    = dst.state.storage.dtype
+	)
+	if inDType != Float32 && inDType != Float16 {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: ConvTranspose2D requires float32 or float16 tensors, got %s", ErrInvalid, inDType))
+	}
+	if weightDType != inDType || dstDType != inDType {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: ConvTranspose2D requires matching dtypes, got input=%s weight=%s dst=%s", ErrInvalid, inDType, weightDType, dstDType))
+	}
+	if len(input.state.shape) != 4 || len(weight.state.shape) != 4 || len(dst.state.shape) != 4 {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: ConvTranspose2D requires rank-4 NCHW input, weight and dst", ErrInvalid))
+	}
+	if cfg.StrideH < 1 || cfg.StrideW < 1 || cfg.DilationH < 1 || cfg.DilationW < 1 || cfg.Group < 1 {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: strides, dilations, and group must be positive", ErrInvalid))
+	}
+	if cfg.PadTop < 0 || cfg.PadBottom < 0 || cfg.PadLeft < 0 || cfg.PadRight < 0 {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: pads must be nonnegative", ErrInvalid))
+	}
+	var (
+		batch             = input.state.shape[0]
+		inChannels        = input.state.shape[1]
+		inH               = input.state.shape[2]
+		inW               = input.state.shape[3]
+		outChannels       = dst.state.shape[1]
+		outH              = dst.state.shape[2]
+		outW              = dst.state.shape[3]
+		weightInChannels  = weight.state.shape[0]
+		weightOutPerGroup = weight.state.shape[1]
+		kernelH           = weight.state.shape[2]
+		kernelW           = weight.state.shape[3]
+		groups            = int64(cfg.Group)
+	)
+	if batch <= 0 || inChannels <= 0 || inH <= 0 || inW <= 0 ||
+		outChannels <= 0 || outH <= 0 || outW <= 0 ||
+		kernelH <= 0 || kernelW <= 0 {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: ConvTranspose2D dimensions must be positive", ErrInvalid))
+	}
+	if dst.state.shape[0] != batch {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: batch mismatch (%d vs %d)", ErrInvalid, dst.state.shape[0], batch))
+	}
+	if inChannels%groups != 0 || outChannels%groups != 0 {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: channels (%d, %d) must divide evenly by group %d", ErrInvalid, inChannels, outChannels, groups))
+	}
+	if weightInChannels != inChannels || weightOutPerGroup != outChannels/groups {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: weight shape %v incompatible with input channels %d, output channels %d, group %d", ErrInvalid, weight.state.shape, inChannels, outChannels, groups))
+	}
+	var biasBuffer allocation
+	if bias != nil {
+		if bias.state == nil {
+			return state.reject("ConvTranspose2D", fmt.Errorf("%w: invalid bias tensor", ErrInvalid))
+		}
+		if bias.state.storage.dtype != inDType {
+			return state.reject("ConvTranspose2D", fmt.Errorf("%w: ConvTranspose2D bias dtype %s must match %s", ErrInvalid, bias.state.storage.dtype, inDType))
+		}
+		if !hasShape(bias, outChannels) {
+			return state.reject("ConvTranspose2D", fmt.Errorf("%w: ConvTranspose2D bias must have shape [%d]", ErrInvalid, outChannels))
+		}
+	}
+	if input.state.storage.count > math.MaxUint32 || weight.state.storage.count > math.MaxUint32 || dst.state.storage.count > math.MaxUint32 ||
+		inH > math.MaxInt32 || inW > math.MaxInt32 || outH > math.MaxInt32 || outW > math.MaxInt32 ||
+		kernelH > math.MaxInt32 || kernelW > math.MaxInt32 ||
+		int64(cfg.StrideH) > math.MaxInt32 || int64(cfg.StrideW) > math.MaxInt32 ||
+		int64(cfg.PadTop) > math.MaxInt32 || int64(cfg.PadLeft) > math.MaxInt32 ||
+		int64(cfg.DilationH) > math.MaxInt32 || int64(cfg.DilationW) > math.MaxInt32 ||
+		outH+int64(cfg.PadTop) > math.MaxInt32 || outW+int64(cfg.PadLeft) > math.MaxInt32 ||
+		(kernelH-1)*int64(cfg.DilationH) > math.MaxInt32 || (kernelW-1)*int64(cfg.DilationW) > math.MaxInt32 {
+		return state.reject("ConvTranspose2D", fmt.Errorf("%w: ConvTranspose2D geometry exceeds the Metal int32 coordinate range", ErrInvalid))
+	}
+	if bias != nil {
+		if err = state.acquire(dst, input, weight, bias); err != nil {
+			return state.reject("ConvTranspose2D", err)
+		}
+		biasBuffer = bias.state.storage.buffer
+	} else {
+		if err = state.acquire(dst, input, weight); err != nil {
+			return state.reject("ConvTranspose2D", err)
+		}
+	}
+	var spec device.ConvTranspose2DSpec
+	spec.Batch = uint32(batch)
+	spec.InChannels = uint32(inChannels)
+	spec.InH = uint32(inH)
+	spec.InW = uint32(inW)
+	spec.OutChannels = uint32(outChannels)
+	spec.OutH = uint32(outH)
+	spec.OutW = uint32(outW)
+	spec.KernelH = uint32(kernelH)
+	spec.KernelW = uint32(kernelW)
+	spec.StrideH = uint32(cfg.StrideH)
+	spec.StrideW = uint32(cfg.StrideW)
+	spec.PadTop = uint32(cfg.PadTop)
+	spec.PadLeft = uint32(cfg.PadLeft)
+	spec.DilationH = uint32(cfg.DilationH)
+	spec.DilationW = uint32(cfg.DilationW)
+	spec.Groups = uint32(cfg.Group)
+	spec.HasBias = bias != nil
+	spec.Float16 = inDType == Float16
+	if err = state.commands.encodeConvTranspose2D(
+		input.state.storage.buffer,
+		weight.state.storage.buffer,
+		biasBuffer,
+		dst.state.storage.buffer,
+		spec,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode ConvTranspose2D: %w", err)
 	}
 	return nil
 }

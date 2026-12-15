@@ -21,15 +21,19 @@ type fakeBackend struct {
 	casts               atomic.Int32
 	clips               atomic.Int32
 	leakyReLUs          atomic.Int32
+	quantizeDequantizes atomic.Int32
 	scales              atomic.Int32
 	addRowVectors       atomic.Int32
 	resizeNearest2Ds    atomic.Int32
+	resizeBilinear2Ds   atomic.Int32
+	resizeBicubic2Ds    atomic.Int32
 	broadcasts          atomic.Int32
 	softmaxes           atomic.Int32
 	layerNorms          atomic.Int32
 	batchNorms          atomic.Int32
 	pool2Ds             atomic.Int32
 	conv2Ds             atomic.Int32
+	convTranspose2Ds    atomic.Int32
 	transposes          atomic.Int32
 	concats             atomic.Int32
 	copies              atomic.Int32
@@ -237,6 +241,11 @@ func (c *fakeCommandBuffer) encodeLeakyReLU(_, _ allocation, _ float32, _ DType)
 	return c.encodeErr
 }
 
+func (c *fakeCommandBuffer) encodeQuantizeDequantize(_, _ allocation, _, _, _, _ float32, _ DType) (err error) {
+	c.backend.quantizeDequantizes.Add(1)
+	return c.encodeErr
+}
+
 func (c *fakeCommandBuffer) encodeScale(_, _ allocation, _ float32, _ DType) (err error) {
 	c.backend.scales.Add(1)
 	return c.encodeErr
@@ -249,6 +258,16 @@ func (c *fakeCommandBuffer) encodeAddRowVector(_, _ allocation, _, _ uint32, _ D
 
 func (c *fakeCommandBuffer) encodeResizeNearest2D(_, _ allocation, _, _, _, _, _ uint32, _ DType) (err error) {
 	c.backend.resizeNearest2Ds.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeResizeBilinear2D(_, _ allocation, _ device.Resize2DSpec) (err error) {
+	c.backend.resizeBilinear2Ds.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeResizeBicubic2D(_, _ allocation, _ device.Resize2DSpec) (err error) {
+	c.backend.resizeBicubic2Ds.Add(1)
 	return c.encodeErr
 }
 
@@ -284,6 +303,11 @@ func (c *fakeCommandBuffer) encodePool2D(_, _ allocation, _ device.Pool2DSpec) (
 
 func (c *fakeCommandBuffer) encodeConv2D(_, _, _, _ allocation, _ device.Conv2DSpec) (err error) {
 	c.backend.conv2Ds.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeConvTranspose2D(_, _, _, _ allocation, _ device.ConvTranspose2DSpec) (err error) {
+	c.backend.convTranspose2Ds.Add(1)
 	return c.encodeErr
 }
 

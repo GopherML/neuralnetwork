@@ -95,6 +95,14 @@ func (unavailableBackend) encodeTensorLeakyReLUFloat16(any, any, any, float32, u
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorQuantizeDequantize(any, any, any, float32, float32, float32, float32, uint32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorQuantizeDequantizeFloat16(any, any, any, float32, float32, float32, float32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorScale(any, any, any, float32, uint32) (err error) {
 	return ErrUnavailable
 }
@@ -108,6 +116,14 @@ func (unavailableBackend) encodeTensorResizeNearest2D(any, any, any, uint32, uin
 }
 
 func (unavailableBackend) encodeTensorResizeNearest2DFloat16(any, any, any, uint32, uint32, uint32, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorResizeBilinear2D(any, any, any, Resize2DSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorResizeBicubic2D(any, any, any, Resize2DSpec) (err error) {
 	return ErrUnavailable
 }
 
@@ -148,6 +164,10 @@ func (unavailableBackend) encodeTensorPool2D(any, any, any, Pool2DSpec) (err err
 }
 
 func (unavailableBackend) encodeTensorConv2D(any, any, any, any, any, Conv2DSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorConvTranspose2D(any, any, any, any, any, ConvTranspose2DSpec) (err error) {
 	return ErrUnavailable
 }
 
