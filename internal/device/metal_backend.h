@@ -175,6 +175,20 @@ int nn_metal_scope_encode_tensor_layernorm_f16(
 	uint32_t weightDType,
 	uint32_t biasDType
 );
+int nn_metal_scope_encode_tensor_layernorm_channel_first(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer weight,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	uint32_t batch,
+	uint32_t channels,
+	uint32_t spatial,
+	float epsilon,
+	uint32_t weightDType,
+	uint32_t biasDType,
+	uint32_t isFloat16
+);
 int nn_metal_scope_encode_tensor_batchnorm(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -250,6 +264,7 @@ typedef struct {
 	uint32_t groups;
 	uint32_t biasDType;
 	uint32_t hasBias;
+	uint32_t activation;
 } NNMetalConv2DParams;
 int nn_metal_scope_encode_tensor_conv2d(
 	NNMetalScope scope,
@@ -398,6 +413,27 @@ int nn_metal_scope_encode_kv_append_f16(
 int nn_metal_scope_encode_attention_math(
 	NNMetalScope scope, uint32_t operation, NNMetalBuffer first, NNMetalBuffer second,
 	NNMetalBuffer target, NNMetalBuffer extra, const uint32_t params[6], uint32_t threads
+);
+typedef struct {
+	uint32_t batch;
+	uint32_t heads;
+	uint32_t seqQ;
+	uint32_t seqK;
+	uint32_t headDim;
+	uint32_t valueDim;
+	float scale;
+	uint32_t hasMask;
+	uint32_t maskStrides[4];
+} NNMetalSDPAParams;
+int nn_metal_scope_encode_tensor_sdpa(
+	NNMetalScope scope,
+	NNMetalBuffer queries,
+	NNMetalBuffer keys,
+	NNMetalBuffer values,
+	NNMetalBuffer mask,
+	NNMetalBuffer result,
+	NNMetalSDPAParams params,
+	uint32_t isFloat16
 );
 int nn_metal_scope_encode_add_row_vector(
 	NNMetalScope scope,

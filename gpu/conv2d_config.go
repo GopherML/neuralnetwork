@@ -5,14 +5,28 @@ import (
 	"math"
 )
 
+// Conv2DActivation selects an optional fused elementwise activation epilogue
+// applied after bias addition during Conv2D write-out.
+type Conv2DActivation uint32
+
+const (
+	// Conv2DActivationNone applies no post-convolution activation.
+	Conv2DActivationNone Conv2DActivation = iota
+	// Conv2DActivationReLU applies fused ReLU (max(x, 0)) after bias addition.
+	Conv2DActivationReLU
+	// Conv2DActivationSiLU applies fused SiLU (x * sigmoid(x)) after bias addition.
+	Conv2DActivationSiLU
+)
+
 // Conv2DConfig specifies explicit NCHW 2D cross-correlation geometry without
 // schema defaults. Pads are ordered [top, left, bottom, right]. Strides,
 // Dilations, and Groups must be positive; Pads must be nonnegative.
 type Conv2DConfig struct {
-	Strides   [2]int64
-	Pads      [4]int64
-	Dilations [2]int64
-	Groups    int64
+	Strides    [2]int64
+	Pads       [4]int64
+	Dilations  [2]int64
+	Groups     int64
+	Activation Conv2DActivation
 }
 
 // Conv2DShape computes and validates the rank-four NCHW output shape for 2D

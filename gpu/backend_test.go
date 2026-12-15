@@ -267,6 +267,11 @@ func (c *fakeCommandBuffer) encodeLayerNorm(_, _, _, _ allocation, _, _ uint32, 
 	return c.encodeErr
 }
 
+func (c *fakeCommandBuffer) encodeLayerNormChannelFirst(_, _, _, _ allocation, _, _, _ uint32, _ float32, _, _, _ DType) (err error) {
+	c.backend.layerNorms.Add(1)
+	return c.encodeErr
+}
+
 func (c *fakeCommandBuffer) encodeBatchNorm(_, _, _, _, _, _ allocation, _, _, _ uint32, _ float32, _ DType) (err error) {
 	c.backend.batchNorms.Add(1)
 	return c.encodeErr
@@ -333,6 +338,10 @@ func (c *fakeCommandBuffer) encodeMatMulLeftTranspose(_, _, _ allocation, _, _, 
 
 func (c *fakeCommandBuffer) encodeBatchedMatMul(_, _, _ allocation, _ device.BatchedMatMulSpec) (err error) {
 	c.backend.batchedMatMuls.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeSDPA(_, _, _, _, _ allocation, _ device.SDPASpec) (err error) {
 	return c.encodeErr
 }
 

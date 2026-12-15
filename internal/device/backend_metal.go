@@ -975,6 +975,59 @@ func (m *metalBackend) encodeTensorLayerNormFloat16(scope, input, weight, bias, 
 	return nil
 }
 
+func (m *metalBackend) encodeTensorLayerNormChannelFirst(scope, input, weight, bias, result any, batch, channels, spatial uint32, epsilon float32, weightDType, biasDType uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		weightHandle C.NNMetalBuffer
+		biasHandle   C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		f16Flag      C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if weightHandle, err = m.bufferHandle(weight); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_layernorm_channel_first(
+		scopeHandle,
+		inputHandle,
+		weightHandle,
+		biasHandle,
+		resultHandle,
+		C.uint32_t(batch),
+		C.uint32_t(channels),
+		C.uint32_t(spatial),
+		C.float(epsilon),
+		C.uint32_t(weightDType),
+		C.uint32_t(biasDType),
+		f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor LayerNorm channel-first")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorBatchNorm(scope, input, scale, bias, mean, variance, result any, batch, channels, spatial uint32, epsilon float32) (err error) {
 	var (
 		scopeHandle    C.NNMetalScope
@@ -1193,6 +1246,7 @@ func (m *metalBackend) encodeTensorConv2D(scope, input, weights, bias, result an
 	if spec.HasBias {
 		params.hasBias = 1
 	}
+	params.activation = C.uint32_t(spec.Activation)
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -1404,6 +1458,73 @@ func (m *metalBackend) encodeTensorBatchedMatMul(scope, left, right, result any,
 	}
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal batched matrix multiplication")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorSDPA(scope, queries, keys, values, mask, result any, spec SDPASpec) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		qHandle      C.NNMetalBuffer
+		kHandle      C.NNMetalBuffer
+		vHandle      C.NNMetalBuffer
+		mHandle      C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalSDPAParams
+		f16Flag      C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if qHandle, err = m.bufferHandle(queries); err != nil {
+		return err
+	}
+	if kHandle, err = m.bufferHandle(keys); err != nil {
+		return err
+	}
+	if vHandle, err = m.bufferHandle(values); err != nil {
+		return err
+	}
+	if mask != nil {
+		if mHandle, err = m.bufferHandle(mask); err != nil {
+			return err
+		}
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.batch = C.uint32_t(spec.Batch)
+	params.heads = C.uint32_t(spec.Heads)
+	params.seqQ = C.uint32_t(spec.SeqQ)
+	params.seqK = C.uint32_t(spec.SeqK)
+	params.headDim = C.uint32_t(spec.HeadDim)
+	params.valueDim = C.uint32_t(spec.ValueDim)
+	params.scale = C.float(spec.Scale)
+	if spec.HasMask {
+		params.hasMask = 1
+		for i := range 4 {
+			params.maskStrides[i] = C.uint32_t(spec.MaskStrides[i])
+		}
+	}
+	if spec.Float16 {
+		f16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_sdpa(
+		scopeHandle,
+		qHandle,
+		kHandle,
+		vHandle,
+		mHandle,
+		resultHandle,
+		params,
+		f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor sdpa")
 	}
 	return nil
 }

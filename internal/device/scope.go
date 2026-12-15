@@ -791,6 +791,72 @@ func (s *Scope) EncodeTensorLayerNormFloat16(input, weight, bias, result *Buffer
 	return err
 }
 
+// EncodeTensorLayerNormChannelFirst appends a two-pass channel-first LayerNorm
+// over [batch, channels, spatial] (normalizing across channels at each spatial
+// position with FP32 accumulation) for Float32 or Float16 activations and
+// Float32/Float16/BFloat16 weight and optional bias.
+func (s *Scope) EncodeTensorLayerNormChannelFirst(input, weight, bias, result *Buffer, batch, channels, spatial uint32, epsilon float32, weightDType, biasDType uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "LayerNorm channel-first input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(weight, "LayerNorm channel-first weight"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "LayerNorm channel-first bias"); err != nil {
+			return err
+		}
+		biasHandle = bias.handle
+	}
+	if err = s.validateBuffer(result, "LayerNorm channel-first destination"); err != nil {
+		return err
+	}
+	if input == result || weight == result || (bias != nil && bias == result) ||
+		batch == 0 || channels == 0 || spatial == 0 || !(epsilon > 0 && epsilon <= math.MaxFloat32) ||
+		weightDType > 2 || (bias != nil && biasDType > 2) {
+		return errors.New("device: invalid channel-first LayerNorm destination, dimensions, epsilon or dtype")
+	}
+	var total = uint64(batch) * uint64(channels)
+	if total > math.MaxUint32 {
+		return errors.New("device: channel-first LayerNorm element count exceeds uint32")
+	}
+	total *= uint64(spatial)
+	var ioElemBytes uint64 = 4
+	if isFloat16 {
+		ioElemBytes = 2
+	}
+	if total > math.MaxUint32 || input.bytes != total*ioElemBytes || result.bytes != total*ioElemBytes {
+		return errors.New("device: channel-first LayerNorm input or destination buffer length mismatch")
+	}
+	var weightElemBytes uint64 = 4
+	if weightDType != 0 {
+		weightElemBytes = 2
+	}
+	if weight.bytes != uint64(channels)*weightElemBytes {
+		return errors.New("device: channel-first LayerNorm weight buffer length mismatch")
+	}
+	if bias != nil {
+		var biasElemBytes uint64 = 4
+		if biasDType != 0 {
+			biasElemBytes = 2
+		}
+		if bias.bytes != uint64(channels)*biasElemBytes {
+			return errors.New("device: channel-first LayerNorm bias buffer length mismatch")
+		}
+	}
+	if err = s.runtime.backend.encodeTensorLayerNormChannelFirst(s.handle, input.handle, weight.handle, biasHandle, result.handle, batch, channels, spatial, epsilon, weightDType, biasDType, isFloat16); err != nil {
+		err = fmt.Errorf("device: encode tensor LayerNorm channel-first: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorBatchNorm appends stored-statistics FP32 batch normalization
 // over [batch, channels, spatial] into a disjoint destination buffer.
 func (s *Scope) EncodeTensorBatchNorm(input, scale, bias, mean, variance, result *Buffer, batch, channels, spatial uint32, epsilon float32) (err error) {
@@ -1261,6 +1327,65 @@ func (s *Scope) EncodeTensorBatchedMatMul(left, right, result *Buffer, spec Batc
 	}
 	if err = s.runtime.backend.encodeTensorBatchedMatMul(s.handle, left.handle, right.handle, result.handle, spec); err != nil {
 		err = fmt.Errorf("device: encode batched matmul: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorSDPA appends fused multi-head scaled dot-product attention
+// softmax(Q*K^T*scale + mask)*V into a disjoint destination buffer.
+func (s *Scope) EncodeTensorSDPA(queries, keys, values, mask, result *Buffer, spec SDPASpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(queries, "sdpa queries"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(keys, "sdpa keys"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(values, "sdpa values"); err != nil {
+		return err
+	}
+	var maskHandle any
+	if spec.HasMask {
+		if err = s.validateBuffer(mask, "sdpa mask"); err != nil {
+			return err
+		}
+		maskHandle = mask.handle
+	}
+	if err = s.validateBuffer(result, "sdpa destination"); err != nil {
+		return err
+	}
+	if queries == result || keys == result || values == result || (mask != nil && mask == result) ||
+		spec.Batch == 0 || spec.Heads == 0 || spec.SeqQ == 0 || spec.SeqK == 0 ||
+		spec.HeadDim == 0 || spec.HeadDim > 256 || spec.ValueDim == 0 || spec.ValueDim > 256 {
+		return errors.New("device: invalid sdpa destination or dimensions")
+	}
+	var elemBytes uint64 = 4
+	if spec.Float16 {
+		elemBytes = 2
+	}
+	var bh = uint64(spec.Batch) * uint64(spec.Heads)
+	if queries.bytes != bh*uint64(spec.SeqQ)*uint64(spec.HeadDim)*elemBytes ||
+		keys.bytes != bh*uint64(spec.SeqK)*uint64(spec.HeadDim)*elemBytes ||
+		values.bytes != bh*uint64(spec.SeqK)*uint64(spec.ValueDim)*elemBytes ||
+		result.bytes != bh*uint64(spec.SeqQ)*uint64(spec.ValueDim)*elemBytes {
+		return errors.New("device: sdpa buffer length mismatch")
+	}
+	if spec.HasMask {
+		var maxMask = uint64(spec.Batch-1)*uint64(spec.MaskStrides[0]) +
+			uint64(spec.Heads-1)*uint64(spec.MaskStrides[1]) +
+			uint64(spec.SeqQ-1)*uint64(spec.MaskStrides[2]) +
+			uint64(spec.SeqK-1)*uint64(spec.MaskStrides[3])
+		if mask.bytes == 0 || mask.bytes%elemBytes != 0 || maxMask >= mask.bytes/elemBytes {
+			return errors.New("device: sdpa mask strides exceed buffer length")
+		}
+	}
+	if err = s.runtime.backend.encodeTensorSDPA(s.handle, queries.handle, keys.handle, values.handle, maskHandle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor sdpa: %w", err)
 		s.fail(err)
 	}
 	return err

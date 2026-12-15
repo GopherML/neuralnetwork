@@ -32,6 +32,7 @@ type commandBuffer interface {
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
+	encodeLayerNormChannelFirst(input, weight, bias, destination allocation, batch, channels, spatial uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error)
 	encodePool2D(input, destination allocation, spec device.Pool2DSpec) (err error)
 	encodeConv2D(input, weights, bias, destination allocation, spec device.Conv2DSpec) (err error)
@@ -39,6 +40,7 @@ type commandBuffer interface {
 	encodeConcat(inputs []allocation, destination allocation, spec device.ConcatSpec) (err error)
 	encodeMatMulLeftTranspose(left, right, destination allocation, m, n, k uint32, rightDType DType) (err error)
 	encodeBatchedMatMul(left, right, destination allocation, spec device.BatchedMatMulSpec) (err error)
+	encodeSDPA(queries, keys, values, mask, destination allocation, spec device.SDPASpec) (err error)
 	encodeKVAppend(keys, values, target allocation, plane, prefix uint32, cacheDType DType) (err error)
 	encodeAttentionMath(operation device.AttentionMathOperation, first, second, target, extra allocation, params [6]uint32, threads uint32) (err error)
 	Commit() (err error)
@@ -205,6 +207,26 @@ func (m metalCommandBuffer) encodeLayerNorm(input, weight, bias, destination all
 	)
 }
 
+func (m metalCommandBuffer) encodeLayerNormChannelFirst(input, weight, bias, destination allocation, batch, channels, spatial uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error) {
+	var biasBuffer *device.Buffer
+	if bias != nil {
+		biasBuffer = bias.(*device.Buffer)
+	}
+	return m.EncodeTensorLayerNormChannelFirst(
+		input.(*device.Buffer),
+		weight.(*device.Buffer),
+		biasBuffer,
+		destination.(*device.Buffer),
+		batch,
+		channels,
+		spatial,
+		epsilon,
+		layerNormDTypeTag(weightDType),
+		layerNormDTypeTag(biasDType),
+		ioDType == Float16,
+	)
+}
+
 func layerNormDTypeTag(dtype DType) (tag uint32) {
 	switch dtype {
 	case Float16:
@@ -289,6 +311,21 @@ func (m metalCommandBuffer) encodeMatMulLeftTranspose(left, right, destination a
 
 func (m metalCommandBuffer) encodeBatchedMatMul(left, right, destination allocation, spec device.BatchedMatMulSpec) (err error) {
 	return m.EncodeTensorBatchedMatMul(left.(*device.Buffer), right.(*device.Buffer), destination.(*device.Buffer), spec)
+}
+
+func (m metalCommandBuffer) encodeSDPA(queries, keys, values, mask, destination allocation, spec device.SDPASpec) (err error) {
+	var maskBuf *device.Buffer
+	if mask != nil {
+		maskBuf = mask.(*device.Buffer)
+	}
+	return m.EncodeTensorSDPA(
+		queries.(*device.Buffer),
+		keys.(*device.Buffer),
+		values.(*device.Buffer),
+		maskBuf,
+		destination.(*device.Buffer),
+		spec,
+	)
 }
 
 func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, rows, cols, inner uint32, rightTransposed bool, actDType, rightDType DType) (err error) {

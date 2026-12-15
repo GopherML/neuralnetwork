@@ -435,6 +435,8 @@ static char nnMetalTensorSoftmaxError[1024];
 static pthread_once_t nnMetalTensorLayerNormOnce = PTHREAD_ONCE_INIT;
 static id<MTLComputePipelineState> nnMetalTensorLayerNormPipeline = nil;
 static id<MTLComputePipelineState> nnMetalTensorLayerNormF16Pipeline = nil;
+static id<MTLComputePipelineState> nnMetalTensorLayerNormChFirstPipeline = nil;
+static id<MTLComputePipelineState> nnMetalTensorLayerNormChFirstF16Pipeline = nil;
 static char nnMetalTensorLayerNormError[1024];
 typedef enum {
 	NNMetalTensorBatchNorm,
@@ -565,6 +567,8 @@ typedef enum {
 	NNMetalTensorGatherRowsQ4_0ToFloat32,
 	NNMetalTensorGatherRowsQ4_1ToFloat32,
 	NNMetalTensorKVAppendFloat16,
+	NNMetalTensorSDPA,
+	NNMetalTensorSDPAFloat16,
 	NNMetalAttentionMathCount,
 } NNMetalAttentionMathOperation;
 
@@ -942,10 +946,20 @@ static void nn_metal_initialize_tensor_layernorm(void) {
 			strlcpy(nnMetalTensorLayerNormError, nnMetalLastError, sizeof(nnMetalTensorLayerNormError));
 		} else {
 			nnMetalTensorLayerNormF16Pipeline = nn_metal_new_pipeline(library, @"nn_tensor_layer_norm_f16");
-			if (nnMetalTensorLayerNormF16Pipeline == nil) {
+			nnMetalTensorLayerNormChFirstPipeline = nn_metal_new_pipeline(library, @"nn_tensor_layer_norm_channel_first");
+			nnMetalTensorLayerNormChFirstF16Pipeline = nn_metal_new_pipeline(library, @"nn_tensor_layer_norm_channel_first_f16");
+			if (nnMetalTensorLayerNormF16Pipeline == nil ||
+				nnMetalTensorLayerNormChFirstPipeline == nil ||
+				nnMetalTensorLayerNormChFirstF16Pipeline == nil) {
 				strlcpy(nnMetalTensorLayerNormError, nnMetalLastError, sizeof(nnMetalTensorLayerNormError));
 				[nnMetalTensorLayerNormPipeline release];
 				nnMetalTensorLayerNormPipeline = nil;
+				[nnMetalTensorLayerNormF16Pipeline release];
+				nnMetalTensorLayerNormF16Pipeline = nil;
+				[nnMetalTensorLayerNormChFirstPipeline release];
+				nnMetalTensorLayerNormChFirstPipeline = nil;
+				[nnMetalTensorLayerNormChFirstF16Pipeline release];
+				nnMetalTensorLayerNormChFirstF16Pipeline = nil;
 			}
 		}
 		[library release];
@@ -1256,6 +1270,8 @@ static void nn_metal_initialize_attention_math(void) {
 			[NNMetalTensorGatherRowsQ4_0ToFloat32] = @"nn_tensor_gather_rows_q4_0_to_f32",
 			[NNMetalTensorGatherRowsQ4_1ToFloat32] = @"nn_tensor_gather_rows_q4_1_to_f32",
 			[NNMetalTensorKVAppendFloat16] = @"nn_tensor_kv_append_f16",
+			[NNMetalTensorSDPA] = @"nn_tensor_sdpa",
+			[NNMetalTensorSDPAFloat16] = @"nn_tensor_sdpa_f16",
 		};
 		for (NSUInteger i = 0; i < NNMetalAttentionMathCount; i++) {
 			nnMetalAttentionMathPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -3207,6 +3223,107 @@ int nn_metal_scope_encode_tensor_layernorm_f16(
 	return NNMetalStatusSuccess;
 }
 
+int nn_metal_scope_encode_tensor_layernorm_channel_first(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer weight,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	uint32_t batch,
+	uint32_t channels,
+	uint32_t spatial,
+	float epsilon,
+	uint32_t weightDType,
+	uint32_t biasDType,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *weightRecord = nn_metal_buffer_record(weight);
+	NNMetalBufferRecord *biasRecord = nn_metal_buffer_record(bias);
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+
+	if (scopeRecord == NULL || inputRecord == NULL || weightRecord == NULL || resultRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor LayerNorm channel-first: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (bias != NULL && biasRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor LayerNorm channel-first: invalid bias handle");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || batch == 0 || channels == 0 || spatial == 0 ||
+		!(epsilon > 0.0f && epsilon <= FLT_MAX) ||
+		weightDType > 2 || (biasRecord != NULL && biasDType > 2) ||
+		inputRecord == resultRecord || weightRecord == resultRecord ||
+		(biasRecord != NULL && biasRecord == resultRecord)) {
+		nn_metal_set_error("metal: encode tensor LayerNorm channel-first: invalid state, alias, dimensions, epsilon or dtype");
+		return NNMetalStatusError;
+	}
+	uint64_t total = (uint64_t)batch * (uint64_t)channels;
+	if (total > UINT32_MAX) {
+		nn_metal_set_error("metal: encode tensor LayerNorm channel-first: element count exceeds uint32");
+		return NNMetalStatusError;
+	}
+	total *= (uint64_t)spatial;
+	if (total > UINT32_MAX) {
+		nn_metal_set_error("metal: encode tensor LayerNorm channel-first: element count exceeds uint32");
+		return NNMetalStatusError;
+	}
+	uint64_t ioElemBytes = (isFloat16 != 0u) ? sizeof(uint16_t) : sizeof(float);
+	if (total * ioElemBytes != inputRecord->bytes || total * ioElemBytes != resultRecord->bytes) {
+		nn_metal_set_error("metal: encode tensor LayerNorm channel-first: input or destination buffer length mismatch");
+		return NNMetalStatusError;
+	}
+	uint64_t weightElemBytes = (weightDType == 0) ? sizeof(float) : sizeof(uint16_t);
+	if ((uint64_t)channels * weightElemBytes != weightRecord->bytes) {
+		nn_metal_set_error("metal: encode tensor LayerNorm channel-first: weight buffer length mismatch");
+		return NNMetalStatusError;
+	}
+	if (biasRecord != NULL) {
+		uint64_t biasElemBytes = (biasDType == 0) ? sizeof(float) : sizeof(uint16_t);
+		if ((uint64_t)channels * biasElemBytes != biasRecord->bytes) {
+			nn_metal_set_error("metal: encode tensor LayerNorm channel-first: bias buffer length mismatch");
+			return NNMetalStatusError;
+		}
+	}
+
+	pthread_once(&nnMetalTensorLayerNormOnce, nn_metal_initialize_tensor_layernorm);
+	id<MTLComputePipelineState> pipeline = (isFloat16 != 0u)
+		? nnMetalTensorLayerNormChFirstF16Pipeline
+		: nnMetalTensorLayerNormChFirstPipeline;
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorLayerNormError);
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor LayerNorm channel-first");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		uint32_t epsilonBits = 0;
+		memcpy(&epsilonBits, &epsilon, sizeof(epsilonBits));
+		uint32_t hasBias = (biasRecord != NULL) ? 1u : 0u;
+		uint32_t params[7] = { batch, channels, spatial, epsilonBits, weightDType, biasDType, hasBias };
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:weightRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:(biasRecord != NULL ? biasRecord->value : weightRecord->value) offset:0 atIndex:2];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:3];
+		[encoder setBytes:params length:sizeof(params) atIndex:4];
+		NSUInteger totalPos = (NSUInteger)batch * (NSUInteger)spatial;
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		[encoder dispatchThreads:MTLSizeMake(totalPos, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[scopeRecord->retainedResources addObject:inputRecord->value];
+		[scopeRecord->retainedResources addObject:weightRecord->value];
+		if (biasRecord != NULL) {
+			[scopeRecord->retainedResources addObject:biasRecord->value];
+		}
+		[scopeRecord->retainedResources addObject:resultRecord->value];
+	}
+	return NNMetalStatusSuccess;
+}
+
 int nn_metal_scope_encode_tensor_batchnorm(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -4506,6 +4623,93 @@ int nn_metal_scope_encode_attention_math(
 			NSUInteger threadWidth = MIN([pipeline threadExecutionWidth], [pipeline maxTotalThreadsPerThreadgroup]);
 			[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		}
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_tensor_sdpa(
+	NNMetalScope scope,
+	NNMetalBuffer queries,
+	NNMetalBuffer keys,
+	NNMetalBuffer values,
+	NNMetalBuffer mask,
+	NNMetalBuffer result,
+	NNMetalSDPAParams params,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *qRecord = nn_metal_buffer_record(queries);
+	NNMetalBufferRecord *kRecord = nn_metal_buffer_record(keys);
+	NNMetalBufferRecord *vRecord = nn_metal_buffer_record(values);
+	NNMetalBufferRecord *mRecord = nn_metal_buffer_record(mask);
+	NNMetalBufferRecord *rRecord = nn_metal_buffer_record(result);
+
+	if (scopeRecord == NULL || qRecord == NULL || kRecord == NULL || vRecord == NULL || rRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor sdpa: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (params.hasMask != 0u && mRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor sdpa: missing mask buffer");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed ||
+		params.batch == 0 || params.heads == 0 || params.seqQ == 0 || params.seqK == 0 ||
+		params.headDim == 0 || params.headDim > 256 || params.valueDim == 0 || params.valueDim > 256 ||
+		qRecord == rRecord || kRecord == rRecord || vRecord == rRecord || (mRecord != NULL && mRecord == rRecord)) {
+		nn_metal_set_error("metal: encode tensor sdpa: invalid state, alias or dimensions");
+		return NNMetalStatusError;
+	}
+	uint64_t elemBytes = (isFloat16 != 0u) ? sizeof(uint16_t) : sizeof(float);
+	uint64_t bh = (uint64_t)params.batch * (uint64_t)params.heads;
+	uint64_t qBytes = bh * (uint64_t)params.seqQ * (uint64_t)params.headDim * elemBytes;
+	uint64_t kBytes = bh * (uint64_t)params.seqK * (uint64_t)params.headDim * elemBytes;
+	uint64_t vBytes = bh * (uint64_t)params.seqK * (uint64_t)params.valueDim * elemBytes;
+	uint64_t rBytes = bh * (uint64_t)params.seqQ * (uint64_t)params.valueDim * elemBytes;
+	if (qBytes != qRecord->bytes || kBytes != kRecord->bytes || vBytes != vRecord->bytes || rBytes != rRecord->bytes) {
+		nn_metal_set_error("metal: encode tensor sdpa: buffer length mismatch");
+		return NNMetalStatusError;
+	}
+	if (params.hasMask != 0u) {
+		uint64_t maxMask =
+			(uint64_t)(params.batch - 1u) * (uint64_t)params.maskStrides[0] +
+			(uint64_t)(params.heads - 1u) * (uint64_t)params.maskStrides[1] +
+			(uint64_t)(params.seqQ - 1u) * (uint64_t)params.maskStrides[2] +
+			(uint64_t)(params.seqK - 1u) * (uint64_t)params.maskStrides[3];
+		if (mRecord->bytes == 0 || (mRecord->bytes % elemBytes) != 0 || maxMask >= (mRecord->bytes / elemBytes)) {
+			nn_metal_set_error("metal: encode tensor sdpa: mask strides exceed buffer length");
+			return NNMetalStatusError;
+		}
+	}
+
+	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
+	NSUInteger pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16 : NNMetalTensorSDPA;
+	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[pipelineIndex];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalAttentionMathError);
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor sdpa");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:qRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:kRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:vRecord->value offset:0 atIndex:2];
+		[encoder setBuffer:(mRecord != NULL ? mRecord->value : qRecord->value) offset:0 atIndex:3];
+		[encoder setBuffer:rRecord->value offset:0 atIndex:4];
+		[encoder setBytes:&params length:sizeof(params) atIndex:5];
+		[encoder dispatchThreadgroups:MTLSizeMake(params.seqQ, (NSUInteger)bh, 1)
+			threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+		[scopeRecord->retainedResources addObject:qRecord->value];
+		[scopeRecord->retainedResources addObject:kRecord->value];
+		[scopeRecord->retainedResources addObject:vRecord->value];
+		if (mRecord != NULL) {
+			[scopeRecord->retainedResources addObject:mRecord->value];
+		}
+		[scopeRecord->retainedResources addObject:rRecord->value];
 	}
 	return NNMetalStatusSuccess;
 }

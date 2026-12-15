@@ -131,6 +131,10 @@ func (unavailableBackend) encodeTensorLayerNormFloat16(any, any, any, any, any, 
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorLayerNormChannelFirst(any, any, any, any, any, uint32, uint32, uint32, float32, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorBatchNorm(any, any, any, any, any, any, any, uint32, uint32, uint32, float32) (err error) {
 	return ErrUnavailable
 }
@@ -160,6 +164,10 @@ func (unavailableBackend) encodeTensorMatMulLeftTranspose(any, any, any, any, ui
 }
 
 func (unavailableBackend) encodeTensorBatchedMatMul(any, any, any, any, BatchedMatMulSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorSDPA(any, any, any, any, any, any, SDPASpec) (err error) {
 	return ErrUnavailable
 }
 
