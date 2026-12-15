@@ -377,6 +377,36 @@ func (m *metalBackend) encodeFill(scope, buffer any, value float32, count uint64
 	return nil
 }
 
+func (m *metalBackend) encodeFillFloat16(scope, buffer any, value float32, count uint64) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		bufferHandle C.NNMetalBuffer
+		status       C.int
+	)
+
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if bufferHandle, err = m.bufferHandle(buffer); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_fill_f16(
+		scopeHandle,
+		bufferHandle,
+		C.float(value),
+		C.uint64_t(count),
+	)
+	if status != C.NNMetalStatusSuccess {
+		err = m.lastError("encode Metal buffer fill float16")
+		return err
+	}
+
+	return nil
+}
+
 func (m *metalBackend) encodeElementwise(scope, left, right, result any, count uint32, operation ElementwiseOperation) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -638,6 +668,38 @@ func (m *metalBackend) encodeTensorScale(scope, input, result any, scale float32
 	return nil
 }
 
+func (m *metalBackend) encodeTensorScaleFloat16(scope, input, result any, scale float32, count uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_scale_f16(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.float(scale),
+		C.uint32_t(count),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor scale float16")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorResizeNearest2D(scope, input, result any, outer, inH, inW, outH, outW uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -669,6 +731,41 @@ func (m *metalBackend) encodeTensorResizeNearest2D(scope, input, result any, out
 	)
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor resize nearest 2d")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorResizeNearest2DFloat16(scope, input, result any, outer, inH, inW, outH, outW uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_resize_nearest_2d_f16(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(outer),
+		C.uint32_t(inH),
+		C.uint32_t(inW),
+		C.uint32_t(outH),
+		C.uint32_t(outW),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor resize nearest 2d float16")
 	}
 	return nil
 }
@@ -707,7 +804,11 @@ func (m *metalBackend) encodeTensorBroadcast(scope, left, right, result any, ope
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	status = C.nn_metal_scope_encode_tensor_broadcast(scopeHandle, leftHandle, rightHandle, resultHandle, params)
+	if spec.Float16 {
+		status = C.nn_metal_scope_encode_tensor_broadcast_f16(scopeHandle, leftHandle, rightHandle, resultHandle, params)
+	} else {
+		status = C.nn_metal_scope_encode_tensor_broadcast(scopeHandle, leftHandle, rightHandle, resultHandle, params)
+	}
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor broadcast")
 	}
@@ -1321,6 +1422,47 @@ func (m *metalBackend) encodeAddRowVector(
 	)
 	if status != C.NNMetalStatusSuccess {
 		err = m.lastError("encode Metal row-vector addition")
+		return err
+	}
+
+	return nil
+}
+
+func (m *metalBackend) encodeAddRowVectorFloat16(
+	scope,
+	values,
+	rowVector any,
+	rows,
+	cols uint32,
+) (err error) {
+	var (
+		scopeHandle     C.NNMetalScope
+		valuesHandle    C.NNMetalBuffer
+		rowVectorHandle C.NNMetalBuffer
+		status          C.int
+	)
+
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if valuesHandle, err = m.bufferHandle(values); err != nil {
+		return err
+	}
+	if rowVectorHandle, err = m.bufferHandle(rowVector); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_add_row_vector_f16(
+		scopeHandle,
+		valuesHandle,
+		rowVectorHandle,
+		C.uint32_t(rows),
+		C.uint32_t(cols),
+	)
+	if status != C.NNMetalStatusSuccess {
+		err = m.lastError("encode Metal row-vector addition float16")
 		return err
 	}
 

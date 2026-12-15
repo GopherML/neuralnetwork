@@ -181,6 +181,30 @@ func (s *Scope) EncodeFill(buffer *Buffer, value float32) (err error) {
 	return nil
 }
 
+// EncodeFillFloat16 appends a complete float16 buffer fill to the scope.
+func (s *Scope) EncodeFillFloat16(buffer *Buffer, value float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(buffer, "fill float16 destination"); err != nil {
+		return err
+	}
+	var count = buffer.bytes / 2
+	if buffer.bytes%2 != 0 || count == 0 || count > math.MaxUint32 {
+		return errors.New("device: invalid float16 fill destination length or index range")
+	}
+
+	if err = s.runtime.backend.encodeFillFloat16(s.handle, buffer.handle, value, count); err != nil {
+		err = fmt.Errorf("device: encode float16 fill: %w", err)
+		s.fail(err)
+		return err
+	}
+
+	return nil
+}
+
 // EncodeElementwise appends a full tensor operation. Unary activations take one
 // input, and binary operations take two. The destination must be disjoint from inputs.
 func (s *Scope) EncodeElementwise(left, right, result *Buffer, operation ElementwiseOperation) (err error) {
@@ -223,7 +247,7 @@ func (s *Scope) EncodeElementwise(left, right, result *Buffer, operation Element
 	return err
 }
 
-// EncodeElementwiseFloat16 appends a contiguous Float16 Add or ReLU operation
+// EncodeElementwiseFloat16 appends a contiguous Float16 elementwise operation
 // into a disjoint Float16 destination buffer.
 func (s *Scope) EncodeElementwiseFloat16(left, right, result *Buffer, operation ElementwiseOperation) (err error) {
 	if err = s.lockForEncoding(); err != nil {
@@ -231,9 +255,12 @@ func (s *Scope) EncodeElementwiseFloat16(left, right, result *Buffer, operation 
 	}
 	defer s.mutex.Unlock()
 
-	var unary = operation == ElementwiseReLU
-	if (operation != ElementwiseAdd && operation != ElementwiseReLU) || (unary && right != nil) {
-		return errors.New("device: unsupported float16 elementwise operation or input count")
+	if operation > ElementwiseSqrt {
+		return errors.New("device: unsupported float16 elementwise operation")
+	}
+	var unary = operation.isUnary()
+	if unary && right != nil {
+		return errors.New("device: unary float16 elementwise operation does not accept a second input")
 	}
 	if err = s.validateBuffer(left, "elementwise float16 input"); err != nil {
 		return err
@@ -441,6 +468,25 @@ func (s *Scope) EncodeTensorScale(input, result *Buffer, scale float32) (err err
 	return err
 }
 
+// EncodeTensorScaleFloat16 multiplies each Float16 element of input by scale
+// (evaluated in FP32) into a disjoint Float16 destination buffer of matching length.
+func (s *Scope) EncodeTensorScaleFloat16(input, result *Buffer, scale float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	var count uint32
+	if count, err = s.validateUnaryFloat16Buffers(input, result, "scale", "scale float16 input", "scale float16 destination"); err != nil {
+		return err
+	}
+	if err = s.runtime.backend.encodeTensorScaleFloat16(s.handle, input.handle, result.handle, scale, count); err != nil {
+		err = fmt.Errorf("device: encode tensor scale float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorResizeNearest2D resizes a contiguous 4D NCHW FP32 tensor
 // [outer, inH, inW] -> [outer, outH, outW] using asymmetric floor nearest-neighbor mapping.
 func (s *Scope) EncodeTensorResizeNearest2D(input, result *Buffer, outer, inH, inW, outH, outW uint32) (err error) {
@@ -470,7 +516,36 @@ func (s *Scope) EncodeTensorResizeNearest2D(input, result *Buffer, outer, inH, i
 	return err
 }
 
-// EncodeTensorBroadcast appends a multidirectional FP32 broadcast binary
+// EncodeTensorResizeNearest2DFloat16 resizes a contiguous 4D NCHW Float16 tensor
+// [outer, inH, inW] -> [outer, outH, outW] using asymmetric floor nearest-neighbor mapping.
+func (s *Scope) EncodeTensorResizeNearest2DFloat16(input, result *Buffer, outer, inH, inW, outH, outW uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "resize float16 input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "resize float16 destination"); err != nil {
+		return err
+	}
+	var (
+		inCount  = uint64(outer) * uint64(inH) * uint64(inW)
+		outCount = uint64(outer) * uint64(outH) * uint64(outW)
+	)
+	if input == result || outer == 0 || inH == 0 || inW == 0 || outH == 0 || outW == 0 ||
+		inCount*2 != input.bytes || outCount*2 != result.bytes || outCount > math.MaxUint32 {
+		return errors.New("device: invalid float16 resize destination, dimensions, or index range")
+	}
+	if err = s.runtime.backend.encodeTensorResizeNearest2DFloat16(s.handle, input.handle, result.handle, outer, inH, inW, outH, outW); err != nil {
+		err = fmt.Errorf("device: encode tensor resize nearest 2d float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorBroadcast appends a multidirectional FP32 or Float16 broadcast binary
 // operation into a disjoint destination buffer.
 func (s *Scope) EncodeTensorBroadcast(left, right, result *Buffer, operation BroadcastOperation, spec BroadcastSpec) (err error) {
 	if err = s.lockForEncoding(); err != nil {
@@ -490,8 +565,23 @@ func (s *Scope) EncodeTensorBroadcast(left, right, result *Buffer, operation Bro
 	if err = s.validateBuffer(result, "broadcast destination"); err != nil {
 		return err
 	}
-	if left == result || right == result || left.count == 0 || right.count == 0 ||
-		spec.Rank == 0 || spec.Rank > 6 || spec.Count == 0 || uint64(spec.Count) != result.count {
+	var (
+		elemBytes   uint64 = 4
+		leftCount          = left.count
+		rightCount         = right.count
+		resultCount        = result.count
+	)
+	if spec.Float16 {
+		elemBytes = 2
+		if left.bytes%elemBytes != 0 || right.bytes%elemBytes != 0 || result.bytes%elemBytes != 0 {
+			return errors.New("device: invalid float16 broadcast buffer byte alignment")
+		}
+		leftCount = left.bytes / elemBytes
+		rightCount = right.bytes / elemBytes
+		resultCount = result.bytes / elemBytes
+	}
+	if left == result || right == result || leftCount == 0 || rightCount == 0 ||
+		spec.Rank == 0 || spec.Rank > 6 || spec.Count == 0 || uint64(spec.Count) != resultCount {
 		return errors.New("device: invalid broadcast destination, rank or buffer length")
 	}
 	var (
@@ -511,7 +601,7 @@ func (s *Scope) EncodeTensorBroadcast(left, right, result *Buffer, operation Bro
 		maxLeft += (dim - 1) * uint64(spec.LeftStrides[i])
 		maxRight += (dim - 1) * uint64(spec.RightStrides[i])
 	}
-	if product != uint64(spec.Count) || maxLeft >= left.count || maxRight >= right.count {
+	if product != uint64(spec.Count) || maxLeft >= leftCount || maxRight >= rightCount {
 		return errors.New("device: broadcast strides exceed input buffer length")
 	}
 	if err = s.runtime.backend.encodeTensorBroadcast(s.handle, left.handle, right.handle, result.handle, operation, spec); err != nil {
@@ -1205,6 +1295,57 @@ func (s *Scope) EncodeAddRowVector(
 		cols,
 	); err != nil {
 		err = fmt.Errorf("device: encode row-vector addition: %w", err)
+		s.fail(err)
+		return err
+	}
+
+	return nil
+}
+
+// EncodeAddRowVectorFloat16 appends an in-place Float16 row-vector addition to the scope.
+func (s *Scope) EncodeAddRowVectorFloat16(
+	values,
+	rowVector *Buffer,
+	rows,
+	cols uint32,
+) (err error) {
+	var expectedValues uint64
+
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(values, "row-vector addition float16 values"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(rowVector, "row-vector addition float16 row vector"); err != nil {
+		return err
+	}
+	if rows == 0 || cols == 0 {
+		err = errors.New("device: row-vector addition dimensions must be positive")
+		return err
+	}
+
+	expectedValues = uint64(rows) * uint64(cols)
+	if values.bytes != expectedValues*2 || rowVector.bytes != uint64(cols)*2 {
+		err = fmt.Errorf(
+			"device: float16 row-vector addition buffer length mismatch: values=%d/%d rowVector=%d/%d",
+			values.bytes,
+			expectedValues*2,
+			rowVector.bytes,
+			uint64(cols)*2,
+		)
+		return err
+	}
+	if err = s.runtime.backend.encodeAddRowVectorFloat16(
+		s.handle,
+		values.handle,
+		rowVector.handle,
+		rows,
+		cols,
+	); err != nil {
+		err = fmt.Errorf("device: encode float16 row-vector addition: %w", err)
 		s.fail(err)
 		return err
 	}

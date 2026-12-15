@@ -193,7 +193,6 @@ func Test_ScopeCopyAndOpDTypeValidation(t *testing.T) {
 	var opCases = []opCase{
 		{name: "Copy f16->f32", call: func(s *Scope) error { return s.Copy(f16A, f32B) }},
 		{name: "Copy f16->bf16", call: func(s *Scope) error { return s.Copy(f16A, bfB) }},
-		{name: "Fill f16", call: func(s *Scope) error { return s.Fill(f16B, 1) }},
 		{name: "Fill bf16", call: func(s *Scope) error { return s.Fill(bfB, 1) }},
 		{name: "GatherRows f32->f16", call: func(s *Scope) error { return s.GatherRows(f32A, []int64{0, 1}, f16B) }},
 		{name: "GatherRows f32->bf16", call: func(s *Scope) error { return s.GatherRows(f32A, []int64{0, 1}, bfB) }},
@@ -201,7 +200,7 @@ func Test_ScopeCopyAndOpDTypeValidation(t *testing.T) {
 		{name: "GatherRows bf16->f16", call: func(s *Scope) error { return s.GatherRows(bfA, []int64{0, 1}, f16B) }},
 		{name: "Add f16", call: func(s *Scope) error { return s.Add(f16A, f32A, f32B) }},
 		{name: "Mul bf16", call: func(s *Scope) error { return s.Mul(f32A, bfA, f32B) }},
-		{name: "SiLU f16", call: func(s *Scope) error { return s.SiLU(f16A, f16B) }},
+		{name: "SiLU bf16", call: func(s *Scope) error { return s.SiLU(bfA, bfB) }},
 		{name: "SwiGLU bf16", call: func(s *Scope) error { return s.SwiGLU(f32A, f32A, bfB) }},
 		{name: "MatMul f16 left", call: func(s *Scope) error { return s.MatMul(f16A, f32A, f32B) }},
 		{name: "MatMul bf16 left", call: func(s *Scope) error { return s.MatMul(bfA, f32A, f32B) }},

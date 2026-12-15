@@ -71,8 +71,8 @@ func (s *Scope) Fill(destination *Tensor, value float32) (err error) {
 		return state.reject("fill", fmt.Errorf("%w: missing destination", ErrInvalid))
 	}
 	var dstStorage = destination.state.storage
-	if dstStorage.dtype != Float32 {
-		return state.reject("fill", fmt.Errorf("%w: fill requires float32 tensor, got %s", ErrInvalid, dstStorage.dtype))
+	if dstStorage.dtype != Float32 && dstStorage.dtype != Float16 {
+		return state.reject("fill", fmt.Errorf("%w: fill requires float32 or float16 tensor, got %s", ErrInvalid, dstStorage.dtype))
 	}
 	if dstStorage.count > math.MaxUint32 {
 		return state.reject("fill", fmt.Errorf("%w: element count exceeds the Metal fill index range", ErrInvalid))
@@ -80,7 +80,7 @@ func (s *Scope) Fill(destination *Tensor, value float32) (err error) {
 	if err = state.acquire(destination); err != nil {
 		return state.reject("fill", err)
 	}
-	if err = state.commands.encodeFill(dstStorage.buffer, value); err != nil {
+	if err = state.commands.encodeFill(dstStorage.buffer, value, dstStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode fill: %w", err)
 	}
@@ -276,11 +276,11 @@ func (s *Scope) Scale(input, destination *Tensor, scale float32) (err error) {
 		srcStorage = input.state.storage
 		dstStorage = destination.state.storage
 	)
-	if srcStorage.dtype != Float32 {
-		return state.reject("scale", fmt.Errorf("%w: scale requires float32 tensors, got %s", ErrInvalid, srcStorage.dtype))
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return state.reject("scale", fmt.Errorf("%w: scale requires float32 or float16 tensors, got %s", ErrInvalid, srcStorage.dtype))
 	}
-	if dstStorage.dtype != Float32 {
-		return state.reject("scale", fmt.Errorf("%w: scale requires float32 tensors, got %s", ErrInvalid, dstStorage.dtype))
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject("scale", fmt.Errorf("%w: scale requires matching %s tensors, got %s", ErrInvalid, srcStorage.dtype, dstStorage.dtype))
 	}
 	if !slices.Equal(input.state.shape, destination.state.shape) {
 		return state.reject("scale", fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
@@ -291,7 +291,7 @@ func (s *Scope) Scale(input, destination *Tensor, scale float32) (err error) {
 	if err = state.acquire(destination, input); err != nil {
 		return state.reject("scale", err)
 	}
-	if err = state.commands.encodeScale(srcStorage.buffer, dstStorage.buffer, scale); err != nil {
+	if err = state.commands.encodeScale(srcStorage.buffer, dstStorage.buffer, scale, dstStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode scale: %w", err)
 	}
@@ -317,11 +317,11 @@ func (s *Scope) AddRowVector(values, rowVector *Tensor) (err error) {
 		valStorage = values.state.storage
 		rowStorage = rowVector.state.storage
 	)
-	if valStorage.dtype != Float32 {
-		return state.reject("add row vector", fmt.Errorf("%w: add row vector requires float32 tensors, got %s", ErrInvalid, valStorage.dtype))
+	if valStorage.dtype != Float32 && valStorage.dtype != Float16 {
+		return state.reject("add row vector", fmt.Errorf("%w: add row vector requires float32 or float16 tensors, got %s", ErrInvalid, valStorage.dtype))
 	}
-	if rowStorage.dtype != Float32 {
-		return state.reject("add row vector", fmt.Errorf("%w: add row vector requires float32 tensors, got %s", ErrInvalid, rowStorage.dtype))
+	if rowStorage.dtype != valStorage.dtype {
+		return state.reject("add row vector", fmt.Errorf("%w: add row vector requires matching %s tensors, got %s", ErrInvalid, valStorage.dtype, rowStorage.dtype))
 	}
 	if valStorage == rowStorage {
 		return state.reject("add row vector", fmt.Errorf("%w: values and row vector must not alias", ErrInvalid))
@@ -348,7 +348,7 @@ func (s *Scope) AddRowVector(values, rowVector *Tensor) (err error) {
 	if err = state.acquire(values, rowVector); err != nil {
 		return state.reject("add row vector", err)
 	}
-	if err = state.commands.encodeAddRowVector(valStorage.buffer, rowStorage.buffer, uint32(rows), uint32(cols)); err != nil {
+	if err = state.commands.encodeAddRowVector(valStorage.buffer, rowStorage.buffer, uint32(rows), uint32(cols), valStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode add row vector: %w", err)
 	}
@@ -378,8 +378,8 @@ func (s *Scope) ResizeNearest2D(input, destination *Tensor) (err error) {
 		srcStorage = input.state.storage
 		dstStorage = destination.state.storage
 	)
-	if srcStorage.dtype != Float32 || dstStorage.dtype != Float32 {
-		return state.reject("resize nearest 2d", fmt.Errorf("%w: resize nearest 2d requires float32 tensors", ErrInvalid))
+	if (srcStorage.dtype != Float32 && srcStorage.dtype != Float16) || dstStorage.dtype != srcStorage.dtype {
+		return state.reject("resize nearest 2d", fmt.Errorf("%w: resize nearest 2d requires matching float32 or float16 tensors", ErrInvalid))
 	}
 	if srcStorage == dstStorage {
 		return state.reject("resize nearest 2d", fmt.Errorf("%w: input and destination must not alias", ErrInvalid))
@@ -413,6 +413,7 @@ func (s *Scope) ResizeNearest2D(input, destination *Tensor) (err error) {
 		uint32(inW),
 		uint32(outH),
 		uint32(outW),
+		dstStorage.dtype,
 	); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode resize nearest 2d: %w", err)
@@ -469,8 +470,9 @@ func (s *Scope) broadcast(
 		rightStorage = right.state.storage
 		dstStorage   = destination.state.storage
 	)
-	if err = requireFloat32(name, left, right, destination); err != nil {
-		return state.reject(name, err)
+	var dstDType = dstStorage.dtype
+	if (dstDType != Float32 && dstDType != Float16) || leftStorage.dtype != dstDType || rightStorage.dtype != dstDType {
+		return state.reject(name, fmt.Errorf("%w: %s requires matching float32 or float16 tensors", ErrInvalid, name))
 	}
 	if leftStorage.count > math.MaxUint32 || rightStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
 		return state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal broadcast index range", ErrInvalid))
@@ -484,6 +486,7 @@ func (s *Scope) broadcast(
 	if expectedShape, expectedRank, spec, contiguous, err = buildBroadcastSpec(left.state.shape, right.state.shape); err != nil {
 		return state.reject(name, err)
 	}
+	spec.Float16 = dstDType == Float16
 	if !slices.Equal(destination.state.shape, expectedShape[:expectedRank]) {
 		return state.reject(name, fmt.Errorf("%w: destination shape %v must match broadcast shape %v", ErrInvalid, destination.state.shape, expectedShape[:expectedRank]))
 	}
@@ -491,7 +494,7 @@ func (s *Scope) broadcast(
 		return state.reject(name, err)
 	}
 	if contiguous {
-		if err = state.commands.encodeElementwise(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer, contiguousOp, Float32); err != nil {
+		if err = state.commands.encodeElementwise(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer, contiguousOp, dstDType); err != nil {
 			state.status = scopePoisoned
 			return fmt.Errorf("gpu: encode %s: %w", name, err)
 		}
@@ -832,15 +835,11 @@ func (s *Scope) elementwise(name string, operation device.ElementwiseOperation, 
 		return state.reject(name, fmt.Errorf("%w: missing destination", ErrInvalid))
 	}
 	var (
-		dstStorage   = destination.state.storage
-		dstDType     = dstStorage.dtype
-		allowFloat16 = operation == device.ElementwiseAdd || operation == device.ElementwiseReLU
+		dstStorage = destination.state.storage
+		dstDType   = dstStorage.dtype
 	)
-	if dstDType != Float32 && (!allowFloat16 || dstDType != Float16) {
-		if allowFloat16 {
-			return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 tensors, got %s", ErrInvalid, name, dstDType))
-		}
-		return state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, dstDType))
+	if dstDType != Float32 && dstDType != Float16 {
+		return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 tensors, got %s", ErrInvalid, name, dstDType))
 	}
 	if dstStorage.count > math.MaxUint32 {
 		return state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal elementwise index range", ErrInvalid))
@@ -1992,7 +1991,7 @@ func (s *Scope) CausalAttention(queries *Tensor, cache *KVCache, destination *Te
 		return state.reject("causal attention", err)
 	}
 	if length == 0 {
-		if err = state.commands.encodeFill(destination.state.storage.buffer, 0); err != nil {
+		if err = state.commands.encodeFill(destination.state.storage.buffer, 0, destination.state.storage.dtype); err != nil {
 			state.status = scopePoisoned
 			return fmt.Errorf("gpu: encode empty causal attention: %w", err)
 		}

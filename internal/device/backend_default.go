@@ -63,6 +63,10 @@ func (unavailableBackend) encodeFill(any, any, float32, uint64) (err error) {
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeFillFloat16(any, any, float32, uint64) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeElementwise(any, any, any, any, uint32, ElementwiseOperation) (err error) {
 	return ErrUnavailable
 }
@@ -95,7 +99,15 @@ func (unavailableBackend) encodeTensorScale(any, any, any, float32, uint32) (err
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorScaleFloat16(any, any, any, float32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorResizeNearest2D(any, any, any, uint32, uint32, uint32, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorResizeNearest2DFloat16(any, any, any, uint32, uint32, uint32, uint32, uint32) (err error) {
 	return ErrUnavailable
 }
 
@@ -144,6 +156,10 @@ func (unavailableBackend) encodeTensorBatchedMatMul(any, any, any, any, BatchedM
 }
 
 func (unavailableBackend) encodeAddRowVector(any, any, any, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeAddRowVectorFloat16(any, any, any, uint32, uint32) (err error) {
 	return ErrUnavailable
 }
 
