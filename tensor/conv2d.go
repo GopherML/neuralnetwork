@@ -94,6 +94,11 @@ func conv2DValuesInto(input, weights, bias, destination *Tensor, config Conv2DCo
 		return
 	}
 
+	if conv2DCanUseIm2Col(weights, destination, config) {
+		conv2DIm2ColInto(input, weights, bias, destination, config)
+		return
+	}
+
 	// Joint tiles share input loads even when every column is interior. Keep
 	// the original traversal where neither joint tiles nor edge blocks apply.
 	if weights.shape[0]/config.Groups >= 4 &&
