@@ -738,6 +738,10 @@ func (b *testBackend) encodeTensorLayerNormFloat16(_, _, _, _, _ any, _, _ uint3
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorLayerNormChannelFirst(_, _, _, _, _ any, _, _, _ uint32, _ float32, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorLayerNorm(_, _, _, _, _ any, _, _ uint32, _ float32, _, _ uint32) (err error) {
 	return b.encodeErr
 }
@@ -771,6 +775,10 @@ func (b *testBackend) encodeTensorMatMulLeftTranspose(_, _, _, _ any, _, _, _, _
 }
 
 func (b *testBackend) encodeTensorBatchedMatMul(_, _, _, _ any, _ BatchedMatMulSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorSDPA(_, _, _, _, _, _ any, _ SDPASpec) (err error) {
 	return b.encodeErr
 }
 
