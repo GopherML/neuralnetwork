@@ -190,7 +190,7 @@ func (s *Scope) EncodeElementwise(left, right, result *Buffer, operation Element
 	defer s.mutex.Unlock()
 
 	var unary = operation.isUnary()
-	if operation > ElementwiseGELUTanh || (unary && right != nil) {
+	if operation > ElementwiseSqrt || (unary && right != nil) {
 		return errors.New("device: unsupported elementwise operation or input count")
 	}
 	if err = s.validateBuffer(left, "elementwise input"); err != nil {
@@ -436,6 +436,35 @@ func (s *Scope) EncodeTensorScale(input, result *Buffer, scale float32) (err err
 	}
 	if err = s.runtime.backend.encodeTensorScale(s.handle, input.handle, result.handle, scale, uint32(result.count)); err != nil {
 		err = fmt.Errorf("device: encode tensor scale: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorResizeNearest2D resizes a contiguous 4D NCHW FP32 tensor
+// [outer, inH, inW] -> [outer, outH, outW] using asymmetric floor nearest-neighbor mapping.
+func (s *Scope) EncodeTensorResizeNearest2D(input, result *Buffer, outer, inH, inW, outH, outW uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "resize input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "resize destination"); err != nil {
+		return err
+	}
+	var (
+		inCount  = uint64(outer) * uint64(inH) * uint64(inW)
+		outCount = uint64(outer) * uint64(outH) * uint64(outW)
+	)
+	if input == result || outer == 0 || inH == 0 || inW == 0 || outH == 0 || outW == 0 ||
+		inCount != input.count || outCount != result.count || outCount > math.MaxUint32 {
+		return errors.New("device: invalid resize destination, dimensions, or index range")
+	}
+	if err = s.runtime.backend.encodeTensorResizeNearest2D(s.handle, input.handle, result.handle, outer, inH, inW, outH, outW); err != nil {
+		err = fmt.Errorf("device: encode tensor resize nearest 2d: %w", err)
 		s.fail(err)
 	}
 	return err

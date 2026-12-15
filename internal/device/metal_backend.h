@@ -313,6 +313,16 @@ int nn_metal_scope_encode_tensor_scale(
 	float scale,
 	uint32_t count
 );
+int nn_metal_scope_encode_tensor_resize_nearest_2d(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t outer,
+	uint32_t inH,
+	uint32_t inW,
+	uint32_t outH,
+	uint32_t outW
+);
 int nn_metal_scope_encode_tensor_broadcast(
 	NNMetalScope scope,
 	NNMetalBuffer left,

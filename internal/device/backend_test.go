@@ -702,6 +702,10 @@ func (b *testBackend) encodeTensorScale(_, _, _ any, _ float32, _ uint32) (err e
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorResizeNearest2D(_, _, _ any, _, _, _, _, _ uint32) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorBroadcast(_, _, _, _ any, _ BroadcastOperation, _ BroadcastSpec) (err error) {
 	return b.encodeErr
 }

@@ -23,6 +23,7 @@ type backend interface {
 	encodeTensorLeakyReLU(scope, input, result any, alpha float32, count uint32) (err error)
 	encodeTensorLeakyReLUFloat16(scope, input, result any, alpha float32, count uint32) (err error)
 	encodeTensorScale(scope, input, result any, scale float32, count uint32) (err error)
+	encodeTensorResizeNearest2D(scope, input, result any, outer, inH, inW, outH, outW uint32) (err error)
 	encodeTensorBroadcast(scope, left, right, result any, operation BroadcastOperation, spec BroadcastSpec) (err error)
 	encodeTensorSoftmax(scope, input, result any, outer, axisSize, inner uint32) (err error)
 	encodeTensorLayerNorm(scope, input, weight, bias, result any, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error)

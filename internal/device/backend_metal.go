@@ -638,6 +638,41 @@ func (m *metalBackend) encodeTensorScale(scope, input, result any, scale float32
 	return nil
 }
 
+func (m *metalBackend) encodeTensorResizeNearest2D(scope, input, result any, outer, inH, inW, outH, outW uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_resize_nearest_2d(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(outer),
+		C.uint32_t(inH),
+		C.uint32_t(inW),
+		C.uint32_t(outH),
+		C.uint32_t(outW),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor resize nearest 2d")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorBroadcast(scope, left, right, result any, operation BroadcastOperation, spec BroadcastSpec) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope

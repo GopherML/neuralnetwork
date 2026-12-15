@@ -57,6 +57,7 @@ typedef enum {
 	NNMetalTensorDiv,
 	NNMetalTensorGELU,
 	NNMetalTensorGELUTanh,
+	NNMetalTensorSqrt,
 	NNMetalTensorClip,
 	NNMetalTensorLeakyReLU,
 	NNMetalTensorAddF16,
@@ -76,7 +77,8 @@ static int nn_metal_tensor_elementwise_is_unary(uint32_t operation) {
 		operation == NNMetalTensorSigmoid ||
 		operation == NNMetalTensorTanh ||
 		operation == NNMetalTensorGELU ||
-		operation == NNMetalTensorGELUTanh;
+		operation == NNMetalTensorGELUTanh ||
+		operation == NNMetalTensorSqrt;
 }
 
 static const char *nnMetalMatMulDimensionsSource =
@@ -511,6 +513,7 @@ typedef enum {
 	NNMetalTensorBroadcastScalar,
 	NNMetalTensorBroadcastLastAxis,
 	NNMetalTensorBroadcastGeneral,
+	NNMetalTensorResizeNearest2D,
 	NNMetalTensorBroadcastCount,
 } NNMetalTensorBroadcastPipeline;
 static pthread_once_t nnMetalTensorBroadcastOnce = PTHREAD_ONCE_INIT;
@@ -760,6 +763,7 @@ static void nn_metal_initialize_tensor_elementwise(void) {
 			[NNMetalTensorDiv] = @"nn_tensor_div",
 			[NNMetalTensorGELU] = @"nn_tensor_gelu",
 			[NNMetalTensorGELUTanh] = @"nn_tensor_gelu_tanh",
+			[NNMetalTensorSqrt] = @"nn_tensor_sqrt",
 			[NNMetalTensorClip] = @"nn_tensor_clip",
 			[NNMetalTensorLeakyReLU] = @"nn_tensor_leaky_relu",
 			[NNMetalTensorAddF16] = @"nn_tensor_add_f16",
@@ -806,6 +810,7 @@ static void nn_metal_initialize_tensor_broadcast(void) {
 			[NNMetalTensorBroadcastScalar] = @"nn_tensor_broadcast_scalar",
 			[NNMetalTensorBroadcastLastAxis] = @"nn_tensor_broadcast_last_axis",
 			[NNMetalTensorBroadcastGeneral] = @"nn_tensor_broadcast_general",
+			[NNMetalTensorResizeNearest2D] = @"nn_tensor_resize_nearest_2d",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorBroadcastCount; i++) {
 			nnMetalTensorBroadcastPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -2282,6 +2287,75 @@ int nn_metal_scope_encode_tensor_scale(
 		[encoder setBytes:&scale length:sizeof(scale) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[scopeRecord->retainedResources addObject:inputRecord->value];
+		[scopeRecord->retainedResources addObject:resultRecord->value];
+	}
+	return NNMetalStatusSuccess;
+}
+
+typedef struct {
+	uint32_t outer;
+	uint32_t inH;
+	uint32_t inW;
+	uint32_t outH;
+	uint32_t outW;
+	uint32_t count;
+} NNMetalResizeNearest2DParams;
+
+int nn_metal_scope_encode_tensor_resize_nearest_2d(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t outer,
+	uint32_t inH,
+	uint32_t inW,
+	uint32_t outH,
+	uint32_t outW
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+
+	if (scopeRecord == NULL || inputRecord == NULL || resultRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor resize nearest 2d: invalid handles");
+		return NNMetalStatusError;
+	}
+	uint64_t inCount = (uint64_t)outer * (uint64_t)inH * (uint64_t)inW;
+	uint64_t outCount = (uint64_t)outer * (uint64_t)outH * (uint64_t)outW;
+	if (scopeRecord->committed || outer == 0 || inH == 0 || inW == 0 || outH == 0 || outW == 0 ||
+		outCount > UINT32_MAX || inputRecord == resultRecord ||
+		inCount * sizeof(float) != inputRecord->bytes || outCount * sizeof(float) != resultRecord->bytes) {
+		nn_metal_set_error("metal: encode tensor resize nearest 2d: invalid state, alias, or dimensions");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalTensorBroadcastOnce, nn_metal_initialize_tensor_broadcast);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorBroadcastPipelines[NNMetalTensorResizeNearest2D];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorBroadcastError);
+		return NNMetalStatusError;
+	}
+
+	NNMetalResizeNearest2DParams params = {
+		.outer = outer,
+		.inH = inH,
+		.inW = inW,
+		.outH = outH,
+		.outW = outW,
+		.count = (uint32_t)outCount,
+	};
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor resize nearest 2d");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		[scopeRecord->retainedResources addObject:inputRecord->value];
 		[scopeRecord->retainedResources addObject:resultRecord->value];
 	}
