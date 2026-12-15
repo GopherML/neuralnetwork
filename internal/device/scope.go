@@ -643,6 +643,39 @@ func (s *Scope) EncodeTensorSoftmax(input, result *Buffer, outer, axisSize, inne
 	return err
 }
 
+// EncodeTensorSoftmaxFloat16 appends a numerically stable Float16 softmax
+// (accumulated in FP32) over the middle dimension of [outer, axisSize, inner]
+// into a disjoint Float16 destination buffer.
+func (s *Scope) EncodeTensorSoftmaxFloat16(input, result *Buffer, outer, axisSize, inner uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "softmax float16 input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "softmax float16 destination"); err != nil {
+		return err
+	}
+	if input == result || outer == 0 || axisSize == 0 || inner == 0 {
+		return errors.New("device: invalid float16 softmax destination or dimensions")
+	}
+	var total = uint64(outer) * uint64(axisSize)
+	if total > math.MaxUint32 {
+		return errors.New("device: float16 softmax element count exceeds uint32")
+	}
+	total *= uint64(inner)
+	if total > math.MaxUint32 || input.bytes != total*2 || result.bytes != total*2 {
+		return errors.New("device: float16 softmax buffer length mismatch or index overflow")
+	}
+	if err = s.runtime.backend.encodeTensorSoftmaxFloat16(s.handle, input.handle, result.handle, outer, axisSize, inner); err != nil {
+		err = fmt.Errorf("device: encode tensor softmax float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorLayerNorm appends a numerically stable two-pass FP32 LayerNorm
 // over rows of width elements with Float32 (0), Float16 (1), or BFloat16 (2)
 // weight and optional bias buffers into a disjoint destination buffer.
@@ -695,6 +728,64 @@ func (s *Scope) EncodeTensorLayerNorm(input, weight, bias, result *Buffer, rows,
 	}
 	if err = s.runtime.backend.encodeTensorLayerNorm(s.handle, input.handle, weight.handle, biasHandle, result.handle, rows, width, epsilon, weightDType, biasDType); err != nil {
 		err = fmt.Errorf("device: encode tensor LayerNorm: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorLayerNormFloat16 appends a numerically stable two-pass Float16
+// LayerNorm (accumulated in FP32) over rows of width elements with Float32 (0),
+// Float16 (1), or BFloat16 (2) weight and optional bias buffers into a disjoint
+// Float16 destination buffer.
+func (s *Scope) EncodeTensorLayerNormFloat16(input, weight, bias, result *Buffer, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "LayerNorm float16 input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(weight, "LayerNorm float16 weight"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "LayerNorm float16 bias"); err != nil {
+			return err
+		}
+		biasHandle = bias.handle
+	}
+	if err = s.validateBuffer(result, "LayerNorm float16 destination"); err != nil {
+		return err
+	}
+	if input == result || weight == result || (bias != nil && bias == result) ||
+		rows == 0 || width == 0 || !(epsilon > 0 && epsilon <= math.MaxFloat32) ||
+		weightDType > 2 || (bias != nil && biasDType > 2) {
+		return errors.New("device: invalid float16 LayerNorm destination, dimensions, epsilon or dtype")
+	}
+	var total = uint64(rows) * uint64(width)
+	if total > math.MaxUint32 || input.bytes != total*2 || result.bytes != total*2 {
+		return errors.New("device: float16 LayerNorm input or destination buffer length mismatch")
+	}
+	var weightElemBytes uint64 = 4
+	if weightDType != 0 {
+		weightElemBytes = 2
+	}
+	if weight.bytes != uint64(width)*weightElemBytes {
+		return errors.New("device: float16 LayerNorm weight buffer length mismatch")
+	}
+	if bias != nil {
+		var biasElemBytes uint64 = 4
+		if biasDType != 0 {
+			biasElemBytes = 2
+		}
+		if bias.bytes != uint64(width)*biasElemBytes {
+			return errors.New("device: float16 LayerNorm bias buffer length mismatch")
+		}
+	}
+	if err = s.runtime.backend.encodeTensorLayerNormFloat16(s.handle, input.handle, weight.handle, biasHandle, result.handle, rows, width, epsilon, weightDType, biasDType); err != nil {
+		err = fmt.Errorf("device: encode tensor LayerNorm float16: %w", err)
 		s.fail(err)
 	}
 	return err
@@ -1147,16 +1238,26 @@ func (s *Scope) EncodeTensorBatchedMatMul(left, right, result *Buffer, spec Batc
 		return errors.New("device: batched matmul matrix size exceeds uint32")
 	}
 	var totalOut = uint64(spec.TotalBatches) * outMatrixElems
-	if totalOut > math.MaxUint32 || result.count != totalOut {
-		return errors.New("device: batched matmul destination buffer length mismatch")
-	}
-	var rightElemBytes uint64 = 4
-	if spec.RightDType != 0 {
-		rightElemBytes = 2
-	}
-	if left.count == 0 || left.count%leftMatrixElems != 0 ||
-		right.bytes == 0 || right.bytes%(rightMatrixElems*rightElemBytes) != 0 {
-		return errors.New("device: batched matmul input buffer length mismatch")
+	if spec.Float16 {
+		if totalOut > math.MaxUint32 || result.bytes != totalOut*2 {
+			return errors.New("device: float16 batched matmul destination buffer length mismatch")
+		}
+		if left.bytes == 0 || left.bytes%(leftMatrixElems*2) != 0 ||
+			right.bytes == 0 || right.bytes%(rightMatrixElems*2) != 0 {
+			return errors.New("device: float16 batched matmul input buffer length mismatch")
+		}
+	} else {
+		if totalOut > math.MaxUint32 || result.count != totalOut {
+			return errors.New("device: batched matmul destination buffer length mismatch")
+		}
+		var rightElemBytes uint64 = 4
+		if spec.RightDType != 0 {
+			rightElemBytes = 2
+		}
+		if left.count == 0 || left.count%leftMatrixElems != 0 ||
+			right.bytes == 0 || right.bytes%(rightMatrixElems*rightElemBytes) != 0 {
+			return errors.New("device: batched matmul input buffer length mismatch")
+		}
 	}
 	if err = s.runtime.backend.encodeTensorBatchedMatMul(s.handle, left.handle, right.handle, result.handle, spec); err != nil {
 		err = fmt.Errorf("device: encode batched matmul: %w", err)
@@ -1831,7 +1932,7 @@ func (s *Scope) EncodeMatMul(
 		err = errors.New("device: matrix multiplication destination must not alias an input")
 		return err
 	}
-	if operation > OperationTensorMatMulRightTransposeQ4_1 {
+	if operation > OperationTensorMatMulActFloat16RightTranspose {
 		err = fmt.Errorf("device: unsupported matrix multiplication operation: %d", operation)
 		return err
 	}
@@ -2082,7 +2183,8 @@ func (s *Scope) validateMixedMatMulBuffers(
 		operation == OperationTensorMatMulRightTransposeBFloat16 ||
 		operation == OperationTensorMatMulRightTransposeQ8_0 ||
 		operation == OperationTensorMatMulRightTransposeQ4_0 ||
-		operation == OperationTensorMatMulRightTransposeQ4_1 {
+		operation == OperationTensorMatMulRightTransposeQ4_1 ||
+		operation == OperationTensorMatMulActFloat16RightTranspose {
 		inner, cols = cols, inner
 	}
 	if dimensions.leftRows != dimensions.resultRows || dimensions.leftCols != inner || cols != dimensions.resultCols ||
@@ -2109,6 +2211,20 @@ func (s *Scope) validateMixedMatMulBuffers(
 		expectedRightBytes = (rightCount / 32) * 20
 	default:
 		expectedRightBytes = rightCount * 2
+	}
+	if operation == OperationTensorMatMulActFloat16 || operation == OperationTensorMatMulActFloat16RightTranspose {
+		if left.bytes != leftCount*2 || right.bytes != rightCount*2 || result.bytes != resultCount*2 {
+			return fmt.Errorf(
+				"device: float16 activation matrix multiplication buffer length mismatch: leftBytes=%d/%d rightBytes=%d/%d resultBytes=%d/%d",
+				left.bytes,
+				leftCount*2,
+				right.bytes,
+				rightCount*2,
+				result.bytes,
+				resultCount*2,
+			)
+		}
+		return nil
 	}
 	if left.count != leftCount || right.count != 0 || right.bytes != expectedRightBytes || result.count != resultCount {
 		return fmt.Errorf(

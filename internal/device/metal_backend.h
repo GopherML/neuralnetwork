@@ -143,7 +143,27 @@ int nn_metal_scope_encode_tensor_softmax(
 	uint32_t axisSize,
 	uint32_t inner
 );
+int nn_metal_scope_encode_tensor_softmax_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t outer,
+	uint32_t axisSize,
+	uint32_t inner
+);
 int nn_metal_scope_encode_tensor_layernorm(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer weight,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t width,
+	float epsilon,
+	uint32_t weightDType,
+	uint32_t biasDType
+);
+int nn_metal_scope_encode_tensor_layernorm_f16(
 	NNMetalScope scope,
 	NNMetalBuffer input,
 	NNMetalBuffer weight,
@@ -301,6 +321,13 @@ int nn_metal_scope_encode_batched_matmul(
 	NNMetalBuffer result,
 	NNMetalBatchedMatMulParams params,
 	uint32_t rightDType
+);
+int nn_metal_scope_encode_batched_matmul_f16_act(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer result,
+	NNMetalBatchedMatMulParams params
 );
 typedef struct {
 	uint32_t op;
@@ -471,6 +498,13 @@ int nn_metal_scope_encode_matmul_mixed(
 	NNMetalBuffer result,
 	NNMetalMatMulDimensions dimensions,
 	uint32_t weightDType
+);
+int nn_metal_scope_encode_matmul_f16_act(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer result,
+	NNMetalMatMulDimensions dimensions
 );
 int nn_metal_scope_encode_matmul_quant(
 	NNMetalScope scope,

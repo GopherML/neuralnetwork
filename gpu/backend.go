@@ -21,7 +21,7 @@ type commandBuffer interface {
 	encodeFill(destination allocation, value float32, dtype DType) (err error)
 	encodeCopy(source, destination allocation) (err error)
 	encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) (err error)
-	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, rightDType DType) (err error)
+	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType DType) (err error)
 	encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) (err error)
 	encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error)
 	encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error)
@@ -30,8 +30,8 @@ type commandBuffer interface {
 	encodeAddRowVector(values, rowVector allocation, rows, cols uint32, dtype DType) (err error)
 	encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32, dtype DType) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
-	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32) (err error)
-	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, weightDType, biasDType DType) (err error)
+	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
+	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error)
 	encodePool2D(input, destination allocation, spec device.Pool2DSpec) (err error)
 	encodeConv2D(input, weights, bias, destination allocation, spec device.Conv2DSpec) (err error)
@@ -167,14 +167,30 @@ func (m metalCommandBuffer) encodeBroadcast(left, right, destination allocation,
 	return m.EncodeTensorBroadcast(left.(*device.Buffer), right.(*device.Buffer), destination.(*device.Buffer), operation, spec)
 }
 
-func (m metalCommandBuffer) encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32) (err error) {
+func (m metalCommandBuffer) encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeTensorSoftmaxFloat16(input.(*device.Buffer), destination.(*device.Buffer), outer, axisSize, inner)
+	}
 	return m.EncodeTensorSoftmax(input.(*device.Buffer), destination.(*device.Buffer), outer, axisSize, inner)
 }
 
-func (m metalCommandBuffer) encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, weightDType, biasDType DType) (err error) {
+func (m metalCommandBuffer) encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error) {
 	var biasBuffer *device.Buffer
 	if bias != nil {
 		biasBuffer = bias.(*device.Buffer)
+	}
+	if ioDType == Float16 {
+		return m.EncodeTensorLayerNormFloat16(
+			input.(*device.Buffer),
+			weight.(*device.Buffer),
+			biasBuffer,
+			destination.(*device.Buffer),
+			rows,
+			width,
+			epsilon,
+			layerNormDTypeTag(weightDType),
+			layerNormDTypeTag(biasDType),
+		)
 	}
 	return m.EncodeTensorLayerNorm(
 		input.(*device.Buffer),
@@ -275,7 +291,7 @@ func (m metalCommandBuffer) encodeBatchedMatMul(left, right, destination allocat
 	return m.EncodeTensorBatchedMatMul(left.(*device.Buffer), right.(*device.Buffer), destination.(*device.Buffer), spec)
 }
 
-func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, rows, cols, inner uint32, rightTransposed bool, rightDType DType) (err error) {
+func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, rows, cols, inner uint32, rightTransposed bool, actDType, rightDType DType) (err error) {
 	var (
 		operation device.Operation
 		rightRows = inner
@@ -283,28 +299,36 @@ func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, ro
 	)
 	if rightTransposed {
 		rightRows, rightCols = rightCols, rightRows
-		switch rightDType {
-		case Float16:
-			operation = device.OperationTensorMatMulRightTransposeFloat16
-		case BFloat16:
-			operation = device.OperationTensorMatMulRightTransposeBFloat16
-		case Q8_0:
-			operation = device.OperationTensorMatMulRightTransposeQ8_0
-		case Q4_0:
-			operation = device.OperationTensorMatMulRightTransposeQ4_0
-		case Q4_1:
-			operation = device.OperationTensorMatMulRightTransposeQ4_1
-		default:
-			operation = device.OperationTensorMatMulRightTranspose
+		if actDType == Float16 {
+			operation = device.OperationTensorMatMulActFloat16RightTranspose
+		} else {
+			switch rightDType {
+			case Float16:
+				operation = device.OperationTensorMatMulRightTransposeFloat16
+			case BFloat16:
+				operation = device.OperationTensorMatMulRightTransposeBFloat16
+			case Q8_0:
+				operation = device.OperationTensorMatMulRightTransposeQ8_0
+			case Q4_0:
+				operation = device.OperationTensorMatMulRightTransposeQ4_0
+			case Q4_1:
+				operation = device.OperationTensorMatMulRightTransposeQ4_1
+			default:
+				operation = device.OperationTensorMatMulRightTranspose
+			}
 		}
 	} else {
-		switch rightDType {
-		case Float16:
-			operation = device.OperationTensorMatMulFloat16
-		case BFloat16:
-			operation = device.OperationTensorMatMulBFloat16
-		default:
-			operation = device.OperationTensorMatMul
+		if actDType == Float16 {
+			operation = device.OperationTensorMatMulActFloat16
+		} else {
+			switch rightDType {
+			case Float16:
+				operation = device.OperationTensorMatMulFloat16
+			case BFloat16:
+				operation = device.OperationTensorMatMulBFloat16
+			default:
+				operation = device.OperationTensorMatMul
+			}
 		}
 	}
 	return m.EncodeMatMul(left.(*device.Buffer), right.(*device.Buffer), destination.(*device.Buffer),

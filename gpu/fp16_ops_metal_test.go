@@ -162,4 +162,146 @@ func TestMetalScopeFloat16ElementwiseBroadcastScaleResizeFillAddRow(t *testing.T
 		}
 		assertFloat16Close(t, "ResizeNearest2DF16", downloadFloat16(t, outF16), want, 0)
 	})
+
+	t.Run("softmax_and_layernorm_f16", func(t *testing.T) {
+		inVals := make([]float32, 3*12)
+		for i := range inVals {
+			inVals[i] = float32(i%7)*0.3 - 0.9
+		}
+		inF16 := uploadFloat16(t, dev, []int64{3, 12}, inVals)
+		inF32 := requireTensor(t, dev, 3, 12)
+		requireError(t, inF32.Upload(inVals), nil)
+
+		smF16 := requireTensorWithDType(t, dev, Float16, 3, 12)
+		smF32 := requireTensor(t, dev, 3, 12)
+		smAxisF16 := requireTensorWithDType(t, dev, Float16, 3, 12)
+		smAxisF32 := requireTensor(t, dev, 3, 12)
+
+		wVals := make([]float32, 12)
+		bVals := make([]float32, 12)
+		for i := range 12 {
+			wVals[i] = 0.8 + float32(i)*0.05
+			bVals[i] = -0.1 + float32(i)*0.02
+		}
+		wF16 := uploadFloat16(t, dev, []int64{12}, wVals)
+		bF16 := uploadFloat16(t, dev, []int64{12}, bVals)
+		lnF16 := requireTensorWithDType(t, dev, Float16, 3, 12)
+		lnF32 := requireTensor(t, dev, 3, 12)
+
+		scope := requireScope(t, dev)
+		requireError(t, scope.Softmax(inF16, smF16), nil)
+		requireError(t, scope.Softmax(inF32, smF32), nil)
+		requireError(t, scope.SoftmaxAxis(inF16, smAxisF16, 0), nil)
+		requireError(t, scope.SoftmaxAxis(inF32, smAxisF32, 0), nil)
+		requireError(t, scope.LayerNorm(inF16, wF16, bF16, lnF16, 1e-5), nil)
+		requireError(t, scope.LayerNorm(inF32, wF16, bF16, lnF32, 1e-5), nil)
+		requireError(t, scope.Submit(ctx), nil)
+		requireError(t, scope.Wait(ctx), nil)
+
+		wantSM := make([]float32, len(inVals))
+		wantSMAxis := make([]float32, len(inVals))
+		wantLN := make([]float32, len(inVals))
+		requireError(t, smF32.DownloadInto(wantSM), nil)
+		requireError(t, smAxisF32.DownloadInto(wantSMAxis), nil)
+		requireError(t, lnF32.DownloadInto(wantLN), nil)
+
+		assertFloat16Close(t, "SoftmaxF16", downloadFloat16(t, smF16), wantSM, 5e-3)
+		assertFloat16Close(t, "SoftmaxAxisF16", downloadFloat16(t, smAxisF16), wantSMAxis, 5e-3)
+		assertFloat16Close(t, "LayerNormF16", downloadFloat16(t, lnF16), wantLN, 5e-3)
+	})
+
+	t.Run("matmul_and_batched_matmul_f16", func(t *testing.T) {
+		// Covers row GEMV (M=1, NT), scalar fallback (M=2, N=4, K=4), and tiled simdgroup (M=16, N=32, K=24).
+		type mmCase struct {
+			name            string
+			m, n, k         int64
+			rightTransposed bool
+		}
+		cases := []mmCase{
+			{"row_nt", 1, 16, 24, true},
+			{"small_nn", 2, 4, 4, false},
+			{"small_nt", 2, 4, 4, true},
+			{"tiled_nn", 16, 32, 24, false},
+			{"tiled_nt", 16, 32, 24, true},
+			{"unaligned_tiled_nn", 13, 29, 19, false},
+			{"unaligned_tiled_nt", 13, 29, 19, true},
+		}
+		for _, tc := range cases {
+			aVals := make([]float32, tc.m*tc.k)
+			bVals := make([]float32, tc.k*tc.n)
+			for i := range aVals {
+				aVals[i] = float32((i%11)-5) * 0.1
+			}
+			for i := range bVals {
+				bVals[i] = float32((i%9)-4) * 0.1
+			}
+			rightShape := []int64{tc.k, tc.n}
+			if tc.rightTransposed {
+				rightShape = []int64{tc.n, tc.k}
+			}
+			aF16 := uploadFloat16(t, dev, []int64{tc.m, tc.k}, aVals)
+			bF16 := uploadFloat16(t, dev, rightShape, bVals)
+			outF16 := requireTensorWithDType(t, dev, Float16, tc.m, tc.n)
+
+			aF32 := requireTensor(t, dev, tc.m, tc.k)
+			requireError(t, aF32.Upload(aVals), nil)
+			outF32 := requireTensor(t, dev, tc.m, tc.n)
+
+			scope := requireScope(t, dev)
+			if tc.rightTransposed {
+				requireError(t, scope.MatMulRightTranspose(aF16, bF16, outF16), nil)
+				requireError(t, scope.MatMulRightTranspose(aF32, bF16, outF32), nil)
+			} else {
+				requireError(t, scope.MatMul(aF16, bF16, outF16), nil)
+				requireError(t, scope.MatMul(aF32, bF16, outF32), nil)
+			}
+			requireError(t, scope.Submit(ctx), nil)
+			requireError(t, scope.Wait(ctx), nil)
+
+			want := make([]float32, tc.m*tc.n)
+			requireError(t, outF32.DownloadInto(want), nil)
+			assertFloat16Close(t, "MatMulF16/"+tc.name, downloadFloat16(t, outF16), want, 1e-2)
+		}
+
+		// BatchedMatMul (small + tiled, NN + NT)
+		for _, rightTransposed := range []bool{false, true} {
+			for _, dims := range [][4]int64{{2, 3, 4, 5}, {2, 16, 24, 32}} {
+				b, m, k, n := dims[0], dims[1], dims[2], dims[3]
+				aVals := make([]float32, b*m*k)
+				bVals := make([]float32, b*k*n)
+				for i := range aVals {
+					aVals[i] = float32((i%7)-3) * 0.1
+				}
+				for i := range bVals {
+					bVals[i] = float32((i%5)-2) * 0.1
+				}
+				rightShape := []int64{b, k, n}
+				if rightTransposed {
+					rightShape = []int64{b, n, k}
+				}
+				aF16 := uploadFloat16(t, dev, []int64{b, m, k}, aVals)
+				bF16 := uploadFloat16(t, dev, rightShape, bVals)
+				outF16 := requireTensorWithDType(t, dev, Float16, b, m, n)
+
+				aF32 := requireTensor(t, dev, b, m, k)
+				requireError(t, aF32.Upload(aVals), nil)
+				outF32 := requireTensor(t, dev, b, m, n)
+
+				scope := requireScope(t, dev)
+				if rightTransposed {
+					requireError(t, scope.BatchedMatMulRightTranspose(aF16, bF16, outF16), nil)
+					requireError(t, scope.BatchedMatMulRightTranspose(aF32, bF16, outF32), nil)
+				} else {
+					requireError(t, scope.BatchedMatMul(aF16, bF16, outF16), nil)
+					requireError(t, scope.BatchedMatMul(aF32, bF16, outF32), nil)
+				}
+				requireError(t, scope.Submit(ctx), nil)
+				requireError(t, scope.Wait(ctx), nil)
+
+				want := make([]float32, b*m*n)
+				requireError(t, outF32.DownloadInto(want), nil)
+				assertFloat16Close(t, "BatchedMatMulF16", downloadFloat16(t, outF16), want, 1e-2)
+			}
+		}
+	})
 }

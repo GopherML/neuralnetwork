@@ -119,7 +119,15 @@ func (unavailableBackend) encodeTensorSoftmax(any, any, any, uint32, uint32, uin
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorSoftmaxFloat16(any, any, any, uint32, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorLayerNorm(any, any, any, any, any, uint32, uint32, float32, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorLayerNormFloat16(any, any, any, any, any, uint32, uint32, float32, uint32, uint32) (err error) {
 	return ErrUnavailable
 }
 

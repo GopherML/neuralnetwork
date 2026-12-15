@@ -848,6 +848,39 @@ func (m *metalBackend) encodeTensorSoftmax(scope, input, result any, outer, axis
 	return nil
 }
 
+func (m *metalBackend) encodeTensorSoftmaxFloat16(scope, input, result any, outer, axisSize, inner uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_softmax_f16(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(outer),
+		C.uint32_t(axisSize),
+		C.uint32_t(inner),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor softmax float16")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorLayerNorm(scope, input, weight, bias, result any, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -891,6 +924,53 @@ func (m *metalBackend) encodeTensorLayerNorm(scope, input, weight, bias, result 
 	)
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor LayerNorm")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorLayerNormFloat16(scope, input, weight, bias, result any, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		weightHandle C.NNMetalBuffer
+		biasHandle   C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if weightHandle, err = m.bufferHandle(weight); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_layernorm_f16(
+		scopeHandle,
+		inputHandle,
+		weightHandle,
+		biasHandle,
+		resultHandle,
+		C.uint32_t(rows),
+		C.uint32_t(width),
+		C.float(epsilon),
+		C.uint32_t(weightDType),
+		C.uint32_t(biasDType),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor LayerNorm float16")
 	}
 	return nil
 }
@@ -1304,14 +1384,24 @@ func (m *metalBackend) encodeTensorBatchedMatMul(scope, left, right, result any,
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	status = C.nn_metal_scope_encode_batched_matmul(
-		scopeHandle,
-		leftHandle,
-		rightHandle,
-		resultHandle,
-		params,
-		C.uint32_t(spec.RightDType),
-	)
+	if spec.Float16 {
+		status = C.nn_metal_scope_encode_batched_matmul_f16_act(
+			scopeHandle,
+			leftHandle,
+			rightHandle,
+			resultHandle,
+			params,
+		)
+	} else {
+		status = C.nn_metal_scope_encode_batched_matmul(
+			scopeHandle,
+			leftHandle,
+			rightHandle,
+			resultHandle,
+			params,
+			C.uint32_t(spec.RightDType),
+		)
+	}
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal batched matrix multiplication")
 	}
@@ -1894,12 +1984,24 @@ func (m *metalBackend) encodeMatMul(
 	case OperationTensorMatMulRightTransposeQ4_1:
 		weightDType = C.NNMetalWeightQ4_1
 		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
+	case OperationTensorMatMulActFloat16:
+		metalDimensions.variant = C.uint32_t(OperationMatMul)
+	case OperationTensorMatMulActFloat16RightTranspose:
+		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
 	default:
 		metalDimensions.variant = C.uint32_t(operation)
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if weightDType == C.NNMetalWeightQ8_0 || weightDType == C.NNMetalWeightQ4_0 || weightDType == C.NNMetalWeightQ4_1 {
+	if operation == OperationTensorMatMulActFloat16 || operation == OperationTensorMatMulActFloat16RightTranspose {
+		status = C.nn_metal_scope_encode_matmul_f16_act(
+			scopeHandle,
+			leftHandle,
+			rightHandle,
+			resultHandle,
+			metalDimensions,
+		)
+	} else if weightDType == C.NNMetalWeightQ8_0 || weightDType == C.NNMetalWeightQ4_0 || weightDType == C.NNMetalWeightQ4_1 {
 		status = C.nn_metal_scope_encode_matmul_quant(
 			scopeHandle,
 			leftHandle,
