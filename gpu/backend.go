@@ -18,7 +18,7 @@ type allocation interface {
 }
 
 type commandBuffer interface {
-	encodeFill(destination allocation, value float32) (err error)
+	encodeFill(destination allocation, value float32, dtype DType) (err error)
 	encodeCopy(source, destination allocation) (err error)
 	encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) (err error)
 	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, rightDType DType) (err error)
@@ -26,9 +26,9 @@ type commandBuffer interface {
 	encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error)
 	encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error)
 	encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) (err error)
-	encodeScale(input, destination allocation, scale float32) (err error)
-	encodeAddRowVector(values, rowVector allocation, rows, cols uint32) (err error)
-	encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32) (err error)
+	encodeScale(input, destination allocation, scale float32, dtype DType) (err error)
+	encodeAddRowVector(values, rowVector allocation, rows, cols uint32, dtype DType) (err error)
+	encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32, dtype DType) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, weightDType, biasDType DType) (err error)
@@ -76,7 +76,10 @@ type metalCommandBuffer struct {
 	*device.Scope
 }
 
-func (m metalCommandBuffer) encodeFill(destination allocation, value float32) (err error) {
+func (m metalCommandBuffer) encodeFill(destination allocation, value float32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeFillFloat16(destination.(*device.Buffer), value)
+	}
 	return m.EncodeFill(destination.(*device.Buffer), value)
 }
 
@@ -139,15 +142,24 @@ func (m metalCommandBuffer) encodeLeakyReLU(input, destination allocation, alpha
 	return m.EncodeTensorLeakyReLU(input.(*device.Buffer), destination.(*device.Buffer), alpha)
 }
 
-func (m metalCommandBuffer) encodeScale(input, destination allocation, scale float32) (err error) {
+func (m metalCommandBuffer) encodeScale(input, destination allocation, scale float32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeTensorScaleFloat16(input.(*device.Buffer), destination.(*device.Buffer), scale)
+	}
 	return m.EncodeTensorScale(input.(*device.Buffer), destination.(*device.Buffer), scale)
 }
 
-func (m metalCommandBuffer) encodeAddRowVector(values, rowVector allocation, rows, cols uint32) (err error) {
+func (m metalCommandBuffer) encodeAddRowVector(values, rowVector allocation, rows, cols uint32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeAddRowVectorFloat16(values.(*device.Buffer), rowVector.(*device.Buffer), rows, cols)
+	}
 	return m.EncodeAddRowVector(values.(*device.Buffer), rowVector.(*device.Buffer), rows, cols)
 }
 
-func (m metalCommandBuffer) encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32) (err error) {
+func (m metalCommandBuffer) encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeTensorResizeNearest2DFloat16(input.(*device.Buffer), destination.(*device.Buffer), outer, inH, inW, outH, outW)
+	}
 	return m.EncodeTensorResizeNearest2D(input.(*device.Buffer), destination.(*device.Buffer), outer, inH, inW, outH, outW)
 }
 

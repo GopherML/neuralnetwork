@@ -186,7 +186,7 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 			return s.EncodeElementwise(hugeF, nil, syntheticBuffer(rt, hugeF.count, hugeF.bytes), ElementwiseReLU)
 		}},
 		// EncodeElementwiseFloat16
-		{"ewF16 bad op", func() error { return s.EncodeElementwiseFloat16(b8, nil, b8B, ElementwiseSiLU) }},
+		{"ewF16 bad op", func() error { return s.EncodeElementwiseFloat16(b8, nil, b8B, ElementwiseOperation(99)) }},
 		{"ewF16 nil left", func() error { return s.EncodeElementwiseFloat16(nil, b8B, b8, ElementwiseAdd) }},
 		{"ewF16 nil dst", func() error { return s.EncodeElementwiseFloat16(b8, b8B, nil, ElementwiseAdd) }},
 		{"ewF16 alias", func() error { return s.EncodeElementwiseFloat16(b8, nil, b8, ElementwiseReLU) }},

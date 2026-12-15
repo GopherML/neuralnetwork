@@ -147,7 +147,7 @@ type fakeCommandBuffer struct {
 	waitGate    <-chan struct{}
 }
 
-func (c *fakeCommandBuffer) encodeFill(destination allocation, value float32) (err error) {
+func (c *fakeCommandBuffer) encodeFill(destination allocation, value float32, _ DType) (err error) {
 	var target = destination.(*fakeAllocation)
 	c.commands = append(c.commands, func() {
 		for i := range target.values {
@@ -237,17 +237,17 @@ func (c *fakeCommandBuffer) encodeLeakyReLU(_, _ allocation, _ float32, _ DType)
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeScale(_, _ allocation, _ float32) (err error) {
+func (c *fakeCommandBuffer) encodeScale(_, _ allocation, _ float32, _ DType) (err error) {
 	c.backend.scales.Add(1)
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeAddRowVector(_, _ allocation, _, _ uint32) (err error) {
+func (c *fakeCommandBuffer) encodeAddRowVector(_, _ allocation, _, _ uint32, _ DType) (err error) {
 	c.backend.addRowVectors.Add(1)
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeResizeNearest2D(_, _ allocation, _, _, _, _, _ uint32) (err error) {
+func (c *fakeCommandBuffer) encodeResizeNearest2D(_, _ allocation, _, _, _, _, _ uint32, _ DType) (err error) {
 	c.backend.resizeNearest2Ds.Add(1)
 	return c.encodeErr
 }

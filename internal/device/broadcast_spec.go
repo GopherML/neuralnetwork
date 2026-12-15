@@ -9,4 +9,5 @@ type BroadcastSpec struct {
 	OutStrides   [6]uint32
 	LeftStrides  [6]uint32
 	RightStrides [6]uint32
+	Float16      bool
 }

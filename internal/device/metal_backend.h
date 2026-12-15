@@ -75,6 +75,12 @@ int nn_metal_scope_encode_fill(
 	float value,
 	uint64_t count
 );
+int nn_metal_scope_encode_fill_f16(
+	NNMetalScope scope,
+	NNMetalBuffer buffer,
+	float value,
+	uint64_t count
+);
 int nn_metal_scope_encode_tensor_elementwise(
 	NNMetalScope scope,
 	NNMetalBuffer left,
@@ -313,6 +319,13 @@ int nn_metal_scope_encode_tensor_scale(
 	float scale,
 	uint32_t count
 );
+int nn_metal_scope_encode_tensor_scale_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float scale,
+	uint32_t count
+);
 int nn_metal_scope_encode_tensor_resize_nearest_2d(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -323,7 +336,24 @@ int nn_metal_scope_encode_tensor_resize_nearest_2d(
 	uint32_t outH,
 	uint32_t outW
 );
+int nn_metal_scope_encode_tensor_resize_nearest_2d_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t outer,
+	uint32_t inH,
+	uint32_t inW,
+	uint32_t outH,
+	uint32_t outW
+);
 int nn_metal_scope_encode_tensor_broadcast(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer result,
+	NNMetalBroadcastParams params
+);
+int nn_metal_scope_encode_tensor_broadcast_f16(
 	NNMetalScope scope,
 	NNMetalBuffer left,
 	NNMetalBuffer right,
@@ -343,6 +373,13 @@ int nn_metal_scope_encode_attention_math(
 	NNMetalBuffer target, NNMetalBuffer extra, const uint32_t params[6], uint32_t threads
 );
 int nn_metal_scope_encode_add_row_vector(
+	NNMetalScope scope,
+	NNMetalBuffer values,
+	NNMetalBuffer rowVector,
+	uint32_t rows,
+	uint32_t cols
+);
+int nn_metal_scope_encode_add_row_vector_f16(
 	NNMetalScope scope,
 	NNMetalBuffer values,
 	NNMetalBuffer rowVector,

@@ -702,7 +702,23 @@ func (b *testBackend) encodeTensorScale(_, _, _ any, _ float32, _ uint32) (err e
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorScaleFloat16(_, _, _ any, _ float32, _ uint32) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorResizeNearest2D(_, _, _ any, _, _, _, _, _ uint32) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorResizeNearest2DFloat16(_, _, _ any, _, _, _, _, _ uint32) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeFillFloat16(_, _ any, _ float32, _ uint64) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeAddRowVectorFloat16(_, _, _ any, _, _ uint32) (err error) {
 	return b.encodeErr
 }
 
