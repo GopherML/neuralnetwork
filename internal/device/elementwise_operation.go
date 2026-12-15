@@ -27,11 +27,13 @@ const (
 	ElementwiseGELU
 	// ElementwiseGELUTanh applies the tanh-approximate Gaussian error linear unit.
 	ElementwiseGELUTanh
+	// ElementwiseSqrt applies elementwise IEEE-754 square root.
+	ElementwiseSqrt
 )
 
 func (o ElementwiseOperation) isUnary() (unary bool) {
 	switch o {
-	case ElementwiseSiLU, ElementwiseReLU, ElementwiseSigmoid, ElementwiseTanh, ElementwiseGELU, ElementwiseGELUTanh:
+	case ElementwiseSiLU, ElementwiseReLU, ElementwiseSigmoid, ElementwiseTanh, ElementwiseGELU, ElementwiseGELUTanh, ElementwiseSqrt:
 		return true
 	default:
 		return false

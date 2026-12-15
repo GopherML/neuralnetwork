@@ -23,6 +23,7 @@ type fakeBackend struct {
 	leakyReLUs          atomic.Int32
 	scales              atomic.Int32
 	addRowVectors       atomic.Int32
+	resizeNearest2Ds    atomic.Int32
 	broadcasts          atomic.Int32
 	softmaxes           atomic.Int32
 	layerNorms          atomic.Int32
@@ -243,6 +244,11 @@ func (c *fakeCommandBuffer) encodeScale(_, _ allocation, _ float32) (err error) 
 
 func (c *fakeCommandBuffer) encodeAddRowVector(_, _ allocation, _, _ uint32) (err error) {
 	c.backend.addRowVectors.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeResizeNearest2D(_, _ allocation, _, _, _, _, _ uint32) (err error) {
+	c.backend.resizeNearest2Ds.Add(1)
 	return c.encodeErr
 }
 

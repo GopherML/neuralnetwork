@@ -355,6 +355,71 @@ func (s *Scope) AddRowVector(values, rowVector *Tensor) (err error) {
 	return nil
 }
 
+// Sqrt records elementwise FP32 square root into destination with the shape
+// and ownership rules of SiLU.
+func (s *Scope) Sqrt(input, destination *Tensor) (err error) {
+	return s.elementwise("sqrt", device.ElementwiseSqrt, destination, input)
+}
+
+// ResizeNearest2D records a 4D NCHW FP32 nearest-neighbor spatial resize
+// ([N, C, inH, inW] -> [N, C, outH, outW]) using asymmetric floor coordinate
+// mapping (inY = min((outY*inH)/outH, inH-1), inX = min((outX*inW)/outW, inW-1)).
+func (s *Scope) ResizeNearest2D(input, destination *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject("resize nearest 2d", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+	)
+	if srcStorage.dtype != Float32 || dstStorage.dtype != Float32 {
+		return state.reject("resize nearest 2d", fmt.Errorf("%w: resize nearest 2d requires float32 tensors", ErrInvalid))
+	}
+	if srcStorage == dstStorage {
+		return state.reject("resize nearest 2d", fmt.Errorf("%w: input and destination must not alias", ErrInvalid))
+	}
+	if len(input.state.shape) != 4 || len(destination.state.shape) != 4 {
+		return state.reject("resize nearest 2d", fmt.Errorf("%w: resize nearest 2d requires rank-4 NCHW tensors", ErrInvalid))
+	}
+	if input.state.shape[0] != destination.state.shape[0] || input.state.shape[1] != destination.state.shape[1] {
+		return state.reject("resize nearest 2d", fmt.Errorf("%w: batch and channel dimensions must match", ErrInvalid))
+	}
+	var (
+		outer = input.state.shape[0] * input.state.shape[1]
+		inH   = input.state.shape[2]
+		inW   = input.state.shape[3]
+		outH  = destination.state.shape[2]
+		outW  = destination.state.shape[3]
+	)
+	if outer <= 0 || inH <= 0 || inW <= 0 || outH <= 0 || outW <= 0 ||
+		outer > math.MaxUint32 || inH > math.MaxUint32 || inW > math.MaxUint32 ||
+		outH > math.MaxUint32 || outW > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("resize nearest 2d", fmt.Errorf("%w: dimensions exceed Metal resize index range", ErrInvalid))
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject("resize nearest 2d", err)
+	}
+	if err = state.commands.encodeResizeNearest2D(
+		srcStorage.buffer,
+		dstStorage.buffer,
+		uint32(outer),
+		uint32(inH),
+		uint32(inW),
+		uint32(outH),
+		uint32(outW),
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode resize nearest 2d: %w", err)
+	}
+	return nil
+}
+
 // AddBroadcast records an elementwise FP32 sum using ONNX/NumPy right-aligned
 // multidirectional broadcasting for ranks 1 through 6. Operands must be
 // Float32 on the scope's device with at most 2³²−1 elements each, and

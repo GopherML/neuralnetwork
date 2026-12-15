@@ -95,6 +95,10 @@ func (unavailableBackend) encodeTensorScale(any, any, any, float32, uint32) (err
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorResizeNearest2D(any, any, any, uint32, uint32, uint32, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorBroadcast(any, any, any, any, BroadcastOperation, BroadcastSpec) (err error) {
 	return ErrUnavailable
 }
