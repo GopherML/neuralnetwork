@@ -781,11 +781,11 @@ func (s *Scope) softmax(name string, input, destination *Tensor, axis int, useLa
 		srcStorage = input.state.storage
 		dstStorage = destination.state.storage
 	)
-	if srcStorage.dtype != Float32 {
-		return state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, srcStorage.dtype))
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 tensors, got %s", ErrInvalid, name, srcStorage.dtype))
 	}
-	if dstStorage.dtype != Float32 {
-		return state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, dstStorage.dtype))
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject(name, fmt.Errorf("%w: %s requires matching %s tensors, got %s", ErrInvalid, name, srcStorage.dtype, dstStorage.dtype))
 	}
 	if !slices.Equal(input.state.shape, destination.state.shape) {
 		return state.reject(name, fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
@@ -817,7 +817,7 @@ func (s *Scope) softmax(name string, input, destination *Tensor, axis int, useLa
 	if err = state.acquire(destination, input); err != nil {
 		return state.reject(name, err)
 	}
-	if err = state.commands.encodeSoftmax(srcStorage.buffer, dstStorage.buffer, uint32(outer), uint32(axisSize), uint32(inner)); err != nil {
+	if err = state.commands.encodeSoftmax(srcStorage.buffer, dstStorage.buffer, uint32(outer), uint32(axisSize), uint32(inner), dstStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode %s: %w", name, err)
 	}
@@ -916,17 +916,23 @@ func (s *Scope) matMul(left, right, destination *Tensor, rightTransposed bool) (
 		rightStorage = right.state.storage
 		dstStorage   = destination.state.storage
 	)
-	if leftStorage.dtype != Float32 {
-		return state.reject("matmul", fmt.Errorf("%w: matmul requires float32 left operand, got %s", ErrInvalid, leftStorage.dtype))
+	if leftStorage.dtype != Float32 && leftStorage.dtype != Float16 {
+		return state.reject("matmul", fmt.Errorf("%w: matmul requires float32 or float16 left operand, got %s", ErrInvalid, leftStorage.dtype))
 	}
-	if !rightStorage.dtype.Valid() {
-		return state.reject("matmul", fmt.Errorf("%w: matmul right operand has unsupported dtype %s", ErrInvalid, rightStorage.dtype))
-	}
-	if rightStorage.dtype.IsQuantized() && !rightTransposed {
-		return state.reject("matmul", fmt.Errorf("%w: %s weights require MatMulRightTranspose", ErrInvalid, rightStorage.dtype))
-	}
-	if dstStorage.dtype != Float32 {
-		return state.reject("matmul", fmt.Errorf("%w: matmul requires float32 destination, got %s", ErrInvalid, dstStorage.dtype))
+	if leftStorage.dtype == Float16 {
+		if rightStorage.dtype != Float16 || dstStorage.dtype != Float16 {
+			return state.reject("matmul", fmt.Errorf("%w: float16 matmul requires float16 right and destination, got right=%s dst=%s", ErrInvalid, rightStorage.dtype, dstStorage.dtype))
+		}
+	} else {
+		if !rightStorage.dtype.Valid() {
+			return state.reject("matmul", fmt.Errorf("%w: matmul right operand has unsupported dtype %s", ErrInvalid, rightStorage.dtype))
+		}
+		if rightStorage.dtype.IsQuantized() && !rightTransposed {
+			return state.reject("matmul", fmt.Errorf("%w: %s weights require MatMulRightTranspose", ErrInvalid, rightStorage.dtype))
+		}
+		if dstStorage.dtype != Float32 {
+			return state.reject("matmul", fmt.Errorf("%w: matmul requires float32 destination, got %s", ErrInvalid, dstStorage.dtype))
+		}
 	}
 
 	var (
@@ -949,7 +955,7 @@ func (s *Scope) matMul(left, right, destination *Tensor, rightTransposed bool) (
 		return state.reject("matmul", err)
 	}
 	if err = state.commands.encodeMatMul(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer,
-		uint32(m), uint32(n), uint32(k), rightTransposed, rightStorage.dtype); err != nil {
+		uint32(m), uint32(n), uint32(k), rightTransposed, leftStorage.dtype, rightStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode matmul: %w", err)
 	}
@@ -1281,14 +1287,20 @@ func (s *Scope) batchedMatMul(name string, left, right, destination *Tensor, rig
 		rightStorage = right.state.storage
 		dstStorage   = destination.state.storage
 	)
-	if leftStorage.dtype != Float32 {
-		return state.reject(name, fmt.Errorf("%w: %s requires float32 left operand, got %s", ErrInvalid, name, leftStorage.dtype))
+	if leftStorage.dtype != Float32 && leftStorage.dtype != Float16 {
+		return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 left operand, got %s", ErrInvalid, name, leftStorage.dtype))
 	}
-	if rightStorage.dtype != Float32 && rightStorage.dtype != Float16 && rightStorage.dtype != BFloat16 {
-		return state.reject(name, fmt.Errorf("%w: %s right operand has unsupported dtype %s", ErrInvalid, name, rightStorage.dtype))
-	}
-	if dstStorage.dtype != Float32 {
-		return state.reject(name, fmt.Errorf("%w: %s requires float32 destination, got %s", ErrInvalid, name, dstStorage.dtype))
+	if leftStorage.dtype == Float16 {
+		if rightStorage.dtype != Float16 || dstStorage.dtype != Float16 {
+			return state.reject(name, fmt.Errorf("%w: float16 %s requires float16 right and destination, got right=%s dst=%s", ErrInvalid, name, rightStorage.dtype, dstStorage.dtype))
+		}
+	} else {
+		if rightStorage.dtype != Float32 && rightStorage.dtype != Float16 && rightStorage.dtype != BFloat16 {
+			return state.reject(name, fmt.Errorf("%w: %s right operand has unsupported dtype %s", ErrInvalid, name, rightStorage.dtype))
+		}
+		if dstStorage.dtype != Float32 {
+			return state.reject(name, fmt.Errorf("%w: %s requires float32 destination, got %s", ErrInvalid, name, dstStorage.dtype))
+		}
 	}
 	var (
 		leftShape  = left.state.shape
@@ -1316,6 +1328,7 @@ func (s *Scope) batchedMatMul(name string, left, right, destination *Tensor, rig
 	if expectedBatch, batchRank, spec, err = buildBatchedMatMulSpec(leftShape[:leftRank-2], rightShape[:rightRank-2], m, n, k, rightTransposed, rightStorage.dtype); err != nil {
 		return state.reject(name, err)
 	}
+	spec.Float16 = leftStorage.dtype == Float16
 	if len(dstShape) != batchRank+2 || !slices.Equal(dstShape[:batchRank], expectedBatch[:batchRank]) ||
 		dstShape[batchRank] != m || dstShape[batchRank+1] != n {
 		return state.reject(name, fmt.Errorf("%w: incompatible destination shape %v for left %v and right %v (right transposed: %t)",
@@ -1505,8 +1518,9 @@ func (s *Scope) LayerNorm(input, weight, bias, destination *Tensor, epsilon floa
 	if bias != nil && !hasShape(bias, width) {
 		return state.reject("LayerNorm", fmt.Errorf("%w: expected a matching last-axis bias", ErrInvalid))
 	}
-	if err = requireFloat32("LayerNorm", input, destination); err != nil {
-		return state.reject("LayerNorm", err)
+	var ioDType = input.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) || destination.state.storage.dtype != ioDType {
+		return state.reject("LayerNorm", fmt.Errorf("%w: LayerNorm requires matching float32 or float16 input and destination", ErrInvalid))
 	}
 	var weightDType = weight.state.storage.dtype
 	if weightDType != Float32 && weightDType != Float16 && weightDType != BFloat16 {
@@ -1539,6 +1553,7 @@ func (s *Scope) LayerNorm(input, weight, bias, destination *Tensor, epsilon floa
 		rows,
 		uint32(width),
 		epsilon,
+		ioDType,
 		weightDType,
 		biasDType,
 	); err != nil {

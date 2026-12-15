@@ -212,7 +212,7 @@ func (c *fakeCommandBuffer) encodeGatherRows(source, destination allocation, col
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeMatMul(_, _, _ allocation, _, _, _ uint32, _ bool, _ DType) (err error) {
+func (c *fakeCommandBuffer) encodeMatMul(_, _, _ allocation, _, _, _ uint32, _ bool, _, _ DType) (err error) {
 	c.backend.matmuls.Add(1)
 	return c.encodeErr
 }
@@ -257,12 +257,12 @@ func (c *fakeCommandBuffer) encodeBroadcast(_, _, _ allocation, _ device.Broadca
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeSoftmax(_, _ allocation, _, _, _ uint32) (err error) {
+func (c *fakeCommandBuffer) encodeSoftmax(_, _ allocation, _, _, _ uint32, _ DType) (err error) {
 	c.backend.softmaxes.Add(1)
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeLayerNorm(_, _, _, _ allocation, _, _ uint32, _ float32, _, _ DType) (err error) {
+func (c *fakeCommandBuffer) encodeLayerNorm(_, _, _, _ allocation, _, _ uint32, _ float32, _, _, _ DType) (err error) {
 	c.backend.layerNorms.Add(1)
 	return c.encodeErr
 }

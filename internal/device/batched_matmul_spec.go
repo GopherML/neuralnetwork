@@ -10,6 +10,7 @@ type BatchedMatMulSpec struct {
 	BatchRank         uint32
 	RightTransposed   bool
 	RightDType        uint32
+	Float16           bool
 	OutBatchStrides   [4]uint32
 	LeftBatchStrides  [4]uint32
 	RightBatchStrides [4]uint32
