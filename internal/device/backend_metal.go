@@ -636,6 +636,62 @@ func (m *metalBackend) encodeTensorLeakyReLUFloat16(scope, input, result any, al
 	return nil
 }
 
+func (m *metalBackend) encodeTensorQuantizeDequantize(scope, input, result any, scale, zeroPoint, qMin, qMax float32, count uint32) (err error) {
+	return m.encodeTensorQuantizeDequantizeCommon(scope, input, result, scale, zeroPoint, qMin, qMax, count, false)
+}
+
+func (m *metalBackend) encodeTensorQuantizeDequantizeFloat16(scope, input, result any, scale, zeroPoint, qMin, qMax float32, count uint32) (err error) {
+	return m.encodeTensorQuantizeDequantizeCommon(scope, input, result, scale, zeroPoint, qMin, qMax, count, true)
+}
+
+func (m *metalBackend) encodeTensorQuantizeDequantizeCommon(scope, input, result any, scale, zeroPoint, qMin, qMax float32, count uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if isFloat16 {
+		status = C.nn_metal_scope_encode_tensor_quantize_dequantize_f16(
+			scopeHandle,
+			inputHandle,
+			resultHandle,
+			C.float(scale),
+			C.float(zeroPoint),
+			C.float(qMin),
+			C.float(qMax),
+			C.uint32_t(count),
+		)
+	} else {
+		status = C.nn_metal_scope_encode_tensor_quantize_dequantize(
+			scopeHandle,
+			inputHandle,
+			resultHandle,
+			C.float(scale),
+			C.float(zeroPoint),
+			C.float(qMin),
+			C.float(qMax),
+			C.uint32_t(count),
+		)
+	}
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor quantize dequantize")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorScale(scope, input, result any, scale float32, count uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -766,6 +822,63 @@ func (m *metalBackend) encodeTensorResizeNearest2DFloat16(scope, input, result a
 	)
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor resize nearest 2d float16")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorResizeBilinear2D(scope, input, result any, spec Resize2DSpec) (err error) {
+	return m.encodeTensorResize2DCommon(scope, input, result, spec, false)
+}
+
+func (m *metalBackend) encodeTensorResizeBicubic2D(scope, input, result any, spec Resize2DSpec) (err error) {
+	return m.encodeTensorResize2DCommon(scope, input, result, spec, true)
+}
+
+func (m *metalBackend) encodeTensorResize2DCommon(scope, input, result any, spec Resize2DSpec, isBicubic bool) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalResize2DParams
+		f16Flag      C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	params.outer = C.uint32_t(spec.Outer)
+	params.inH = C.uint32_t(spec.InH)
+	params.inW = C.uint32_t(spec.InW)
+	params.outH = C.uint32_t(spec.OutH)
+	params.outW = C.uint32_t(spec.OutW)
+	params.count = C.uint32_t(uint64(spec.Outer) * uint64(spec.OutH) * uint64(spec.OutW))
+	if spec.AlignCorners {
+		params.alignCorners = 1
+	}
+	params.cubicCoeffA = C.float(spec.CubicCoeffA)
+	if spec.ExcludeOutside {
+		params.excludeOutside = 1
+	}
+	if spec.Float16 {
+		f16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if isBicubic {
+		status = C.nn_metal_scope_encode_tensor_resize_bicubic_2d(scopeHandle, inputHandle, resultHandle, params, f16Flag)
+	} else {
+		status = C.nn_metal_scope_encode_tensor_resize_bilinear_2d(scopeHandle, inputHandle, resultHandle, params, f16Flag)
+	}
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor resize 2d")
 	}
 	return nil
 }
@@ -1272,6 +1385,75 @@ func (m *metalBackend) encodeTensorConv2D(scope, input, weights, bias, result an
 	}
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor Conv2D")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorConvTranspose2D(scope, input, weights, bias, result any, spec ConvTranspose2DSpec) (err error) {
+	var (
+		scopeHandle   C.NNMetalScope
+		inputHandle   C.NNMetalBuffer
+		weightsHandle C.NNMetalBuffer
+		biasHandle    C.NNMetalBuffer
+		resultHandle  C.NNMetalBuffer
+		params        C.NNMetalConvTranspose2DParams
+		f16Flag       C.uint32_t
+		status        C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if weightsHandle, err = m.bufferHandle(weights); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	params.batch = C.uint32_t(spec.Batch)
+	params.inChannels = C.uint32_t(spec.InChannels)
+	params.inH = C.uint32_t(spec.InH)
+	params.inW = C.uint32_t(spec.InW)
+	params.outChannels = C.uint32_t(spec.OutChannels)
+	params.outH = C.uint32_t(spec.OutH)
+	params.outW = C.uint32_t(spec.OutW)
+	params.kernelH = C.uint32_t(spec.KernelH)
+	params.kernelW = C.uint32_t(spec.KernelW)
+	params.strideH = C.uint32_t(spec.StrideH)
+	params.strideW = C.uint32_t(spec.StrideW)
+	params.padTop = C.uint32_t(spec.PadTop)
+	params.padLeft = C.uint32_t(spec.PadLeft)
+	params.dilationH = C.uint32_t(spec.DilationH)
+	params.dilationW = C.uint32_t(spec.DilationW)
+	params.groups = C.uint32_t(spec.Groups)
+	if spec.HasBias {
+		params.hasBias = 1
+	}
+	if spec.Float16 {
+		f16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_conv_transpose2d(
+		scopeHandle,
+		inputHandle,
+		weightsHandle,
+		biasHandle,
+		resultHandle,
+		params,
+		f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor ConvTranspose2D")
 	}
 	return nil
 }

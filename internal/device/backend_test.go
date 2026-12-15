@@ -714,6 +714,22 @@ func (b *testBackend) encodeTensorResizeNearest2DFloat16(_, _, _ any, _, _, _, _
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorQuantizeDequantize(_, _, _ any, _, _, _, _ float32, _ uint32) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorQuantizeDequantizeFloat16(_, _, _ any, _, _, _, _ float32, _ uint32) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorResizeBilinear2D(_, _, _ any, _ Resize2DSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorResizeBicubic2D(_, _, _ any, _ Resize2DSpec) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeFillFloat16(_, _ any, _ float32, _ uint64) (err error) {
 	return b.encodeErr
 }
@@ -759,6 +775,10 @@ func (b *testBackend) encodeTensorPool2D(_, _, _ any, _ Pool2DSpec) (err error) 
 }
 
 func (b *testBackend) encodeTensorConv2D(_, _, _, _, _ any, _ Conv2DSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorConvTranspose2D(_, _, _, _, _ any, _ ConvTranspose2DSpec) (err error) {
 	return b.encodeErr
 }
 
