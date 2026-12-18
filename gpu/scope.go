@@ -877,6 +877,55 @@ func (s *Scope) QuantizeDequantize(dst, src *Tensor, scale, zeroPoint, qMin, qMa
 	return nil
 }
 
+// DynamicQuantize records per-tensor dynamic uint8 quantization matching ONNX
+// DynamicQuantizeLinear with zero CPU readback. Input must be a non-empty
+// Float32 tensor with at most 2³²−1 elements. scaleOut must be a 1-element
+// Float32 tensor, and shiftedDst must have the same shape as input with DType
+// Float16 or Float32. It computes minVal = min(0, min(input)),
+// maxVal = max(0, max(input)), scale = (maxVal - minVal) / 255, and
+// zp = clamp(rint(-minVal / scale), 0, 255), writes scale to scaleOut, and
+// writes clamp(rint(x / scale) + zp, 0, 255) - zp to shiftedDst (or zeros when
+// scale == 0). All three operands must be distinct (including via Tensor.View).
+func (s *Scope) DynamicQuantize(input, shiftedDst, scaleOut *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || shiftedDst == nil || shiftedDst.state == nil || scaleOut == nil || scaleOut.state == nil {
+		return state.reject("dynamic quantize", fmt.Errorf("%w: missing input, shiftedDst, or scaleOut", ErrInvalid))
+	}
+	var (
+		inputStorage   = input.state.storage
+		shiftedStorage = shiftedDst.state.storage
+		scaleStorage   = scaleOut.state.storage
+	)
+	if inputStorage.dtype != Float32 {
+		return state.reject("dynamic quantize", fmt.Errorf("%w: dynamic quantize requires float32 input, got %s", ErrInvalid, inputStorage.dtype))
+	}
+	if scaleStorage.dtype != Float32 || scaleStorage.count != 1 {
+		return state.reject("dynamic quantize", fmt.Errorf("%w: dynamic quantize requires 1-element float32 scaleOut, got %s with %d elements", ErrInvalid, scaleStorage.dtype, scaleStorage.count))
+	}
+	if shiftedStorage.dtype != Float16 && shiftedStorage.dtype != Float32 {
+		return state.reject("dynamic quantize", fmt.Errorf("%w: dynamic quantize requires float16 or float32 shiftedDst, got %s", ErrInvalid, shiftedStorage.dtype))
+	}
+	if !slices.Equal(input.state.shape, shiftedDst.state.shape) {
+		return state.reject("dynamic quantize", fmt.Errorf("%w: input and shiftedDst shapes differ", ErrInvalid))
+	}
+	if inputStorage.count == 0 || inputStorage.count > math.MaxUint32 {
+		return state.reject("dynamic quantize", fmt.Errorf("%w: input element count must be in [1, 2^32-1], got %d", ErrInvalid, inputStorage.count))
+	}
+	if err = state.acquireDestinations([]*Tensor{shiftedDst, scaleOut}, input); err != nil {
+		return state.reject("dynamic quantize", err)
+	}
+	if err = state.commands.encodeDynamicQuantize(inputStorage.buffer, shiftedStorage.buffer, scaleStorage.buffer, shiftedStorage.dtype); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode dynamic quantize: %w", err)
+	}
+	return nil
+}
+
 func isFiniteFloat32(value float32) (finite bool) {
 	return !math.IsNaN(float64(value)) && !math.IsInf(float64(value), 0)
 }
@@ -1029,11 +1078,13 @@ func (s *Scope) elementwise(name string, operation device.ElementwiseOperation, 
 
 // MatMul records destination[M,N] = left[M,K] × right[K,N]. All tensors must
 // be contiguous row-major matrices with positive dimensions and at most
-// 2³²−1 elements each. Left and destination must be Float32; right may be
-// Float32, Float16, or BFloat16. Use M=1 for a single-row projection. Operands
-// must be on this device. The inputs may share an allocation. They must already
-// be initialized or written by an earlier operation in the same scope.
-// Destination is fully overwritten and must be distinct from both inputs.
+// 2³²−1 elements each. For Float32 left, destination must be Float32 and right
+// may be Float32, Float16, or BFloat16. For Float16 left, right must be Float16
+// and destination may be Float16 or Float32. Use M=1 for a single-row
+// projection. Operands must be on this device. The inputs may share an
+// allocation. They must already be initialized or written by an earlier
+// operation in the same scope. Destination is fully overwritten and must be
+// distinct from both inputs.
 //
 // Each dot product accumulates in FP32 and may use fused multiply-add. For
 // Float32 × Float32, accumulation proceeds in contraction order. NaNs
@@ -1077,8 +1128,8 @@ func (s *Scope) matMul(left, right, destination *Tensor, rightTransposed bool) (
 		return state.reject("matmul", fmt.Errorf("%w: matmul requires float32 or float16 left operand, got %s", ErrInvalid, leftStorage.dtype))
 	}
 	if leftStorage.dtype == Float16 {
-		if rightStorage.dtype != Float16 || dstStorage.dtype != Float16 {
-			return state.reject("matmul", fmt.Errorf("%w: float16 matmul requires float16 right and destination, got right=%s dst=%s", ErrInvalid, rightStorage.dtype, dstStorage.dtype))
+		if rightStorage.dtype != Float16 || (dstStorage.dtype != Float16 && dstStorage.dtype != Float32) {
+			return state.reject("matmul", fmt.Errorf("%w: float16 matmul requires float16 right and float16 or float32 destination, got right=%s dst=%s", ErrInvalid, rightStorage.dtype, dstStorage.dtype))
 		}
 	} else {
 		if !rightStorage.dtype.Valid() {
@@ -1112,7 +1163,7 @@ func (s *Scope) matMul(left, right, destination *Tensor, rightTransposed bool) (
 		return state.reject("matmul", err)
 	}
 	if err = state.commands.encodeMatMul(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer,
-		uint32(m), uint32(n), uint32(k), rightTransposed, leftStorage.dtype, rightStorage.dtype); err != nil {
+		uint32(m), uint32(n), uint32(k), rightTransposed, leftStorage.dtype, rightStorage.dtype, dstStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode matmul: %w", err)
 	}
@@ -2088,12 +2139,12 @@ func (s *Scope) pool2D(name string, input, destination *Tensor, config Pool2DCon
 // Conv2D records NCHW 2D cross-correlation from Float32 or Float16 input
 // [N, C, H, W] and weights [M, C/G, kH, kW] with optional bias [M] into a
 // disjoint destination matching Conv2DShape(input.Shape(), weights.Shape(),
-// config). Input and destination must share the same DType (Float32 or
-// Float16). For Float32 activations, weights and optional bias may be Float32,
-// Float16, or BFloat16. For Float16 activations, weights must be Float16 and
-// optional bias may be Float16 or Float32. Accumulation is performed in FP32
-// and converted to Float16 on store when activations are Float16. Destination
-// must not alias input, weights, or bias (including via Tensor.View).
+// config). For Float32 activations, destination must be Float32 and weights and
+// optional bias may be Float32, Float16, or BFloat16. For Float16 activations,
+// weights must be Float16, destination may be Float16 or Float32, and optional
+// bias may be Float16 or Float32. Accumulation is performed in FP32 and
+// converted to the destination dtype on store. Destination must not alias
+// input, weights, or bias (including via Tensor.View).
 func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DConfig) (err error) {
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
@@ -2111,7 +2162,11 @@ func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DC
 	if inDType != Float32 && inDType != Float16 {
 		return state.reject("Conv2D", fmt.Errorf("%w: Conv2D requires float32 or float16 input and destination, got %s", ErrInvalid, inDType))
 	}
-	if dstDType != inDType {
+	if inDType == Float16 {
+		if dstDType != Float16 && dstDType != Float32 {
+			return state.reject("Conv2D", fmt.Errorf("%w: Float16 Conv2D requires Float16 or Float32 destination, got %s", ErrInvalid, dstDType))
+		}
+	} else if dstDType != Float32 {
 		return state.reject("Conv2D", fmt.Errorf("%w: Conv2D requires matching input and destination dtypes, got %s and %s", ErrInvalid, inDType, dstDType))
 	}
 	var (
@@ -2209,6 +2264,7 @@ func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DC
 	}
 	spec.HasBias = bias != nil
 	spec.Float16 = isFloat16
+	spec.OutFloat32 = isFloat16 && dstDType == Float32
 	spec.Activation = uint32(config.Activation)
 	if err = state.commands.encodeConv2D(
 		input.state.storage.buffer,
@@ -2704,6 +2760,48 @@ func (s *scopeState) acquire(destination *Tensor, sources ...*Tensor) (err error
 	s.device.mutex.Lock()
 	defer s.device.mutex.Unlock()
 	return s.acquireLocked(destination, sources...)
+}
+
+func (s *scopeState) acquireDestinations(destinations []*Tensor, sources ...*Tensor) (err error) {
+	s.device.mutex.Lock()
+	defer s.device.mutex.Unlock()
+	for i, dst := range destinations {
+		var target = dst.state
+		if err = s.validateAccess(target, writeAccess); err != nil {
+			return err
+		}
+		for j := i + 1; j < len(destinations); j++ {
+			if destinations[j].state.storage == target.storage {
+				return fmt.Errorf("%w: destinations alias each other", ErrInvalid)
+			}
+		}
+		for _, source := range sources {
+			if source.state.storage == target.storage {
+				return fmt.Errorf("%w: destination aliases a source", ErrInvalid)
+			}
+		}
+	}
+	for _, source := range sources {
+		if err = s.validateAccess(source.state, readAccess); err != nil {
+			return err
+		}
+	}
+	for _, dst := range destinations {
+		var targetStorage = dst.state.storage
+		if s.leases[targetStorage] == readAccess {
+			targetStorage.readers--
+		}
+		targetStorage.writer = s
+		s.leases[targetStorage] = writeAccess
+	}
+	for _, source := range sources {
+		var sourceStorage = source.state.storage
+		if s.leases[sourceStorage] == 0 {
+			sourceStorage.readers++
+			s.leases[sourceStorage] = readAccess
+		}
+	}
+	return nil
 }
 
 func (s *scopeState) acquireLocked(destination *Tensor, sources ...*Tensor) (err error) {

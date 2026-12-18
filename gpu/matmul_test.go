@@ -178,7 +178,7 @@ func Test_ScopeMatMulMixedDTypeValidation(t *testing.T) {
 		want                error
 	}
 	var tests = []testcase{
-		{name: "f16 left standard", left: leftF16, right: rightF16, output: outF32, want: ErrInvalid},
+		{name: "f16 left bf16 dst", left: leftF16, right: rightF16, output: outBF16, want: ErrInvalid},
 		{name: "bf16 left transposed", left: leftBF16, right: rightBF16T, output: outF32, rightTransposed: true, want: ErrInvalid},
 		{name: "f16 dst standard", left: leftF32, right: rightF16, output: outF16, want: ErrInvalid},
 		{name: "bf16 dst transposed", left: leftF32, right: rightBF16T, output: outBF16, rightTransposed: true, want: ErrInvalid},
@@ -205,10 +205,12 @@ func Test_ScopeMatMulMixedDTypeValidation(t *testing.T) {
 	requireError(t, scope.MatMulRightTranspose(leftF32, rightF16T, outF32), nil)
 	requireError(t, scope.MatMul(leftF32, rightBF16, outF32), nil)
 	requireError(t, scope.MatMulRightTranspose(leftF32, rightBF16T, outF32), nil)
+	requireError(t, scope.MatMul(leftF16, rightF16, outF32), nil)
+	requireError(t, scope.MatMulRightTranspose(leftF16, rightF16T, outF32), nil)
 	requireError(t, scope.Submit(context.Background()), nil)
 	requireError(t, scope.Wait(context.Background()), nil)
 	requireError(t, scope.Close(), nil)
-	if backend.matmuls.Load() != 4 {
-		t.Fatalf("matmuls encoded = %d, want 4", backend.matmuls.Load())
+	if backend.matmuls.Load() != 6 {
+		t.Fatalf("matmuls encoded = %d, want 6", backend.matmuls.Load())
 	}
 }

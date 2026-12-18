@@ -21,12 +21,13 @@ type commandBuffer interface {
 	encodeFill(destination allocation, value float32, dtype DType) (err error)
 	encodeCopy(source, destination allocation) (err error)
 	encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) (err error)
-	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType DType) (err error)
+	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType) (err error)
 	encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) (err error)
 	encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error)
 	encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error)
 	encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) (err error)
 	encodeQuantizeDequantize(input, destination allocation, scale, zeroPoint, qMin, qMax float32, dtype DType) (err error)
+	encodeDynamicQuantize(input, shiftedDst, scaleOut allocation, dstDType DType) (err error)
 	encodeScale(input, destination allocation, scale float32, dtype DType) (err error)
 	encodeAddRowVector(values, rowVector allocation, rows, cols uint32, dtype DType) (err error)
 	encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32, dtype DType) (err error)
@@ -153,6 +154,10 @@ func (m metalCommandBuffer) encodeQuantizeDequantize(input, destination allocati
 		return m.EncodeTensorQuantizeDequantizeFloat16(input.(*device.Buffer), destination.(*device.Buffer), scale, zeroPoint, qMin, qMax)
 	}
 	return m.EncodeTensorQuantizeDequantize(input.(*device.Buffer), destination.(*device.Buffer), scale, zeroPoint, qMin, qMax)
+}
+
+func (m metalCommandBuffer) encodeDynamicQuantize(input, shiftedDst, scaleOut allocation, dstDType DType) (err error) {
+	return m.EncodeTensorDynamicQuantize(input.(*device.Buffer), shiftedDst.(*device.Buffer), scaleOut.(*device.Buffer), dstDType == Float16)
 }
 
 func (m metalCommandBuffer) encodeScale(input, destination allocation, scale float32, dtype DType) (err error) {
@@ -361,7 +366,7 @@ func (m metalCommandBuffer) encodeSDPA(queries, keys, values, mask, destination 
 	)
 }
 
-func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, rows, cols, inner uint32, rightTransposed bool, actDType, rightDType DType) (err error) {
+func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, rows, cols, inner uint32, rightTransposed bool, actDType, rightDType, dstDType DType) (err error) {
 	var (
 		operation device.Operation
 		rightRows = inner
@@ -370,7 +375,11 @@ func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, ro
 	if rightTransposed {
 		rightRows, rightCols = rightCols, rightRows
 		if actDType == Float16 {
-			operation = device.OperationTensorMatMulActFloat16RightTranspose
+			if dstDType == Float32 {
+				operation = device.OperationTensorMatMulActFloat16RightTransposeFloat32
+			} else {
+				operation = device.OperationTensorMatMulActFloat16RightTranspose
+			}
 		} else {
 			switch rightDType {
 			case Float16:
@@ -389,7 +398,11 @@ func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, ro
 		}
 	} else {
 		if actDType == Float16 {
-			operation = device.OperationTensorMatMulActFloat16
+			if dstDType == Float32 {
+				operation = device.OperationTensorMatMulActFloat16Float32
+			} else {
+				operation = device.OperationTensorMatMulActFloat16
+			}
 		} else {
 			switch rightDType {
 			case Float16:
