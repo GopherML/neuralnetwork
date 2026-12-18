@@ -722,6 +722,10 @@ func (b *testBackend) encodeTensorQuantizeDequantizeFloat16(_, _, _ any, _, _, _
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorDynamicQuantize(_, _, _, _ any, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorResizeBilinear2D(_, _, _ any, _ Resize2DSpec) (err error) {
 	return b.encodeErr
 }

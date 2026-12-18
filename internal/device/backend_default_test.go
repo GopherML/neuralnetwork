@@ -83,6 +83,9 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		{name: "encodeTensorQuantizeDequantizeFloat16", fn: func() error {
 			return runtimeBackend.encodeTensorQuantizeDequantizeFloat16(nil, nil, nil, 1, 0, 0, 255, 0)
 		}},
+		{name: "encodeTensorDynamicQuantize", fn: func() error {
+			return runtimeBackend.encodeTensorDynamicQuantize(nil, nil, nil, nil, 0, false)
+		}},
 		{name: "encodeTensorResizeBilinear2D", fn: func() error {
 			return runtimeBackend.encodeTensorResizeBilinear2D(nil, nil, nil, Resize2DSpec{})
 		}},

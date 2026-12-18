@@ -22,6 +22,7 @@ type fakeBackend struct {
 	clips               atomic.Int32
 	leakyReLUs          atomic.Int32
 	quantizeDequantizes atomic.Int32
+	dynamicQuantizes    atomic.Int32
 	scales              atomic.Int32
 	addRowVectors       atomic.Int32
 	resizeNearest2Ds    atomic.Int32
@@ -216,7 +217,7 @@ func (c *fakeCommandBuffer) encodeGatherRows(source, destination allocation, col
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeMatMul(_, _, _ allocation, _, _, _ uint32, _ bool, _, _ DType) (err error) {
+func (c *fakeCommandBuffer) encodeMatMul(_, _, _ allocation, _, _, _ uint32, _ bool, _, _, _ DType) (err error) {
 	c.backend.matmuls.Add(1)
 	return c.encodeErr
 }
@@ -243,6 +244,11 @@ func (c *fakeCommandBuffer) encodeLeakyReLU(_, _ allocation, _ float32, _ DType)
 
 func (c *fakeCommandBuffer) encodeQuantizeDequantize(_, _ allocation, _, _, _, _ float32, _ DType) (err error) {
 	c.backend.quantizeDequantizes.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeDynamicQuantize(_, _, _ allocation, _ DType) (err error) {
+	c.backend.dynamicQuantizes.Add(1)
 	return c.encodeErr
 }
 

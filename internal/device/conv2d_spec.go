@@ -25,5 +25,6 @@ type Conv2DSpec struct {
 	BiasDType   uint32
 	HasBias     bool
 	Float16     bool
+	OutFloat32  bool
 	Activation  uint32
 }

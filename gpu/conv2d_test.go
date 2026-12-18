@@ -240,7 +240,7 @@ func Test_Scope_Conv2D_Validation(t *testing.T) {
 		{name: "non_f32_input", run: func(s *Scope) error { return s.Conv2D(inF16, wF32, bF32, out, cfg) }, want: ErrInvalid},
 		{name: "non_f32_destination", run: func(s *Scope) error { return s.Conv2D(in, wF32, bF32, outF16, cfg) }, want: ErrInvalid},
 		{name: "f32_input_f16_weights_f16_destination", run: func(s *Scope) error { return s.Conv2D(in, wF16, nil, outF16, cfg) }, want: ErrInvalid},
-		{name: "f16_input_f32_destination", run: func(s *Scope) error { return s.Conv2D(inF16, wF16, nil, out, cfg) }, want: ErrInvalid},
+		{name: "f16_input_bf16_destination", run: func(s *Scope) error { return s.Conv2D(inF16, wF16, nil, outBF16, cfg) }, want: ErrInvalid},
 		{name: "f16_with_f32_weights", run: func(s *Scope) error { return s.Conv2D(inF16, wF32, nil, outF16, cfg) }, want: ErrInvalid},
 		{name: "f16_with_bf16_weights", run: func(s *Scope) error { return s.Conv2D(inF16, wBF16, nil, outF16, cfg) }, want: ErrInvalid},
 		{name: "f16_with_bf16_bias", run: func(s *Scope) error { return s.Conv2D(inF16, wF16, bBF16, outF16, cfg) }, want: ErrInvalid},

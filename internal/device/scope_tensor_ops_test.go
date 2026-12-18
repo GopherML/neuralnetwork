@@ -374,6 +374,10 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 			return s.EncodeTensorQuantizeDequantizeFloat16(b8, b8B, 1, float32(math.NaN()), -128, 127)
 		}},
 		{"qdq f16 mismatch", func() error { return s.EncodeTensorQuantizeDequantizeFloat16(b8, b12, 1, 0, -128, 127) }},
+		// EncodeTensorDynamicQuantize
+		{"dynQuant alias", func() error { return s.EncodeTensorDynamicQuantize(f4, f4, f1, false) }},
+		{"dynQuant bad scale", func() error { return s.EncodeTensorDynamicQuantize(f4, f4B, f6, false) }},
+		{"dynQuant bad f16 dst", func() error { return s.EncodeTensorDynamicQuantize(f4, b12, f1, true) }},
 		// EncodeTensorResizeBilinear2D / Bicubic2D
 		{"resize bilinear bad dims", func() error { return s.EncodeTensorResizeBilinear2D(f4, f4B, Resize2DSpec{}) }},
 		{"resize bicubic bad coeff", func() error {
@@ -519,6 +523,8 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 		{"leakyF16", func(sc *Scope) error { return sc.EncodeTensorLeakyReLUFloat16(b8, b8B, 0.1) }},
 		{"qdq", func(sc *Scope) error { return sc.EncodeTensorQuantizeDequantize(f4, f4B, 1, 0, -128, 127) }},
 		{"qdqF16", func(sc *Scope) error { return sc.EncodeTensorQuantizeDequantizeFloat16(b8, b8B, 1, 0, -128, 127) }},
+		{"dynQuantF32", func(sc *Scope) error { return sc.EncodeTensorDynamicQuantize(f4, f4B, f1, false) }},
+		{"dynQuantF16", func(sc *Scope) error { return sc.EncodeTensorDynamicQuantize(f4, b8, f1, true) }},
 		{"resizeBilinear", func(sc *Scope) error {
 			return sc.EncodeTensorResizeBilinear2D(f4, f4B, Resize2DSpec{Outer: 1, InH: 2, InW: 2, OutH: 2, OutW: 2})
 		}},
