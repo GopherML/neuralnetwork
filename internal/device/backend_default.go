@@ -103,6 +103,10 @@ func (unavailableBackend) encodeTensorQuantizeDequantizeFloat16(any, any, any, f
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorDynamicQuantize(any, any, any, any, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorScale(any, any, any, float32, uint32) (err error) {
 	return ErrUnavailable
 }

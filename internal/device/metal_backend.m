@@ -9,6 +9,7 @@
 #include "concat_metal_source.h"
 #include "conv2d_metal_source.h"
 #include "conv_transpose2d_metal_source.h"
+#include "dynamic_quantize_metal_source.h"
 #include "elementwise_metal_source.h"
 #include "layernorm_metal_source.h"
 #include "matmul_f32_metal_source.h"
@@ -38,6 +39,8 @@ typedef struct {
 	id<MTLCommandBuffer> commandBuffer;
 	id<MTLComputeCommandEncoder> computeEncoder;
 	NSMutableArray *retainedResources;
+	id<MTLBuffer> scratchBuffer;
+	uint64_t scratchBytes;
 	int committed;
 	int completionRecorded;
 	int forcedFailure;
@@ -404,6 +407,10 @@ typedef enum {
 	NNMetalMatMulF16ActRowRT,
 	NNMetalMatMulF16ActTiledNN,
 	NNMetalMatMulF16ActTiledNT,
+	NNMetalMatMulF16ActF32,
+	NNMetalMatMulF16ActRowRTF32,
+	NNMetalMatMulF16ActTiledNNF32,
+	NNMetalMatMulF16ActTiledNTF32,
 	NNMetalMatMulMixedCount,
 } NNMetalMatMulMixedPipeline;
 static pthread_once_t nnMetalTensorMatMulMixedOnce = PTHREAD_ONCE_INIT;
@@ -494,6 +501,9 @@ typedef enum {
 	NNMetalTensorConv2DDirectIOF16,
 	NNMetalTensorConv2DImplicitGEMMIOF16,
 	NNMetalTensorConv2D1x1IOF16,
+	NNMetalTensorConv2DDirectIOF16OutF32,
+	NNMetalTensorConv2DImplicitGEMMIOF16OutF32,
+	NNMetalTensorConv2D1x1IOF16OutF32,
 	NNMetalTensorConv2DCount,
 } NNMetalTensorConv2DPipeline;
 static pthread_once_t nnMetalTensorConv2DOnce = PTHREAD_ONCE_INIT;
@@ -517,6 +527,16 @@ typedef enum {
 static pthread_once_t nnMetalTensorResizeOnce = PTHREAD_ONCE_INIT;
 static id<MTLComputePipelineState> nnMetalTensorResizePipelines[NNMetalTensorResizeCount];
 static char nnMetalTensorResizeError[1024];
+typedef enum {
+	NNMetalDynamicQuantizeStage1,
+	NNMetalDynamicQuantizeStage2,
+	NNMetalDynamicQuantizeApplyF32,
+	NNMetalDynamicQuantizeApplyF16,
+	NNMetalDynamicQuantizeCount,
+} NNMetalDynamicQuantizePipeline;
+static pthread_once_t nnMetalDynamicQuantizeOnce = PTHREAD_ONCE_INIT;
+static id<MTLComputePipelineState> nnMetalDynamicQuantizePipelines[NNMetalDynamicQuantizeCount];
+static char nnMetalDynamicQuantizeError[1024];
 typedef enum {
 	NNMetalTensorTranspose2DU32,
 	NNMetalTensorTranspose2DU16,
@@ -742,6 +762,10 @@ static void nn_metal_initialize_tensor_matmul_mixed(void) {
 			[NNMetalMatMulF16ActRowRT] = @"nn_matmul_f16_act_row_nt",
 			[NNMetalMatMulF16ActTiledNN] = @"nn_matmul_f16_act_tiled_nn",
 			[NNMetalMatMulF16ActTiledNT] = @"nn_matmul_f16_act_tiled_nt",
+			[NNMetalMatMulF16ActF32] = @"nn_matmul_f16_act_f32",
+			[NNMetalMatMulF16ActRowRTF32] = @"nn_matmul_f16_act_row_nt_f32",
+			[NNMetalMatMulF16ActTiledNNF32] = @"nn_matmul_f16_act_tiled_nn_f32",
+			[NNMetalMatMulF16ActTiledNTF32] = @"nn_matmul_f16_act_tiled_nt_f32",
 		};
 		for (NSUInteger i = 0; i < NNMetalMatMulMixedCount; i++) {
 			nnMetalTensorMatMulMixedPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1132,6 +1156,9 @@ static void nn_metal_initialize_tensor_conv2d(void) {
 			[NNMetalTensorConv2DDirectIOF16] = @"nn_conv2d_direct_io_f16",
 			[NNMetalTensorConv2DImplicitGEMMIOF16] = @"nn_conv2d_implicit_gemm_io_f16",
 			[NNMetalTensorConv2D1x1IOF16] = @"nn_conv2d_1x1_io_f16",
+			[NNMetalTensorConv2DDirectIOF16OutF32] = @"nn_conv2d_direct_io_f16_out_f32",
+			[NNMetalTensorConv2DImplicitGEMMIOF16OutF32] = @"nn_conv2d_implicit_gemm_io_f16_out_f32",
+			[NNMetalTensorConv2D1x1IOF16OutF32] = @"nn_conv2d_1x1_io_f16_out_f32",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorConv2DCount; i++) {
 			nnMetalTensorConv2DPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1182,6 +1209,40 @@ static void nn_metal_initialize_tensor_conv_transpose2d(void) {
 }
 
 // Tensor 2D bilinear/bicubic resize pipelines compile lazily with fastMathEnabled = NO.
+static void nn_metal_initialize_dynamic_quantize(void) {
+	@autoreleasepool {
+		NSError *error = nil;
+		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalDynamicQuantizeSource];
+		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+		[options setFastMathEnabled:NO];
+		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
+		[options release];
+		if (library == nil) {
+			nn_metal_set_error_ns([NSString stringWithFormat:@"metal: compile dynamic quantize library: %@", [error localizedDescription]]);
+			strlcpy(nnMetalDynamicQuantizeError, nnMetalLastError, sizeof(nnMetalDynamicQuantizeError));
+			return;
+		}
+		NSString *names[NNMetalDynamicQuantizeCount] = {
+			[NNMetalDynamicQuantizeStage1] = @"nn_dynamic_quantize_reduce_stage1",
+			[NNMetalDynamicQuantizeStage2] = @"nn_dynamic_quantize_reduce_stage2",
+			[NNMetalDynamicQuantizeApplyF32] = @"nn_dynamic_quantize_apply_f32",
+			[NNMetalDynamicQuantizeApplyF16] = @"nn_dynamic_quantize_apply_f16",
+		};
+		for (NSUInteger i = 0; i < NNMetalDynamicQuantizeCount; i++) {
+			nnMetalDynamicQuantizePipelines[i] = nn_metal_new_pipeline(library, names[i]);
+			if (nnMetalDynamicQuantizePipelines[i] == nil) {
+				strlcpy(nnMetalDynamicQuantizeError, nnMetalLastError, sizeof(nnMetalDynamicQuantizeError));
+				for (NSUInteger j = 0; j < i; j++) {
+					[nnMetalDynamicQuantizePipelines[j] release];
+					nnMetalDynamicQuantizePipelines[j] = nil;
+				}
+				break;
+			}
+		}
+		[library release];
+	}
+}
+
 static void nn_metal_initialize_tensor_resize(void) {
 	@autoreleasepool {
 		NSError *error = nil;
@@ -2621,6 +2682,118 @@ int nn_metal_scope_encode_tensor_quantize_dequantize_f16(
 	return nn_metal_scope_encode_tensor_quantize_dequantize_common(
 		scope, input, result, scale, zeroPoint, qMin, qMax, count, 1u
 	);
+}
+
+int nn_metal_scope_encode_tensor_dynamic_quantize(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer shiftedDst,
+	NNMetalBuffer scaleOut,
+	uint32_t count,
+	uint32_t dstFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *shiftedRecord = nn_metal_buffer_record(shiftedDst);
+	NNMetalBufferRecord *scaleRecord = nn_metal_buffer_record(scaleOut);
+	uint64_t inputBytes = (uint64_t)count * sizeof(float);
+	uint64_t dstElemBytes = (dstFloat16 != 0u) ? sizeof(uint16_t) : sizeof(float);
+	uint64_t dstBytes = (uint64_t)count * dstElemBytes;
+
+	if (scopeRecord == NULL || inputRecord == NULL || shiftedRecord == NULL || scaleRecord == NULL ||
+		scopeRecord->committed || count == 0u ||
+		inputRecord == shiftedRecord || inputRecord == scaleRecord || shiftedRecord == scaleRecord ||
+		inputRecord->bytes != inputBytes || shiftedRecord->bytes != dstBytes || scaleRecord->bytes != sizeof(float)) {
+		nn_metal_set_error("metal: encode dynamic quantize: invalid arguments or buffer length mismatch");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalDynamicQuantizeOnce, nn_metal_initialize_dynamic_quantize);
+	id<MTLComputePipelineState> stage1 = nnMetalDynamicQuantizePipelines[NNMetalDynamicQuantizeStage1];
+	id<MTLComputePipelineState> stage2 = nnMetalDynamicQuantizePipelines[NNMetalDynamicQuantizeStage2];
+	id<MTLComputePipelineState> apply = nnMetalDynamicQuantizePipelines[dstFloat16 != 0u ? NNMetalDynamicQuantizeApplyF16 : NNMetalDynamicQuantizeApplyF32];
+	if (stage1 == nil || stage2 == nil || apply == nil) {
+		nn_metal_set_error(nnMetalDynamicQuantizeError[0] != '\0' ? nnMetalDynamicQuantizeError : "metal: dynamic quantize pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+
+	typedef struct {
+		uint32_t count;
+		uint32_t numGroups;
+	} NNDynamicQuantizeParams;
+
+	uint32_t numGroups = (uint32_t)(((uint64_t)count + 1023ull) / 1024ull);
+	if (numGroups == 0u) {
+		numGroups = 1u;
+	}
+	if (numGroups > 1024u) {
+		numGroups = 1024u;
+	}
+	uint64_t neededScratch = (uint64_t)(numGroups + 1u) * sizeof(float) * 2ull;
+	const uint64_t defaultScratch = 1025ull * sizeof(float) * 2ull;
+	if (neededScratch < defaultScratch) {
+		neededScratch = defaultScratch;
+	}
+
+	@autoreleasepool {
+		if (scopeRecord->scratchBuffer == nil || scopeRecord->scratchBytes < neededScratch) {
+			id<MTLBuffer> scratch = [nnMetalDevice newBufferWithLength:(NSUInteger)neededScratch options:MTLResourceStorageModePrivate];
+			if (scratch == nil) {
+				nn_metal_set_error("metal: encode dynamic quantize: allocate scratch buffer failed");
+				return NNMetalStatusError;
+			}
+			[scopeRecord->retainedResources addObject:scratch];
+			scopeRecord->scratchBuffer = scratch;
+			scopeRecord->scratchBytes = neededScratch;
+			[scratch release];
+		}
+
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode dynamic quantize");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+
+		NNDynamicQuantizeParams params;
+		params.count = count;
+		params.numGroups = numGroups;
+
+		// Stage 1: parallel block reduction of min(0, x) and max(0, x).
+		[encoder setComputePipelineState:stage1];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:1];
+		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		[encoder dispatchThreadgroups:MTLSizeMake(numGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+		// Stage 2: final reduction + compute scale and zero-point.
+		[encoder setComputePipelineState:stage2];
+		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:0];
+		[encoder setBuffer:scaleRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		[encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+		// Stage 3: quantize and shift into shiftedDst.
+		NSUInteger tgWidth = [apply maxTotalThreadsPerThreadgroup];
+		if (tgWidth > 256) {
+			tgWidth = 256;
+		}
+		if (tgWidth > count) {
+			tgWidth = count;
+		}
+		if (tgWidth == 0) {
+			tgWidth = 1;
+		}
+		[encoder setComputePipelineState:apply];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:1];
+		[encoder setBuffer:shiftedRecord->value offset:0 atIndex:2];
+		[encoder setBytes:&params length:sizeof(params) atIndex:3];
+		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+
+		[scopeRecord->retainedResources addObject:inputRecord->value];
+		[scopeRecord->retainedResources addObject:shiftedRecord->value];
+		[scopeRecord->retainedResources addObject:scaleRecord->value];
+	}
+	return NNMetalStatusSuccess;
 }
 
 int nn_metal_scope_encode_tensor_scale(
@@ -4080,7 +4253,8 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 	NNMetalBuffer weights,
 	NNMetalBuffer bias,
 	NNMetalBuffer result,
-	NNMetalConv2DParams params
+	NNMetalConv2DParams params,
+	uint32_t outFloat32
 ) {
 	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
 	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
@@ -4122,8 +4296,9 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 		nn_metal_set_error("metal: encode tensor Conv2D f16: element count exceeds uint32");
 		return NNMetalStatusError;
 	}
+	uint64_t outElemBytes = (outFloat32 != 0u) ? sizeof(float) : sizeof(uint16_t);
 	if (inTotal * sizeof(uint16_t) != inputRecord->bytes ||
-		outTotal * sizeof(uint16_t) != resultRecord->bytes ||
+		outTotal * outElemBytes != resultRecord->bytes ||
 		weightTotal * sizeof(uint16_t) != weightsRecord->bytes) {
 		nn_metal_set_error("metal: encode tensor Conv2D f16: buffer length mismatch");
 		return NNMetalStatusError;
@@ -4149,11 +4324,11 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 		params.outChannels >= 8u && params.inChannels >= 8u && inSpatial >= 8u
 	);
 	int useImplicitGEMM = (!use1x1FastPath && gemmN >= 8u && gemmM >= 8u && gemmK >= 8u);
-	NSUInteger pipelineIndex = NNMetalTensorConv2DDirectIOF16;
+	NSUInteger pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DDirectIOF16OutF32 : NNMetalTensorConv2DDirectIOF16;
 	if (use1x1FastPath) {
-		pipelineIndex = NNMetalTensorConv2D1x1IOF16;
+		pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2D1x1IOF16OutF32 : NNMetalTensorConv2D1x1IOF16;
 	} else if (useImplicitGEMM) {
-		pipelineIndex = NNMetalTensorConv2DImplicitGEMMIOF16;
+		pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DImplicitGEMMIOF16OutF32 : NNMetalTensorConv2DImplicitGEMMIOF16;
 	}
 	id<MTLComputePipelineState> pipeline = nnMetalTensorConv2DPipelines[pipelineIndex];
 	if (pipeline == nil) {
@@ -5860,7 +6035,8 @@ int nn_metal_scope_encode_matmul_f16_act(
 	NNMetalBuffer left,
 	NNMetalBuffer right,
 	NNMetalBuffer result,
-	NNMetalMatMulDimensions dimensions
+	NNMetalMatMulDimensions dimensions,
+	uint32_t outFloat32
 ) {
 	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
 	NNMetalBufferRecord *leftRecord = nn_metal_buffer_record(left);
@@ -5881,7 +6057,7 @@ int nn_metal_scope_encode_matmul_f16_act(
 	}
 	leftBytes = (uint64_t)dimensions.leftRows * dimensions.leftCols * sizeof(uint16_t);
 	rightBytes = (uint64_t)dimensions.rightRows * dimensions.rightCols * sizeof(uint16_t);
-	resultBytes = (uint64_t)dimensions.resultRows * dimensions.resultCols * sizeof(uint16_t);
+	resultBytes = (uint64_t)dimensions.resultRows * dimensions.resultCols * ((outFloat32 != 0u) ? sizeof(float) : sizeof(uint16_t));
 	if (scopeRecord->committed ||
 		(dimensions.variant != 0 && dimensions.variant != 2) ||
 		leftBytes == 0 || rightBytes == 0 || resultBytes == 0 ||
@@ -5897,11 +6073,15 @@ int nn_metal_scope_encode_matmul_f16_act(
 		dimensions.leftCols >= 8 &&
 		(dimensions.variant == 0 ? dimensions.resultRows >= 4 : dimensions.resultRows >= 8));
 	if (useRowRT) {
-		pipelineIndex = NNMetalMatMulF16ActRowRT;
+		pipelineIndex = (outFloat32 != 0u) ? NNMetalMatMulF16ActRowRTF32 : NNMetalMatMulF16ActRowRT;
 	} else if (useTiled) {
-		pipelineIndex = (dimensions.variant == 2) ? NNMetalMatMulF16ActTiledNT : NNMetalMatMulF16ActTiledNN;
+		if (outFloat32 != 0u) {
+			pipelineIndex = (dimensions.variant == 2) ? NNMetalMatMulF16ActTiledNTF32 : NNMetalMatMulF16ActTiledNNF32;
+		} else {
+			pipelineIndex = (dimensions.variant == 2) ? NNMetalMatMulF16ActTiledNT : NNMetalMatMulF16ActTiledNN;
+		}
 	} else {
-		pipelineIndex = NNMetalMatMulF16Act;
+		pipelineIndex = (outFloat32 != 0u) ? NNMetalMatMulF16ActF32 : NNMetalMatMulF16Act;
 	}
 	pipeline = nnMetalTensorMatMulMixedPipelines[pipelineIndex];
 	if (pipeline == nil) {

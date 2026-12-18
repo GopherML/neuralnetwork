@@ -475,6 +475,45 @@ func (s *Scope) EncodeTensorQuantizeDequantizeFloat16(input, result *Buffer, sca
 	return err
 }
 
+// EncodeTensorDynamicQuantize computes per-tensor dynamic uint8 quantization
+// (ONNX DynamicQuantizeLinear) on a Float32 input buffer into a disjoint
+// shifted Float32 or Float16 destination buffer and a 1-element Float32 scale
+// buffer.
+func (s *Scope) EncodeTensorDynamicQuantize(input, shiftedDst, scaleOut *Buffer, dstFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "dynamic quantize input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(shiftedDst, "dynamic quantize destination"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(scaleOut, "dynamic quantize scale"); err != nil {
+		return err
+	}
+	if input == shiftedDst || input == scaleOut || shiftedDst == scaleOut {
+		return errors.New("device: dynamic quantize operands must not alias")
+	}
+	if input.count == 0 || input.count > math.MaxUint32 {
+		return errors.New("device: dynamic quantize input length must be in [1, uint32]")
+	}
+	var dstElemBytes uint64 = 4
+	if dstFloat16 {
+		dstElemBytes = 2
+	}
+	if input.bytes != input.count*4 || shiftedDst.bytes != input.count*dstElemBytes || scaleOut.bytes != 4 {
+		return errors.New("device: dynamic quantize buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorDynamicQuantize(s.handle, input.handle, shiftedDst.handle, scaleOut.handle, uint32(input.count), dstFloat16); err != nil {
+		err = fmt.Errorf("device: encode tensor dynamic quantize: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 func (s *Scope) validateUnaryFloat16Buffers(input, result *Buffer, name, inputLabel, resultLabel string) (count uint32, err error) {
 	if err = s.validateBuffer(input, inputLabel); err != nil {
 		return 0, err
@@ -1185,6 +1224,7 @@ func (s *Scope) EncodeTensorConv2D(input, weights, bias, result *Buffer, spec Co
 		spec.DilationH == 0 || spec.DilationW == 0 ||
 		spec.Groups == 0 || spec.InChannels%spec.Groups != 0 || spec.OutChannels%spec.Groups != 0 ||
 		spec.WeightDType > 2 || (bias != nil && spec.BiasDType > 2) ||
+		(spec.OutFloat32 && !spec.Float16) ||
 		(spec.Float16 && (spec.WeightDType != 1 || (bias != nil && spec.BiasDType > 1))) {
 		return errors.New("device: invalid Conv2D destination, dimensions, groups or dtype")
 	}
@@ -1210,7 +1250,11 @@ func (s *Scope) EncodeTensorConv2D(input, weights, bias, result *Buffer, spec Co
 		return errors.New("device: Conv2D input or destination buffer length mismatch")
 	}
 	if spec.Float16 {
-		if input.bytes != inTotal*2 || result.bytes != outTotal*2 {
+		var resultElemBytes uint64 = 2
+		if spec.OutFloat32 {
+			resultElemBytes = 4
+		}
+		if input.bytes != inTotal*2 || result.bytes != outTotal*resultElemBytes {
 			return errors.New("device: Conv2D float16 input or destination buffer length mismatch")
 		}
 	} else if input.count != inTotal || result.count != outTotal {
@@ -2249,7 +2293,7 @@ func (s *Scope) EncodeMatMul(
 		err = errors.New("device: matrix multiplication destination must not alias an input")
 		return err
 	}
-	if operation > OperationTensorMatMulActFloat16RightTranspose {
+	if operation > OperationTensorMatMulActFloat16RightTransposeFloat32 {
 		err = fmt.Errorf("device: unsupported matrix multiplication operation: %d", operation)
 		return err
 	}
@@ -2501,7 +2545,8 @@ func (s *Scope) validateMixedMatMulBuffers(
 		operation == OperationTensorMatMulRightTransposeQ8_0 ||
 		operation == OperationTensorMatMulRightTransposeQ4_0 ||
 		operation == OperationTensorMatMulRightTransposeQ4_1 ||
-		operation == OperationTensorMatMulActFloat16RightTranspose {
+		operation == OperationTensorMatMulActFloat16RightTranspose ||
+		operation == OperationTensorMatMulActFloat16RightTransposeFloat32 {
 		inner, cols = cols, inner
 	}
 	if dimensions.leftRows != dimensions.resultRows || dimensions.leftCols != inner || cols != dimensions.resultCols ||
@@ -2529,8 +2574,16 @@ func (s *Scope) validateMixedMatMulBuffers(
 	default:
 		expectedRightBytes = rightCount * 2
 	}
-	if operation == OperationTensorMatMulActFloat16 || operation == OperationTensorMatMulActFloat16RightTranspose {
-		if left.bytes != leftCount*2 || right.bytes != rightCount*2 || result.bytes != resultCount*2 {
+	if operation == OperationTensorMatMulActFloat16 ||
+		operation == OperationTensorMatMulActFloat16RightTranspose ||
+		operation == OperationTensorMatMulActFloat16Float32 ||
+		operation == OperationTensorMatMulActFloat16RightTransposeFloat32 {
+		var resultElemBytes uint64 = 2
+		if operation == OperationTensorMatMulActFloat16Float32 ||
+			operation == OperationTensorMatMulActFloat16RightTransposeFloat32 {
+			resultElemBytes = 4
+		}
+		if left.bytes != leftCount*2 || right.bytes != rightCount*2 || result.bytes != resultCount*resultElemBytes {
 			return fmt.Errorf(
 				"device: float16 activation matrix multiplication buffer length mismatch: leftBytes=%d/%d rightBytes=%d/%d resultBytes=%d/%d",
 				left.bytes,
@@ -2538,7 +2591,7 @@ func (s *Scope) validateMixedMatMulBuffers(
 				right.bytes,
 				rightCount*2,
 				result.bytes,
-				resultCount*2,
+				resultCount*resultElemBytes,
 			)
 		}
 		return nil

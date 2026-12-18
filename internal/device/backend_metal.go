@@ -644,6 +644,47 @@ func (m *metalBackend) encodeTensorQuantizeDequantizeFloat16(scope, input, resul
 	return m.encodeTensorQuantizeDequantizeCommon(scope, input, result, scale, zeroPoint, qMin, qMax, count, true)
 }
 
+func (m *metalBackend) encodeTensorDynamicQuantize(scope, input, shiftedDst, scaleOut any, count uint32, dstFloat16 bool) (err error) {
+	var (
+		scopeHandle   C.NNMetalScope
+		inputHandle   C.NNMetalBuffer
+		shiftedHandle C.NNMetalBuffer
+		scaleHandle   C.NNMetalBuffer
+		dstF16Flag    C.uint32_t
+		status        C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if shiftedHandle, err = m.bufferHandle(shiftedDst); err != nil {
+		return err
+	}
+	if scaleHandle, err = m.bufferHandle(scaleOut); err != nil {
+		return err
+	}
+	if dstFloat16 {
+		dstF16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_dynamic_quantize(
+		scopeHandle,
+		inputHandle,
+		shiftedHandle,
+		scaleHandle,
+		C.uint32_t(count),
+		dstF16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor dynamic quantize")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorQuantizeDequantizeCommon(scope, input, result any, scale, zeroPoint, qMin, qMax float32, count uint32, isFloat16 bool) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -1364,6 +1405,10 @@ func (m *metalBackend) encodeTensorConv2D(scope, input, weights, bias, result an
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if spec.Float16 {
+		var outFloat32 C.uint32_t
+		if spec.OutFloat32 {
+			outFloat32 = 1
+		}
 		status = C.nn_metal_scope_encode_tensor_conv2d_f16(
 			scopeHandle,
 			inputHandle,
@@ -1371,6 +1416,7 @@ func (m *metalBackend) encodeTensorConv2D(scope, input, weights, bias, result an
 			biasHandle,
 			resultHandle,
 			params,
+			outFloat32,
 		)
 	} else {
 		status = C.nn_metal_scope_encode_tensor_conv2d(
@@ -2291,18 +2337,31 @@ func (m *metalBackend) encodeMatMul(
 		metalDimensions.variant = C.uint32_t(OperationMatMul)
 	case OperationTensorMatMulActFloat16RightTranspose:
 		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
+	case OperationTensorMatMulActFloat16Float32:
+		metalDimensions.variant = C.uint32_t(OperationMatMul)
+	case OperationTensorMatMulActFloat16RightTransposeFloat32:
+		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
 	default:
 		metalDimensions.variant = C.uint32_t(operation)
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if operation == OperationTensorMatMulActFloat16 || operation == OperationTensorMatMulActFloat16RightTranspose {
+	if operation == OperationTensorMatMulActFloat16 ||
+		operation == OperationTensorMatMulActFloat16RightTranspose ||
+		operation == OperationTensorMatMulActFloat16Float32 ||
+		operation == OperationTensorMatMulActFloat16RightTransposeFloat32 {
+		var outFloat32 C.uint32_t
+		if operation == OperationTensorMatMulActFloat16Float32 ||
+			operation == OperationTensorMatMulActFloat16RightTransposeFloat32 {
+			outFloat32 = 1
+		}
 		status = C.nn_metal_scope_encode_matmul_f16_act(
 			scopeHandle,
 			leftHandle,
 			rightHandle,
 			resultHandle,
 			metalDimensions,
+			outFloat32,
 		)
 	} else if weightDType == C.NNMetalWeightQ8_0 || weightDType == C.NNMetalWeightQ4_0 || weightDType == C.NNMetalWeightQ4_1 {
 		status = C.nn_metal_scope_encode_matmul_quant(

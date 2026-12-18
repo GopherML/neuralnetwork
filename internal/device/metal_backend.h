@@ -155,6 +155,14 @@ int nn_metal_scope_encode_tensor_quantize_dequantize_f16(
 	float qMax,
 	uint32_t count
 );
+int nn_metal_scope_encode_tensor_dynamic_quantize(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer shiftedDst,
+	NNMetalBuffer scaleOut,
+	uint32_t count,
+	uint32_t dstFloat16
+);
 int nn_metal_scope_encode_tensor_softmax(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -301,7 +309,8 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 	NNMetalBuffer weights,
 	NNMetalBuffer bias,
 	NNMetalBuffer result,
-	NNMetalConv2DParams params
+	NNMetalConv2DParams params,
+	uint32_t outFloat32
 );
 typedef struct {
 	uint32_t batch;
@@ -613,7 +622,8 @@ int nn_metal_scope_encode_matmul_f16_act(
 	NNMetalBuffer left,
 	NNMetalBuffer right,
 	NNMetalBuffer result,
-	NNMetalMatMulDimensions dimensions
+	NNMetalMatMulDimensions dimensions,
+	uint32_t outFloat32
 );
 int nn_metal_scope_encode_matmul_quant(
 	NNMetalScope scope,

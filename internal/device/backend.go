@@ -25,6 +25,7 @@ type backend interface {
 	encodeTensorLeakyReLUFloat16(scope, input, result any, alpha float32, count uint32) (err error)
 	encodeTensorQuantizeDequantize(scope, input, result any, scale, zeroPoint, qMin, qMax float32, count uint32) (err error)
 	encodeTensorQuantizeDequantizeFloat16(scope, input, result any, scale, zeroPoint, qMin, qMax float32, count uint32) (err error)
+	encodeTensorDynamicQuantize(scope, input, shiftedDst, scaleOut any, count uint32, dstFloat16 bool) (err error)
 	encodeTensorScale(scope, input, result any, scale float32, count uint32) (err error)
 	encodeTensorScaleFloat16(scope, input, result any, scale float32, count uint32) (err error)
 	encodeTensorResizeNearest2D(scope, input, result any, outer, inH, inW, outH, outW uint32) (err error)

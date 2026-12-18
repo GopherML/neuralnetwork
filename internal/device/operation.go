@@ -32,4 +32,8 @@ const (
 	OperationTensorMatMulActFloat16
 	// OperationTensorMatMulActFloat16RightTranspose multiplies Float16 left by transposed Float16 right into Float16 with FP32 accumulation.
 	OperationTensorMatMulActFloat16RightTranspose
+	// OperationTensorMatMulActFloat16Float32 multiplies Float16 left by Float16 right into Float32 with FP32 accumulation.
+	OperationTensorMatMulActFloat16Float32
+	// OperationTensorMatMulActFloat16RightTransposeFloat32 multiplies Float16 left by transposed Float16 right into Float32 with FP32 accumulation.
+	OperationTensorMatMulActFloat16RightTransposeFloat32
 )
