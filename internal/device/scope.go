@@ -214,7 +214,7 @@ func (s *Scope) EncodeElementwise(left, right, result *Buffer, operation Element
 	defer s.mutex.Unlock()
 
 	var unary = operation.isUnary()
-	if operation > ElementwiseSqrt || (unary && right != nil) {
+	if operation > ElementwiseErf || (unary && right != nil) {
 		return errors.New("device: unsupported elementwise operation or input count")
 	}
 	if err = s.validateBuffer(left, "elementwise input"); err != nil {
@@ -255,7 +255,7 @@ func (s *Scope) EncodeElementwiseFloat16(left, right, result *Buffer, operation 
 	}
 	defer s.mutex.Unlock()
 
-	if operation > ElementwiseSqrt {
+	if operation > ElementwiseErf {
 		return errors.New("device: unsupported float16 elementwise operation")
 	}
 	var unary = operation.isUnary()
@@ -707,7 +707,7 @@ func (s *Scope) EncodeTensorBroadcast(left, right, result *Buffer, operation Bro
 	}
 	defer s.mutex.Unlock()
 
-	if operation > BroadcastDiv {
+	if operation > BroadcastGreater {
 		return errors.New("device: unsupported broadcast operation")
 	}
 	if err = s.validateBuffer(left, "broadcast left input"); err != nil {
@@ -825,6 +825,163 @@ func (s *Scope) EncodeTensorSoftmaxFloat16(input, result *Buffer, outer, axisSiz
 	}
 	if err = s.runtime.backend.encodeTensorSoftmaxFloat16(s.handle, input.handle, result.handle, outer, axisSize, inner); err != nil {
 		err = fmt.Errorf("device: encode tensor softmax float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorReduceSum appends an FP32 or Float16 sum reduction over the
+// middle dimension of [outer, axisSize, inner] into a disjoint destination
+// buffer of length outer*inner. Float16 inputs accumulate in FP32.
+func (s *Scope) EncodeTensorReduceSum(input, result *Buffer, outer, axisSize, inner uint32, float16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "reduce sum input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "reduce sum destination"); err != nil {
+		return err
+	}
+	if input == result || outer == 0 || axisSize == 0 || inner == 0 {
+		return errors.New("device: invalid reduce sum destination or dimensions")
+	}
+	var totalIn = uint64(outer) * uint64(axisSize)
+	if totalIn > math.MaxUint32 {
+		return errors.New("device: reduce sum element count exceeds uint32")
+	}
+	totalIn *= uint64(inner)
+	var totalOut = uint64(outer) * uint64(inner)
+	if totalIn > math.MaxUint32 || totalOut > math.MaxUint32 {
+		return errors.New("device: reduce sum element count exceeds uint32")
+	}
+	var elemBytes uint64 = 4
+	if float16 {
+		elemBytes = 2
+	}
+	if input.bytes != totalIn*elemBytes || result.bytes != totalOut*elemBytes {
+		return errors.New("device: reduce sum buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorReduceSum(s.handle, input.handle, result.handle, outer, axisSize, inner, float16); err != nil {
+		err = fmt.Errorf("device: encode tensor reduce sum: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorSliceAxis appends a strided axis slice of a non-quantized tensor
+// into a disjoint destination buffer.
+func (s *Scope) EncodeTensorSliceAxis(input, result *Buffer, spec SliceAxisSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "slice axis input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "slice axis destination"); err != nil {
+		return err
+	}
+	if input == result || spec.Outer == 0 || spec.InAxis == 0 || spec.OutAxis == 0 || spec.Inner == 0 ||
+		spec.Step == 0 || (spec.ElemBytes != 2 && spec.ElemBytes != 4) {
+		return errors.New("device: invalid slice axis destination, dimensions, step or element width")
+	}
+	var (
+		start = int64(spec.Start)
+		last  = start + int64(spec.OutAxis-1)*int64(spec.Step)
+	)
+	if start < 0 || start >= int64(spec.InAxis) || last < 0 || last >= int64(spec.InAxis) {
+		return errors.New("device: slice axis range out of bounds")
+	}
+	var (
+		inTotal  = uint64(spec.Outer) * uint64(spec.InAxis)
+		outTotal = uint64(spec.Outer) * uint64(spec.OutAxis)
+	)
+	if inTotal > math.MaxUint32 || outTotal > math.MaxUint32 {
+		return errors.New("device: slice axis element count exceeds uint32")
+	}
+	inTotal *= uint64(spec.Inner)
+	outTotal *= uint64(spec.Inner)
+	if inTotal > math.MaxUint32 || outTotal > math.MaxUint32 ||
+		input.bytes != inTotal*uint64(spec.ElemBytes) ||
+		result.bytes != outTotal*uint64(spec.ElemBytes) {
+		return errors.New("device: slice axis buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorSliceAxis(s.handle, input.handle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor slice axis: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorWhere appends a multidirectional FP32 or Float16 ternary
+// condition-select operation into a disjoint destination buffer.
+func (s *Scope) EncodeTensorWhere(condition, x, y, result *Buffer, spec WhereSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(condition, "where condition"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(x, "where x input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(y, "where y input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "where destination"); err != nil {
+		return err
+	}
+	var (
+		elemBytes   uint64 = 4
+		condCount          = condition.count
+		xCount             = x.count
+		yCount             = y.count
+		resultCount        = result.count
+	)
+	if spec.Float16 {
+		elemBytes = 2
+		if condition.bytes%elemBytes != 0 || x.bytes%elemBytes != 0 || y.bytes%elemBytes != 0 || result.bytes%elemBytes != 0 {
+			return errors.New("device: invalid float16 where buffer byte alignment")
+		}
+		condCount = condition.bytes / elemBytes
+		xCount = x.bytes / elemBytes
+		yCount = y.bytes / elemBytes
+		resultCount = result.bytes / elemBytes
+	}
+	if condition == result || x == result || y == result || condCount == 0 || xCount == 0 || yCount == 0 ||
+		spec.Rank == 0 || spec.Rank > 6 || spec.Count == 0 || uint64(spec.Count) != resultCount {
+		return errors.New("device: invalid where destination, rank or buffer length")
+	}
+	var (
+		product uint64 = 1
+		maxCond uint64
+		maxX    uint64
+		maxY    uint64
+	)
+	for i := range int(spec.Rank) {
+		var dim = uint64(spec.Dims[i])
+		if dim == 0 {
+			return errors.New("device: where dimension must be positive")
+		}
+		product *= dim
+		if product > math.MaxUint32 {
+			return errors.New("device: where element count exceeds uint32")
+		}
+		maxCond += (dim - 1) * uint64(spec.CondStrides[i])
+		maxX += (dim - 1) * uint64(spec.XStrides[i])
+		maxY += (dim - 1) * uint64(spec.YStrides[i])
+	}
+	if product != uint64(spec.Count) || maxCond >= condCount || maxX >= xCount || maxY >= yCount {
+		return errors.New("device: where strides exceed input buffer length")
+	}
+	if err = s.runtime.backend.encodeTensorWhere(s.handle, condition.handle, x.handle, y.handle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor where: %w", err)
 		s.fail(err)
 	}
 	return err

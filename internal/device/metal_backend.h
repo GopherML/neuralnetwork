@@ -179,6 +179,48 @@ int nn_metal_scope_encode_tensor_softmax_f16(
 	uint32_t axisSize,
 	uint32_t inner
 );
+int nn_metal_scope_encode_tensor_reduce_sum(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t outer,
+	uint32_t axisSize,
+	uint32_t inner,
+	uint32_t isFloat16
+);
+typedef struct {
+	uint32_t outer;
+	uint32_t inAxis;
+	uint32_t outAxis;
+	uint32_t inner;
+	int32_t start;
+	int32_t step;
+} NNMetalSliceAxisParams;
+int nn_metal_scope_encode_tensor_slice_axis(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	NNMetalSliceAxisParams params,
+	uint32_t elemBytes
+);
+typedef struct {
+	uint32_t rank;
+	uint32_t count;
+	uint32_t dims[6];
+	uint32_t outStrides[6];
+	uint32_t condStrides[6];
+	uint32_t xStrides[6];
+	uint32_t yStrides[6];
+} NNMetalWhereParams;
+int nn_metal_scope_encode_tensor_where(
+	NNMetalScope scope,
+	NNMetalBuffer condition,
+	NNMetalBuffer x,
+	NNMetalBuffer y,
+	NNMetalBuffer result,
+	NNMetalWhereParams params,
+	uint32_t isFloat16
+);
 int nn_metal_scope_encode_tensor_layernorm(
 	NNMetalScope scope,
 	NNMetalBuffer input,

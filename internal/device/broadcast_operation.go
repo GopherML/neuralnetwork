@@ -13,4 +13,8 @@ const (
 	BroadcastMul
 	// BroadcastDiv divides left by right across broadcast elements.
 	BroadcastDiv
+	// BroadcastEqual compares left == right, writing 1.0 for true and 0.0 for false.
+	BroadcastEqual
+	// BroadcastGreater compares left > right, writing 1.0 for true and 0.0 for false.
+	BroadcastGreater
 )

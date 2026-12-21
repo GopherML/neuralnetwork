@@ -746,6 +746,18 @@ func (b *testBackend) encodeTensorBroadcast(_, _, _, _ any, _ BroadcastOperation
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorReduceSum(_, _, _ any, _, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorSliceAxis(_, _, _ any, _ SliceAxisSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorWhere(_, _, _, _, _ any, _ WhereSpec) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorSoftmax(_, _, _ any, _, _, _ uint32) (err error) {
 	return b.encodeErr
 }

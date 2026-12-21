@@ -135,6 +135,18 @@ func (unavailableBackend) encodeTensorBroadcast(any, any, any, any, BroadcastOpe
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorReduceSum(any, any, any, uint32, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorSliceAxis(any, any, any, SliceAxisSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorWhere(any, any, any, any, any, WhereSpec) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorSoftmax(any, any, any, uint32, uint32, uint32) (err error) {
 	return ErrUnavailable
 }
