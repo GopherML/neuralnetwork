@@ -676,6 +676,12 @@ typedef enum {
 	NNMetalTensorKVAppendFloat16,
 	NNMetalTensorSDPA,
 	NNMetalTensorSDPAFloat16,
+	NNMetalTensorSDPATiledD64,
+	NNMetalTensorSDPAFloat16TiledD64,
+	NNMetalTensorSDPATiledD128,
+	NNMetalTensorSDPAFloat16TiledD128,
+	NNMetalTensorSDPADecode,
+	NNMetalTensorSDPAFloat16Decode,
 	NNMetalAttentionMathCount,
 } NNMetalAttentionMathOperation;
 
@@ -1622,6 +1628,12 @@ static void nn_metal_initialize_attention_math(void) {
 			[NNMetalTensorKVAppendFloat16] = @"nn_tensor_kv_append_f16",
 			[NNMetalTensorSDPA] = @"nn_tensor_sdpa",
 			[NNMetalTensorSDPAFloat16] = @"nn_tensor_sdpa_f16",
+			[NNMetalTensorSDPATiledD64] = @"nn_tensor_sdpa_tiled_d64",
+			[NNMetalTensorSDPAFloat16TiledD64] = @"nn_tensor_sdpa_f16_tiled_d64",
+			[NNMetalTensorSDPATiledD128] = @"nn_tensor_sdpa_tiled_d128",
+			[NNMetalTensorSDPAFloat16TiledD128] = @"nn_tensor_sdpa_f16_tiled_d128",
+			[NNMetalTensorSDPADecode] = @"nn_tensor_sdpa_decode",
+			[NNMetalTensorSDPAFloat16Decode] = @"nn_tensor_sdpa_f16_decode",
 		};
 		for (NSUInteger i = 0; i < NNMetalAttentionMathCount; i++) {
 			nnMetalAttentionMathPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -5952,7 +5964,17 @@ int nn_metal_scope_encode_tensor_sdpa(
 	}
 
 	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
+	int useTiledD64 = (params.seqQ >= 4 && params.headDim <= 64 && params.valueDim <= 64);
+	int useTiledD128 = (!useTiledD64 && params.seqQ >= 4 && params.headDim <= 128 && params.valueDim <= 128);
+	int useDecode = (!useTiledD64 && !useTiledD128 && params.seqK >= 64 && params.headDim <= 128 && params.valueDim <= 128);
 	NSUInteger pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16 : NNMetalTensorSDPA;
+	if (useTiledD64) {
+		pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16TiledD64 : NNMetalTensorSDPATiledD64;
+	} else if (useTiledD128) {
+		pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16TiledD128 : NNMetalTensorSDPATiledD128;
+	} else if (useDecode) {
+		pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16Decode : NNMetalTensorSDPADecode;
+	}
 	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[pipelineIndex];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalAttentionMathError);
@@ -5971,8 +5993,30 @@ int nn_metal_scope_encode_tensor_sdpa(
 		[encoder setBuffer:(mRecord != NULL ? mRecord->value : qRecord->value) offset:0 atIndex:3];
 		[encoder setBuffer:rRecord->value offset:0 atIndex:4];
 		[encoder setBytes:&params length:sizeof(params) atIndex:5];
-		[encoder dispatchThreadgroups:MTLSizeMake(params.seqQ, (NSUInteger)bh, 1)
-			threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+		if (useTiledD64) {
+			NSUInteger qGroups = ((NSUInteger)params.seqQ + 7) / 8;
+			[encoder dispatchThreadgroups:MTLSizeMake(qGroups, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+		} else if (useTiledD128) {
+			NSUInteger qGroups = ((NSUInteger)params.seqQ + 3) / 4;
+			[encoder dispatchThreadgroups:MTLSizeMake(qGroups, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useDecode) {
+			NSUInteger numSG = (params.seqK >= 256) ? 8 : 4;
+			NSUInteger tgSize = numSG * 32;
+			NSUInteger maxThreads = [pipeline maxTotalThreadsPerThreadgroup];
+			if (tgSize > maxThreads) {
+				tgSize = (maxThreads / 32) * 32;
+			}
+			if (tgSize < 32) {
+				tgSize = 32;
+			}
+			[encoder dispatchThreadgroups:MTLSizeMake(params.seqQ, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		} else {
+			[encoder dispatchThreadgroups:MTLSizeMake(params.seqQ, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+		}
 		nn_metal_scope_retain_buffer(scopeRecord, qRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, kRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, vRecord);
