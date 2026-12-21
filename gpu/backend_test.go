@@ -29,6 +29,9 @@ type fakeBackend struct {
 	resizeBilinear2Ds   atomic.Int32
 	resizeBicubic2Ds    atomic.Int32
 	broadcasts          atomic.Int32
+	reduceSums          atomic.Int32
+	sliceAxes           atomic.Int32
+	wheres              atomic.Int32
 	softmaxes           atomic.Int32
 	layerNorms          atomic.Int32
 	batchNorms          atomic.Int32
@@ -279,6 +282,21 @@ func (c *fakeCommandBuffer) encodeResizeBicubic2D(_, _ allocation, _ device.Resi
 
 func (c *fakeCommandBuffer) encodeBroadcast(_, _, _ allocation, _ device.BroadcastOperation, _ device.BroadcastSpec) (err error) {
 	c.backend.broadcasts.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeReduceSum(_, _ allocation, _, _, _ uint32, _ DType) (err error) {
+	c.backend.reduceSums.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeSliceAxis(_, _ allocation, _ device.SliceAxisSpec) (err error) {
+	c.backend.sliceAxes.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeWhere(_, _, _, _ allocation, _ device.WhereSpec) (err error) {
+	c.backend.wheres.Add(1)
 	return c.encodeErr
 }
 

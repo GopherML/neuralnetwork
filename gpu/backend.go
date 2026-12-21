@@ -34,6 +34,9 @@ type commandBuffer interface {
 	encodeResizeBilinear2D(input, destination allocation, spec device.Resize2DSpec) (err error)
 	encodeResizeBicubic2D(input, destination allocation, spec device.Resize2DSpec) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
+	encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
+	encodeSliceAxis(input, destination allocation, spec device.SliceAxisSpec) (err error)
+	encodeWhere(condition, x, y, destination allocation, spec device.WhereSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeLayerNormChannelFirst(input, weight, bias, destination allocation, batch, channels, spatial uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
@@ -191,6 +194,18 @@ func (m metalCommandBuffer) encodeResizeBicubic2D(input, destination allocation,
 
 func (m metalCommandBuffer) encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error) {
 	return m.EncodeTensorBroadcast(left.(*device.Buffer), right.(*device.Buffer), destination.(*device.Buffer), operation, spec)
+}
+
+func (m metalCommandBuffer) encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error) {
+	return m.EncodeTensorReduceSum(input.(*device.Buffer), destination.(*device.Buffer), outer, axisSize, inner, dtype == Float16)
+}
+
+func (m metalCommandBuffer) encodeSliceAxis(input, destination allocation, spec device.SliceAxisSpec) (err error) {
+	return m.EncodeTensorSliceAxis(input.(*device.Buffer), destination.(*device.Buffer), spec)
+}
+
+func (m metalCommandBuffer) encodeWhere(condition, x, y, destination allocation, spec device.WhereSpec) (err error) {
+	return m.EncodeTensorWhere(condition.(*device.Buffer), x.(*device.Buffer), y.(*device.Buffer), destination.(*device.Buffer), spec)
 }
 
 func (m metalCommandBuffer) encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error) {

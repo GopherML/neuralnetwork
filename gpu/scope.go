@@ -361,6 +361,27 @@ func (s *Scope) Sqrt(input, destination *Tensor) (err error) {
 	return s.elementwise("sqrt", device.ElementwiseSqrt, destination, input)
 }
 
+// Abs records elementwise absolute value into destination. It uses the shape,
+// Float32/Float16 dtype, and ownership rules of Add. NaN propagates and
+// signed infinities map to positive infinity.
+func (s *Scope) Abs(input, destination *Tensor) (err error) {
+	return s.elementwise("abs", device.ElementwiseAbs, destination, input)
+}
+
+// Exp records elementwise natural exponential (e^x) into destination. It uses
+// the shape, Float32/Float16 dtype, and ownership rules of Add. NaN
+// propagates, +Inf yields +Inf, and -Inf yields 0.
+func (s *Scope) Exp(input, destination *Tensor) (err error) {
+	return s.elementwise("exp", device.ElementwiseExp, destination, input)
+}
+
+// Erf records the elementwise Gaussian error function into destination. It
+// uses the shape, Float32/Float16 dtype, and ownership rules of Add. NaN
+// propagates and ±Inf saturate cleanly to ±1.0.
+func (s *Scope) Erf(input, destination *Tensor) (err error) {
+	return s.elementwise("erf", device.ElementwiseErf, destination, input)
+}
+
 // ResizeNearest2D records a 4D NCHW FP32 nearest-neighbor spatial resize
 // ([N, C, inH, inW] -> [N, C, outH, outW]) using asymmetric floor coordinate
 // mapping (inY = min((outY*inH)/outH, inH-1), inX = min((outX*inW)/outW, inW-1)).
@@ -530,25 +551,95 @@ func acquireResize2D(
 // destination must have the exact broadcast output shape without aliasing
 // either input (including through Tensor.View).
 func (s *Scope) AddBroadcast(left, right, destination *Tensor) (err error) {
-	return s.broadcast("add broadcast", device.BroadcastAdd, device.ElementwiseAdd, left, right, destination)
+	return s.broadcast("add broadcast", device.BroadcastAdd, device.ElementwiseAdd, true, left, right, destination)
 }
 
 // SubBroadcast records an elementwise FP32 difference (left - right) with the
 // multidirectional broadcasting and ownership rules of AddBroadcast.
 func (s *Scope) SubBroadcast(left, right, destination *Tensor) (err error) {
-	return s.broadcast("sub broadcast", device.BroadcastSub, device.ElementwiseSub, left, right, destination)
+	return s.broadcast("sub broadcast", device.BroadcastSub, device.ElementwiseSub, true, left, right, destination)
 }
 
 // MulBroadcast records an elementwise FP32 product with the multidirectional
 // broadcasting and ownership rules of AddBroadcast.
 func (s *Scope) MulBroadcast(left, right, destination *Tensor) (err error) {
-	return s.broadcast("mul broadcast", device.BroadcastMul, device.ElementwiseMul, left, right, destination)
+	return s.broadcast("mul broadcast", device.BroadcastMul, device.ElementwiseMul, true, left, right, destination)
 }
 
 // DivBroadcast records an elementwise FP32 quotient (left / right) with the
 // multidirectional broadcasting and ownership rules of AddBroadcast.
 func (s *Scope) DivBroadcast(left, right, destination *Tensor) (err error) {
-	return s.broadcast("div broadcast", device.BroadcastDiv, device.ElementwiseDiv, left, right, destination)
+	return s.broadcast("div broadcast", device.BroadcastDiv, device.ElementwiseDiv, true, left, right, destination)
+}
+
+// Equal records an elementwise comparison (left == right), writing 1.0 for
+// true and 0.0 for false with the multidirectional broadcasting,
+// Float32/Float16 dtype, and ownership rules of AddBroadcast. NaN compares
+// unequal to every value including itself.
+func (s *Scope) Equal(left, right, destination *Tensor) (err error) {
+	return s.broadcast("equal", device.BroadcastEqual, 0, false, left, right, destination)
+}
+
+// Greater records an elementwise comparison (left > right), writing 1.0 for
+// true and 0.0 for false with the multidirectional broadcasting,
+// Float32/Float16 dtype, and ownership rules of AddBroadcast. NaN comparisons
+// evaluate to 0.0.
+func (s *Scope) Greater(left, right, destination *Tensor) (err error) {
+	return s.broadcast("greater", device.BroadcastGreater, 0, false, left, right, destination)
+}
+
+// Where records an elementwise ternary select (condition != 0 ? x : y) with
+// NumPy-style multidirectional broadcasting across condition, x, and y up to
+// rank 6. All four tensors must share a Float32 or Float16 dtype, belong to
+// the scope's device, contain at most 2³²−1 elements each, and destination
+// must match the broadcast output shape without aliasing any input (including
+// through Tensor.View). Duplicate read inputs are permitted.
+func (s *Scope) Where(condition, x, y, destination *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if condition == nil || condition.state == nil || x == nil || x.state == nil ||
+		y == nil || y.state == nil || destination == nil || destination.state == nil {
+		return state.reject("where", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	var (
+		condStorage = condition.state.storage
+		xStorage    = x.state.storage
+		yStorage    = y.state.storage
+		dstStorage  = destination.state.storage
+		dstDType    = dstStorage.dtype
+	)
+	if (dstDType != Float32 && dstDType != Float16) ||
+		condStorage.dtype != dstDType || xStorage.dtype != dstDType || yStorage.dtype != dstDType {
+		return state.reject("where", fmt.Errorf("%w: where requires matching float32 or float16 tensors", ErrInvalid))
+	}
+	if condStorage.count > math.MaxUint32 || xStorage.count > math.MaxUint32 ||
+		yStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("where", fmt.Errorf("%w: tensor element count exceeds the Metal where index range", ErrInvalid))
+	}
+	var (
+		expectedShape [maxBroadcastRank]int64
+		expectedRank  int
+		spec          device.WhereSpec
+	)
+	if expectedShape, expectedRank, spec, err = buildWhereSpec(condition.state.shape, x.state.shape, y.state.shape); err != nil {
+		return state.reject("where", err)
+	}
+	spec.Float16 = dstDType == Float16
+	if !slices.Equal(destination.state.shape, expectedShape[:expectedRank]) {
+		return state.reject("where", fmt.Errorf("%w: destination shape %v must match broadcast shape %v", ErrInvalid, destination.state.shape, expectedShape[:expectedRank]))
+	}
+	if err = state.acquire(destination, condition, x, y); err != nil {
+		return state.reject("where", err)
+	}
+	if err = state.commands.encodeWhere(condStorage.buffer, xStorage.buffer, yStorage.buffer, dstStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode where: %w", err)
+	}
+	return nil
 }
 
 const maxBroadcastRank = 6
@@ -557,6 +648,7 @@ func (s *Scope) broadcast(
 	name string,
 	operation device.BroadcastOperation,
 	contiguousOp device.ElementwiseOperation,
+	useContiguousElementwise bool,
 	left, right, destination *Tensor,
 ) (err error) {
 	var state *scopeState
@@ -596,7 +688,7 @@ func (s *Scope) broadcast(
 	if err = state.acquire(destination, left, right); err != nil {
 		return state.reject(name, err)
 	}
-	if contiguous {
+	if contiguous && useContiguousElementwise {
 		if err = state.commands.encodeElementwise(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer, contiguousOp, dstDType); err != nil {
 			state.status = scopePoisoned
 			return fmt.Errorf("gpu: encode %s: %w", name, err)
@@ -670,6 +762,12 @@ func buildBroadcastSpec(leftShape, rightShape []int64) (outShape [maxBroadcastRa
 	}
 
 	if slices.Equal(leftShape, rightShape) {
+		spec.Rank = 1
+		spec.Count = uint32(total)
+		spec.Dims[0] = uint32(total)
+		spec.OutStrides[0] = 1
+		spec.LeftStrides[0] = 1
+		spec.RightStrides[0] = 1
 		return outShape, outRank, spec, true, nil
 	}
 
@@ -701,6 +799,12 @@ func buildBroadcastSpec(leftShape, rightShape []int64) (outShape [maxBroadcastRa
 	}
 
 	if rank == 0 || (rank == 1 && leftStrides[0] == 1 && rightStrides[0] == 1) {
+		spec.Rank = 1
+		spec.Count = uint32(total)
+		spec.Dims[0] = uint32(total)
+		spec.OutStrides[0] = 1
+		spec.LeftStrides[0] = 1
+		spec.RightStrides[0] = 1
 		return outShape, outRank, spec, true, nil
 	}
 
@@ -715,6 +819,153 @@ func buildBroadcastSpec(leftShape, rightShape []int64) (outShape [maxBroadcastRa
 		outStride *= dims[i]
 	}
 	return outShape, outRank, spec, false, nil
+}
+
+func buildWhereSpec(condShape, xShape, yShape []int64) (outShape [maxBroadcastRank]int64, outRank int, spec device.WhereSpec, err error) {
+	var (
+		condRank = len(condShape)
+		xRank    = len(xShape)
+		yRank    = len(yShape)
+	)
+	if condRank == 0 || condRank > maxBroadcastRank ||
+		xRank == 0 || xRank > maxBroadcastRank ||
+		yRank == 0 || yRank > maxBroadcastRank {
+		return outShape, 0, spec, fmt.Errorf("%w: where operands must have rank 1..%d, got %d, %d, and %d",
+			ErrInvalid, maxBroadcastRank, condRank, xRank, yRank)
+	}
+	outRank = max(condRank, max(xRank, yRank))
+
+	var (
+		condRaw [maxBroadcastRank]uint64
+		xRaw    [maxBroadcastRank]uint64
+		yRaw    [maxBroadcastRank]uint64
+		stride  uint64 = 1
+	)
+	for i := condRank - 1; i >= 0; i-- {
+		var outIdx = outRank - condRank + i
+		if condShape[i] == 1 {
+			condRaw[outIdx] = 0
+		} else {
+			condRaw[outIdx] = stride
+			stride *= uint64(condShape[i])
+		}
+	}
+	stride = 1
+	for i := xRank - 1; i >= 0; i-- {
+		var outIdx = outRank - xRank + i
+		if xShape[i] == 1 {
+			xRaw[outIdx] = 0
+		} else {
+			xRaw[outIdx] = stride
+			stride *= uint64(xShape[i])
+		}
+	}
+	stride = 1
+	for i := yRank - 1; i >= 0; i-- {
+		var outIdx = outRank - yRank + i
+		if yShape[i] == 1 {
+			yRaw[outIdx] = 0
+		} else {
+			yRaw[outIdx] = stride
+			stride *= uint64(yShape[i])
+		}
+	}
+
+	var total uint64 = 1
+	for i := range outRank {
+		var (
+			cDim int64 = 1
+			xDim int64 = 1
+			yDim int64 = 1
+		)
+		if i >= outRank-condRank {
+			cDim = condShape[i-(outRank-condRank)]
+		}
+		if i >= outRank-xRank {
+			xDim = xShape[i-(outRank-xRank)]
+		}
+		if i >= outRank-yRank {
+			yDim = yShape[i-(outRank-yRank)]
+		}
+		var outDim = max(cDim, max(xDim, yDim))
+		if (cDim != outDim && cDim != 1) || (xDim != outDim && xDim != 1) || (yDim != outDim && yDim != 1) {
+			return outShape, 0, spec, fmt.Errorf("%w: incompatible where broadcast shapes %v, %v, and %v", ErrInvalid, condShape, xShape, yShape)
+		}
+		outShape[i] = outDim
+		if total > math.MaxUint32/uint64(outDim) {
+			return outShape, 0, spec, fmt.Errorf("%w: where element count exceeds the Metal index range", ErrInvalid)
+		}
+		total *= uint64(outDim)
+	}
+
+	if slices.Equal(condShape, xShape) && slices.Equal(condShape, yShape) {
+		spec.Rank = 1
+		spec.Count = uint32(total)
+		spec.Dims[0] = uint32(total)
+		spec.OutStrides[0] = 1
+		spec.CondStrides[0] = 1
+		spec.XStrides[0] = 1
+		spec.YStrides[0] = 1
+		return outShape, outRank, spec, nil
+	}
+
+	var (
+		dims        [maxBroadcastRank]uint64
+		condStrides [maxBroadcastRank]uint64
+		xStrides    [maxBroadcastRank]uint64
+		yStrides    [maxBroadcastRank]uint64
+		rank        int
+	)
+	for i := range outRank {
+		if outShape[i] == 1 {
+			continue
+		}
+		var (
+			dim = uint64(outShape[i])
+			cs  = condRaw[i]
+			xs  = xRaw[i]
+			ys  = yRaw[i]
+		)
+		if rank > 0 &&
+			condStrides[rank-1] == cs*dim &&
+			xStrides[rank-1] == xs*dim &&
+			yStrides[rank-1] == ys*dim {
+			dims[rank-1] *= dim
+			condStrides[rank-1] = cs
+			xStrides[rank-1] = xs
+			yStrides[rank-1] = ys
+			continue
+		}
+		dims[rank] = dim
+		condStrides[rank] = cs
+		xStrides[rank] = xs
+		yStrides[rank] = ys
+		rank++
+	}
+
+	if rank == 0 {
+		spec.Rank = 1
+		spec.Count = uint32(total)
+		spec.Dims[0] = uint32(total)
+		spec.OutStrides[0] = 1
+		spec.CondStrides[0] = 1
+		spec.XStrides[0] = 1
+		spec.YStrides[0] = 1
+		return outShape, outRank, spec, nil
+	}
+
+	spec.Rank = uint32(rank)
+	spec.Count = uint32(total)
+	var outStride uint64 = 1
+	for i := rank - 1; i >= 0; i-- {
+		spec.Dims[i] = uint32(dims[i])
+		spec.OutStrides[i] = uint32(outStride)
+		spec.CondStrides[i] = uint32(condStrides[i])
+		spec.XStrides[i] = uint32(xStrides[i])
+		spec.YStrides[i] = uint32(yStrides[i])
+		outStride *= dims[i]
+	}
+	return outShape, outRank, spec, nil
 }
 
 // SiLU records input times its logistic sigmoid, evaluated in FP32 with a
@@ -1026,6 +1277,193 @@ func (s *Scope) softmax(name string, input, destination *Tensor, axis int, useLa
 	if err = state.commands.encodeSoftmax(srcStorage.buffer, dstStorage.buffer, uint32(outer), uint32(axisSize), uint32(inner), dstStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode %s: %w", name, err)
+	}
+	return nil
+}
+
+// ReduceSum records a sum reduction of input along axis into destination.
+// Negative axes normalize as axis + len(input.Shape()). Both Float32 and
+// Float16 tensors are supported (Float16 inputs accumulate in FP32 to avoid
+// precision loss and overflow). Destination must share input's dtype and
+// device, not alias input (including through Tensor.View), and have either the
+// keepdims shape (input shape with dim[axis] = 1) or, for rank > 1, the
+// squeezed shape (input shape with axis removed).
+func (s *Scope) ReduceSum(input, destination *Tensor, axis int) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject("reduce sum", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+		srcShape   = input.state.shape
+		dstShape   = destination.state.shape
+		rank       = len(srcShape)
+	)
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return state.reject("reduce sum", fmt.Errorf("%w: reduce sum requires float32 or float16 tensors, got %s", ErrInvalid, srcStorage.dtype))
+	}
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject("reduce sum", fmt.Errorf("%w: reduce sum requires matching %s tensors, got %s", ErrInvalid, srcStorage.dtype, dstStorage.dtype))
+	}
+	if srcStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("reduce sum", fmt.Errorf("%w: tensor element count exceeds the Metal reduce sum index range", ErrInvalid))
+	}
+	if axis < 0 {
+		axis += rank
+	}
+	if axis < 0 || axis >= rank {
+		return state.reject("reduce sum", fmt.Errorf("%w: reduce sum axis %d out of range for rank %d", ErrInvalid, axis, rank))
+	}
+	if !matchesReducedShape(srcShape, dstShape, axis) {
+		return state.reject("reduce sum", fmt.Errorf("%w: destination shape %v must match reduced input shape %v along axis %d", ErrInvalid, dstShape, srcShape, axis))
+	}
+	var (
+		outer    uint64 = 1
+		axisSize        = uint64(srcShape[axis])
+		inner    uint64 = 1
+	)
+	for i := range axis {
+		outer *= uint64(srcShape[i])
+	}
+	for i := axis + 1; i < rank; i++ {
+		inner *= uint64(srcShape[i])
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject("reduce sum", err)
+	}
+	if err = state.commands.encodeReduceSum(srcStorage.buffer, dstStorage.buffer, uint32(outer), uint32(axisSize), uint32(inner), srcStorage.dtype); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode reduce sum: %w", err)
+	}
+	return nil
+}
+
+func matchesReducedShape(srcShape, dstShape []int64, axis int) (ok bool) {
+	var rank = len(srcShape)
+	if len(dstShape) == rank {
+		for d := range rank {
+			var want = srcShape[d]
+			if d == axis {
+				want = 1
+			}
+			if dstShape[d] != want {
+				return false
+			}
+		}
+		return true
+	}
+	if rank > 1 && len(dstShape) == rank-1 {
+		var dstIdx int
+		for d := range rank {
+			if d == axis {
+				continue
+			}
+			if dstShape[dstIdx] != srcShape[d] {
+				return false
+			}
+			dstIdx++
+		}
+		return true
+	}
+	return false
+}
+
+// SliceAxis copies destination.Shape()[axis] elements along axis from input
+// starting at start with stride step into destination. Negative axes normalize
+// as axis + len(input.Shape()). Non-quantized tensors (Float32, Float16,
+// BFloat16) of rank 1..6 with matching dtype, rank, and non-slice dimensions
+// are supported. step must be non-zero, and both start and
+// start + (outAxis-1)*step must lie within [0, input.Shape()[axis]).
+// Destination must not alias input (including through Tensor.View).
+func (s *Scope) SliceAxis(input, destination *Tensor, axis, start, step int) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject("slice axis", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+		srcShape   = input.state.shape
+		dstShape   = destination.state.shape
+		rank       = len(srcShape)
+	)
+	if !srcStorage.dtype.Valid() || srcStorage.dtype.IsQuantized() {
+		return state.reject("slice axis", fmt.Errorf("%w: slice axis requires non-quantized tensor, got %s", ErrInvalid, srcStorage.dtype))
+	}
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject("slice axis", fmt.Errorf("%w: slice axis requires matching %s tensors, got %s", ErrInvalid, srcStorage.dtype, dstStorage.dtype))
+	}
+	if rank == 0 || rank > maxTensorRank {
+		return state.reject("slice axis", fmt.Errorf("%w: slice axis requires rank 1..%d, got %d", ErrInvalid, maxTensorRank, rank))
+	}
+	if len(dstShape) != rank {
+		return state.reject("slice axis", fmt.Errorf("%w: destination rank %d must match input rank %d", ErrInvalid, len(dstShape), rank))
+	}
+	if axis < 0 {
+		axis += rank
+	}
+	if axis < 0 || axis >= rank {
+		return state.reject("slice axis", fmt.Errorf("%w: slice axis %d out of range for rank %d", ErrInvalid, axis, rank))
+	}
+	if srcStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("slice axis", fmt.Errorf("%w: tensor element count exceeds the Metal slice axis index range", ErrInvalid))
+	}
+	for d := range rank {
+		if d != axis && srcShape[d] != dstShape[d] {
+			return state.reject("slice axis", fmt.Errorf("%w: destination shape %v does not match input shape %v along non-slice axis %d", ErrInvalid, dstShape, srcShape, d))
+		}
+	}
+	if step == 0 {
+		return state.reject("slice axis", fmt.Errorf("%w: slice axis step must be non-zero", ErrInvalid))
+	}
+	if start < math.MinInt32 || start > math.MaxInt32 || step < math.MinInt32 || step > math.MaxInt32 {
+		return state.reject("slice axis", fmt.Errorf("%w: slice axis start or step exceeds int32 range", ErrInvalid))
+	}
+	var (
+		inAxis  = srcShape[axis]
+		outAxis = dstShape[axis]
+		start64 = int64(start)
+		last64  = start64 + (outAxis-1)*int64(step)
+	)
+	if start64 < 0 || start64 >= inAxis || last64 < 0 || last64 >= inAxis {
+		return state.reject("slice axis", fmt.Errorf("%w: slice range [%d .. %d] (step %d) out of bounds for axis length %d", ErrInvalid, start64, last64, step, inAxis))
+	}
+	var (
+		outer uint64 = 1
+		inner uint64 = 1
+	)
+	for d := range axis {
+		outer *= uint64(srcShape[d])
+	}
+	for d := axis + 1; d < rank; d++ {
+		inner *= uint64(srcShape[d])
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject("slice axis", err)
+	}
+	var spec = device.SliceAxisSpec{
+		Outer:     uint32(outer),
+		InAxis:    uint32(inAxis),
+		OutAxis:   uint32(outAxis),
+		Inner:     uint32(inner),
+		Start:     int32(start),
+		Step:      int32(step),
+		ElemBytes: uint32(srcStorage.dtype.Bytes()),
+	}
+	if err = state.commands.encodeSliceAxis(srcStorage.buffer, dstStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode slice axis: %w", err)
 	}
 	return nil
 }

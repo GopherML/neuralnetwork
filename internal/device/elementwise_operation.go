@@ -29,11 +29,17 @@ const (
 	ElementwiseGELUTanh
 	// ElementwiseSqrt applies elementwise IEEE-754 square root.
 	ElementwiseSqrt
+	// ElementwiseAbs applies elementwise absolute value.
+	ElementwiseAbs
+	// ElementwiseExp applies elementwise natural exponential.
+	ElementwiseExp
+	// ElementwiseErf applies elementwise Gaussian error function.
+	ElementwiseErf
 )
 
 func (o ElementwiseOperation) isUnary() (unary bool) {
 	switch o {
-	case ElementwiseSiLU, ElementwiseReLU, ElementwiseSigmoid, ElementwiseTanh, ElementwiseGELU, ElementwiseGELUTanh, ElementwiseSqrt:
+	case ElementwiseSiLU, ElementwiseReLU, ElementwiseSigmoid, ElementwiseTanh, ElementwiseGELU, ElementwiseGELUTanh, ElementwiseSqrt, ElementwiseAbs, ElementwiseExp, ElementwiseErf:
 		return true
 	default:
 		return false

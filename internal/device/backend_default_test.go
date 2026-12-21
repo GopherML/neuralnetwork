@@ -96,6 +96,15 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		{name: "encodeTensorBroadcast", fn: func() error {
 			return runtimeBackend.encodeTensorBroadcast(nil, nil, nil, nil, BroadcastAdd, BroadcastSpec{})
 		}},
+		{name: "encodeTensorReduceSum", fn: func() error {
+			return runtimeBackend.encodeTensorReduceSum(nil, nil, nil, 0, 0, 0, false)
+		}},
+		{name: "encodeTensorSliceAxis", fn: func() error {
+			return runtimeBackend.encodeTensorSliceAxis(nil, nil, nil, SliceAxisSpec{})
+		}},
+		{name: "encodeTensorWhere", fn: func() error {
+			return runtimeBackend.encodeTensorWhere(nil, nil, nil, nil, nil, WhereSpec{})
+		}},
 		{name: "encodeTensorSoftmax", fn: func() error { return runtimeBackend.encodeTensorSoftmax(nil, nil, nil, 0, 0, 0) }},
 		{name: "encodeTensorLayerNorm", fn: func() error {
 			return runtimeBackend.encodeTensorLayerNorm(nil, nil, nil, nil, nil, 0, 0, 0, 0, 0)

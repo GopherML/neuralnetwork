@@ -1035,6 +1035,139 @@ func (m *metalBackend) encodeTensorSoftmaxFloat16(scope, input, result any, oute
 	return nil
 }
 
+func (m *metalBackend) encodeTensorReduceSum(scope, input, result any, outer, axisSize, inner uint32, float16 bool) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		isFloat16    C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if float16 {
+		isFloat16 = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_reduce_sum(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(outer),
+		C.uint32_t(axisSize),
+		C.uint32_t(inner),
+		isFloat16,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor reduce sum")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorSliceAxis(scope, input, result any, spec SliceAxisSpec) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalSliceAxisParams
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.outer = C.uint32_t(spec.Outer)
+	params.inAxis = C.uint32_t(spec.InAxis)
+	params.outAxis = C.uint32_t(spec.OutAxis)
+	params.inner = C.uint32_t(spec.Inner)
+	params.start = C.int32_t(spec.Start)
+	params.step = C.int32_t(spec.Step)
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_slice_axis(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		params,
+		C.uint32_t(spec.ElemBytes),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor slice axis")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorWhere(scope, condition, x, y, result any, spec WhereSpec) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		condHandle   C.NNMetalBuffer
+		xHandle      C.NNMetalBuffer
+		yHandle      C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalWhereParams
+		isFloat16    C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if condHandle, err = m.bufferHandle(condition); err != nil {
+		return err
+	}
+	if xHandle, err = m.bufferHandle(x); err != nil {
+		return err
+	}
+	if yHandle, err = m.bufferHandle(y); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.rank = C.uint32_t(spec.Rank)
+	params.count = C.uint32_t(spec.Count)
+	for i := range 6 {
+		params.dims[i] = C.uint32_t(spec.Dims[i])
+		params.outStrides[i] = C.uint32_t(spec.OutStrides[i])
+		params.condStrides[i] = C.uint32_t(spec.CondStrides[i])
+		params.xStrides[i] = C.uint32_t(spec.XStrides[i])
+		params.yStrides[i] = C.uint32_t(spec.YStrides[i])
+	}
+	if spec.Float16 {
+		isFloat16 = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_where(
+		scopeHandle,
+		condHandle,
+		xHandle,
+		yHandle,
+		resultHandle,
+		params,
+		isFloat16,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor where")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorLayerNorm(scope, input, weight, bias, result any, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
