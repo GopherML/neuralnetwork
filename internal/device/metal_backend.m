@@ -36,12 +36,17 @@
 typedef struct {
 	id<MTLBuffer> value;
 	uint64_t bytes;
+	uint64_t bucketBytes;
+	int32_t refCount;
 } NNMetalBufferRecord;
 
 typedef struct {
 	id<MTLCommandBuffer> commandBuffer;
 	id<MTLComputeCommandEncoder> computeEncoder;
-	NSMutableArray *retainedResources;
+	NSMutableArray *retainedScratch;
+	NNMetalBufferRecord **retainedBuffers;
+	size_t retainedCapacity;
+	size_t retainedCount;
 	id<MTLBuffer> scratchBuffer;
 	uint64_t scratchBytes;
 	int committed;
@@ -619,6 +624,14 @@ typedef enum {
 	NNMetalBatchedMatMulF16Act,
 	NNMetalBatchedMatMulF16ActTiledNN,
 	NNMetalBatchedMatMulF16ActTiledNT,
+	NNMetalBatchedMatMulF32GemvNN,
+	NNMetalBatchedMatMulF32GemvNT,
+	NNMetalBatchedMatMulF16GemvNN,
+	NNMetalBatchedMatMulF16GemvNT,
+	NNMetalBatchedMatMulBF16GemvNN,
+	NNMetalBatchedMatMulBF16GemvNT,
+	NNMetalBatchedMatMulF16ActGemvNN,
+	NNMetalBatchedMatMulF16ActGemvNT,
 	NNMetalBatchedMatMulCount,
 } NNMetalBatchedMatMulPipeline;
 static pthread_once_t nnMetalBatchedMatMulOnce = PTHREAD_ONCE_INIT;
@@ -654,9 +667,21 @@ typedef enum {
 	NNMetalTensorGatherRowsQ8_0ToFloat32,
 	NNMetalTensorGatherRowsQ4_0ToFloat32,
 	NNMetalTensorGatherRowsQ4_1ToFloat32,
+	NNMetalTensorCopyU32,
+	NNMetalTensorCopyU16,
+	NNMetalTensorCopyU8,
+	NNMetalTensorGatherRowsU32,
+	NNMetalTensorGatherRowsU16,
+	NNMetalTensorKVAppendFloat32,
 	NNMetalTensorKVAppendFloat16,
 	NNMetalTensorSDPA,
 	NNMetalTensorSDPAFloat16,
+	NNMetalTensorSDPATiledD64,
+	NNMetalTensorSDPAFloat16TiledD64,
+	NNMetalTensorSDPATiledD128,
+	NNMetalTensorSDPAFloat16TiledD128,
+	NNMetalTensorSDPADecode,
+	NNMetalTensorSDPAFloat16Decode,
 	NNMetalAttentionMathCount,
 } NNMetalAttentionMathOperation;
 
@@ -1543,6 +1568,14 @@ static void nn_metal_initialize_batched_matmul(void) {
 			[NNMetalBatchedMatMulF16Act] = @"nn_batched_matmul_f16_act",
 			[NNMetalBatchedMatMulF16ActTiledNN] = @"nn_batched_matmul_f16_act_tiled_nn",
 			[NNMetalBatchedMatMulF16ActTiledNT] = @"nn_batched_matmul_f16_act_tiled_nt",
+			[NNMetalBatchedMatMulF32GemvNN] = @"nn_batched_matmul_f32_gemv_nn",
+			[NNMetalBatchedMatMulF32GemvNT] = @"nn_batched_matmul_f32_gemv_nt",
+			[NNMetalBatchedMatMulF16GemvNN] = @"nn_batched_matmul_f16_gemv_nn",
+			[NNMetalBatchedMatMulF16GemvNT] = @"nn_batched_matmul_f16_gemv_nt",
+			[NNMetalBatchedMatMulBF16GemvNN] = @"nn_batched_matmul_bf16_gemv_nn",
+			[NNMetalBatchedMatMulBF16GemvNT] = @"nn_batched_matmul_bf16_gemv_nt",
+			[NNMetalBatchedMatMulF16ActGemvNN] = @"nn_batched_matmul_f16_act_gemv_nn",
+			[NNMetalBatchedMatMulF16ActGemvNT] = @"nn_batched_matmul_f16_act_gemv_nt",
 		};
 		for (NSUInteger i = 0; i < NNMetalBatchedMatMulCount; i++) {
 			nnMetalBatchedMatMulPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1586,9 +1619,21 @@ static void nn_metal_initialize_attention_math(void) {
 			[NNMetalTensorGatherRowsQ8_0ToFloat32] = @"nn_tensor_gather_rows_q8_0_to_f32",
 			[NNMetalTensorGatherRowsQ4_0ToFloat32] = @"nn_tensor_gather_rows_q4_0_to_f32",
 			[NNMetalTensorGatherRowsQ4_1ToFloat32] = @"nn_tensor_gather_rows_q4_1_to_f32",
+			[NNMetalTensorCopyU32] = @"nn_tensor_copy_u32",
+			[NNMetalTensorCopyU16] = @"nn_tensor_copy_u16",
+			[NNMetalTensorCopyU8] = @"nn_tensor_copy_u8",
+			[NNMetalTensorGatherRowsU32] = @"nn_tensor_gather_rows_u32",
+			[NNMetalTensorGatherRowsU16] = @"nn_tensor_gather_rows_u16",
+			[NNMetalTensorKVAppendFloat32] = @"nn_tensor_kv_append_f32",
 			[NNMetalTensorKVAppendFloat16] = @"nn_tensor_kv_append_f16",
 			[NNMetalTensorSDPA] = @"nn_tensor_sdpa",
 			[NNMetalTensorSDPAFloat16] = @"nn_tensor_sdpa_f16",
+			[NNMetalTensorSDPATiledD64] = @"nn_tensor_sdpa_tiled_d64",
+			[NNMetalTensorSDPAFloat16TiledD64] = @"nn_tensor_sdpa_f16_tiled_d64",
+			[NNMetalTensorSDPATiledD128] = @"nn_tensor_sdpa_tiled_d128",
+			[NNMetalTensorSDPAFloat16TiledD128] = @"nn_tensor_sdpa_f16_tiled_d128",
+			[NNMetalTensorSDPADecode] = @"nn_tensor_sdpa_decode",
+			[NNMetalTensorSDPAFloat16Decode] = @"nn_tensor_sdpa_f16_decode",
 		};
 		for (NSUInteger i = 0; i < NNMetalAttentionMathCount; i++) {
 			nnMetalAttentionMathPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1857,9 +1902,162 @@ uint64_t nn_metal_max_buffer_length(void) {
 	return (uint64_t)[nnMetalDevice maxBufferLength];
 }
 
+enum {
+	NNMetalPoolMinShift = 8,
+	NNMetalPoolMaxShift = 25,
+	NNMetalPoolNumBuckets = NNMetalPoolMaxShift - NNMetalPoolMinShift + 1,
+	NNMetalPoolMaxPerBucket = 16,
+};
+
+static const uint64_t NNMetalPoolMaxTotalBytes = 256ULL * 1024ULL * 1024ULL;
+
+typedef struct {
+	id<MTLBuffer> items[NNMetalPoolMaxPerBucket];
+	uint32_t count;
+} NNMetalPoolBucket;
+
+static pthread_mutex_t nnMetalBufferPoolMutex = PTHREAD_MUTEX_INITIALIZER;
+static NNMetalPoolBucket nnMetalBufferPool[NNMetalPoolNumBuckets];
+static uint64_t nnMetalBufferPoolTotalBytes = 0;
+
+static int nn_metal_pool_bucket_for_bytes(uint64_t bytes, uint64_t *bucketBytesOut) {
+	uint64_t maxBucket = 1ULL << NNMetalPoolMaxShift;
+	if (bytes == 0 || bytes > maxBucket) {
+		*bucketBytesOut = 0;
+		return -1;
+	}
+	uint64_t minBucket = 1ULL << NNMetalPoolMinShift;
+	if (bytes <= minBucket) {
+		*bucketBytesOut = minBucket;
+		return 0;
+	}
+	uint32_t shift = 64u - (uint32_t)__builtin_clzll(bytes - 1ULL);
+	if (shift < NNMetalPoolMinShift) {
+		shift = NNMetalPoolMinShift;
+	}
+	if (shift > NNMetalPoolMaxShift) {
+		*bucketBytesOut = 0;
+		return -1;
+	}
+	*bucketBytesOut = 1ULL << shift;
+	return (int)(shift - NNMetalPoolMinShift);
+}
+
+static id<MTLBuffer> nn_metal_pool_acquire(uint64_t bytes, uint64_t *bucketBytesOut) {
+	uint64_t bucketBytes = 0;
+	int bucketIdx = nn_metal_pool_bucket_for_bytes(bytes, &bucketBytes);
+	if (bucketIdx < 0) {
+		*bucketBytesOut = 0;
+		return nil;
+	}
+	*bucketBytesOut = bucketBytes;
+	id<MTLBuffer> recycled = nil;
+	pthread_mutex_lock(&nnMetalBufferPoolMutex);
+	NNMetalPoolBucket *bucket = &nnMetalBufferPool[bucketIdx];
+	if (bucket->count > 0) {
+		bucket->count--;
+		recycled = bucket->items[bucket->count];
+		bucket->items[bucket->count] = nil;
+		if (nnMetalBufferPoolTotalBytes >= bucketBytes) {
+			nnMetalBufferPoolTotalBytes -= bucketBytes;
+		} else {
+			nnMetalBufferPoolTotalBytes = 0;
+		}
+	}
+	pthread_mutex_unlock(&nnMetalBufferPoolMutex);
+	return recycled;
+}
+
+static void nn_metal_pool_return_or_release(id<MTLBuffer> buffer, uint64_t bucketBytes) {
+	if (buffer == nil) {
+		return;
+	}
+	if (bucketBytes > 0) {
+		uint64_t checkBytes = 0;
+		int bucketIdx = nn_metal_pool_bucket_for_bytes(bucketBytes, &checkBytes);
+		if (bucketIdx >= 0 && checkBytes == bucketBytes) {
+			pthread_mutex_lock(&nnMetalBufferPoolMutex);
+			NNMetalPoolBucket *bucket = &nnMetalBufferPool[bucketIdx];
+			if (bucket->count < NNMetalPoolMaxPerBucket &&
+				nnMetalBufferPoolTotalBytes + bucketBytes <= NNMetalPoolMaxTotalBytes) {
+				bucket->items[bucket->count] = buffer;
+				bucket->count++;
+				nnMetalBufferPoolTotalBytes += bucketBytes;
+				pthread_mutex_unlock(&nnMetalBufferPoolMutex);
+				return;
+			}
+			pthread_mutex_unlock(&nnMetalBufferPoolMutex);
+		}
+	}
+	[buffer release];
+}
+
+static void nn_metal_buffer_record_unref(NNMetalBufferRecord *record) {
+	if (record == NULL) {
+		return;
+	}
+	if (__atomic_sub_fetch(&record->refCount, 1, __ATOMIC_ACQ_REL) == 0) {
+		@autoreleasepool {
+			nn_metal_pool_return_or_release(record->value, record->bucketBytes);
+			record->value = nil;
+		}
+		free(record);
+	}
+}
+
+static void nn_metal_scope_retain_buffer(NNMetalScopeRecord *scope, NNMetalBufferRecord *buf) {
+	if (scope == NULL || buf == NULL) {
+		return;
+	}
+	if (scope->retainedCapacity == 0) {
+		size_t initialCap = 64;
+		scope->retainedBuffers = calloc(initialCap, sizeof(NNMetalBufferRecord *));
+		if (scope->retainedBuffers == NULL) {
+			return;
+		}
+		scope->retainedCapacity = initialCap;
+	}
+	if ((scope->retainedCount + 1) * 2 >= scope->retainedCapacity) {
+		size_t newCap = scope->retainedCapacity * 2;
+		NNMetalBufferRecord **newTable = calloc(newCap, sizeof(NNMetalBufferRecord *));
+		if (newTable != NULL) {
+			size_t mask = newCap - 1;
+			for (size_t i = 0; i < scope->retainedCapacity; i++) {
+				NNMetalBufferRecord *entry = scope->retainedBuffers[i];
+				if (entry == NULL) {
+					continue;
+				}
+				uintptr_t ptr = (uintptr_t)entry;
+				size_t idx = ((ptr >> 4) ^ (ptr >> 13)) & mask;
+				while (newTable[idx] != NULL) {
+					idx = (idx + 1) & mask;
+				}
+				newTable[idx] = entry;
+			}
+			free(scope->retainedBuffers);
+			scope->retainedBuffers = newTable;
+			scope->retainedCapacity = newCap;
+		}
+	}
+	size_t mask = scope->retainedCapacity - 1;
+	uintptr_t ptr = (uintptr_t)buf;
+	size_t idx = ((ptr >> 4) ^ (ptr >> 13)) & mask;
+	while (scope->retainedBuffers[idx] != NULL) {
+		if (scope->retainedBuffers[idx] == buf) {
+			return;
+		}
+		idx = (idx + 1) & mask;
+	}
+	scope->retainedBuffers[idx] = buf;
+	scope->retainedCount++;
+	__atomic_fetch_add(&buf->refCount, 1, __ATOMIC_RELAXED);
+}
+
 NNMetalBuffer nn_metal_buffer_new(uint64_t bytes) {
 	NNMetalBufferRecord *record = NULL;
 	id<MTLBuffer> buffer = nil;
+	uint64_t bucketBytes = 0;
+	uint64_t allocBytes = bytes;
 
 	if (bytes == 0 || bytes > (uint64_t)NSUIntegerMax) {
 		nn_metal_set_error("metal: allocate buffer: invalid byte length");
@@ -1868,26 +2066,39 @@ NNMetalBuffer nn_metal_buffer_new(uint64_t bytes) {
 	if (nn_metal_initialize() != NNMetalStatusSuccess) {
 		return NULL;
 	}
-	if (bytes > (uint64_t)[nnMetalDevice maxBufferLength]) {
+	uint64_t maxLen = (uint64_t)[nnMetalDevice maxBufferLength];
+	if (bytes > maxLen) {
 		nn_metal_set_error("metal: allocate buffer: byte length exceeds device limit");
 		return NULL;
 	}
 
+	buffer = nn_metal_pool_acquire(bytes, &bucketBytes);
+	if (bucketBytes > maxLen) {
+		bucketBytes = 0;
+	}
+	if (bucketBytes > 0) {
+		allocBytes = bucketBytes;
+	}
+
 	@autoreleasepool {
-		buffer = [nnMetalDevice newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModeShared];
 		if (buffer == nil) {
-			nn_metal_set_error("metal: allocate buffer: returned nil");
-			return NULL;
+			buffer = [nnMetalDevice newBufferWithLength:(NSUInteger)allocBytes options:MTLResourceStorageModeShared];
+			if (buffer == nil) {
+				nn_metal_set_error("metal: allocate buffer: returned nil");
+				return NULL;
+			}
 		}
 
 		record = calloc(1, sizeof(*record));
 		if (record == NULL) {
-			[buffer release];
+			nn_metal_pool_return_or_release(buffer, bucketBytes);
 			nn_metal_set_error("metal: allocate buffer record: out of memory");
 			return NULL;
 		}
 		record->value = buffer;
 		record->bytes = bytes;
+		record->bucketBytes = bucketBytes;
+		record->refCount = 1;
 	}
 
 	nn_metal_record_buffer_created(bytes);
@@ -1985,12 +2196,8 @@ void nn_metal_buffer_release(NNMetalBuffer buffer) {
 		return;
 	}
 
-	@autoreleasepool {
-		[record->value release];
-		record->value = nil;
-	}
 	nn_metal_record_buffer_released(record->bytes);
-	free(record);
+	nn_metal_buffer_record_unref(record);
 }
 
 NNMetalScope nn_metal_scope_new(void) {
@@ -2014,11 +2221,12 @@ NNMetalScope nn_metal_scope_new(void) {
 			return NULL;
 		}
 		record->commandBuffer = [commandBuffer retain];
-		record->retainedResources = [[NSMutableArray alloc] init];
-		if (record->retainedResources == nil) {
+		record->retainedCapacity = 64;
+		record->retainedBuffers = calloc(record->retainedCapacity, sizeof(NNMetalBufferRecord *));
+		if (record->retainedBuffers == NULL) {
 			[record->commandBuffer release];
 			free(record);
-			nn_metal_set_error("metal: allocate command scope resources: returned nil");
+			nn_metal_set_error("metal: allocate command scope resources: out of memory");
 			return NULL;
 		}
 	}
@@ -2036,7 +2244,6 @@ int nn_metal_scope_encode_copy(
 	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
 	NNMetalBufferRecord *sourceRecord = nn_metal_buffer_record(source);
 	NNMetalBufferRecord *destinationRecord = nn_metal_buffer_record(destination);
-	id<MTLBlitCommandEncoder> encoder = nil;
 
 	if (scopeRecord == NULL || sourceRecord == NULL || destinationRecord == NULL) {
 		nn_metal_set_error("metal: encode copy: nil handle");
@@ -2046,18 +2253,47 @@ int nn_metal_scope_encode_copy(
 		nn_metal_set_error("metal: encode copy: invalid state or byte length");
 		return NNMetalStatusError;
 	}
+	if (sourceRecord == destinationRecord) {
+		nn_metal_scope_retain_buffer(scopeRecord, sourceRecord);
+		return NNMetalStatusSuccess;
+	}
+
+	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
+	NSUInteger pipelineIndex = NNMetalTensorCopyU8;
+	uint64_t elemCount = bytes;
+	uint64_t dispatchThreads = bytes;
+	if ((bytes & 3ULL) == 0) {
+		pipelineIndex = NNMetalTensorCopyU32;
+		elemCount = bytes >> 2;
+		dispatchThreads = (elemCount + 3ULL) >> 2;
+	} else if ((bytes & 1ULL) == 0) {
+		pipelineIndex = NNMetalTensorCopyU16;
+		elemCount = bytes >> 1;
+		dispatchThreads = elemCount;
+	}
+	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[pipelineIndex];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalAttentionMathError);
+		return NNMetalStatusError;
+	}
 
 	@autoreleasepool {
-		nn_metal_scope_end_compute_encoder(scopeRecord);
-		encoder = [scopeRecord->commandBuffer blitCommandEncoder];
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode copy");
 		if (encoder == nil) {
-			nn_metal_set_error("metal: encode copy: create blit encoder returned nil");
 			return NNMetalStatusError;
 		}
-		[encoder copyFromBuffer:sourceRecord->value sourceOffset:0 toBuffer:destinationRecord->value destinationOffset:0 size:(NSUInteger)bytes];
-		[encoder endEncoding];
-		[scopeRecord->retainedResources addObject:sourceRecord->value];
-		[scopeRecord->retainedResources addObject:destinationRecord->value];
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		if (dispatchThreads < (uint64_t)threadWidth) {
+			threadWidth = (NSUInteger)dispatchThreads;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:sourceRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:destinationRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&elemCount length:sizeof(elemCount) atIndex:2];
+		[encoder dispatchThreads:MTLSizeMake((NSUInteger)dispatchThreads, 1, 1)
+			threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, sourceRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, destinationRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2092,20 +2328,50 @@ int nn_metal_scope_encode_gather_rows(
 		}
 	}
 
+	NSUInteger pipelineIndex = NNMetalTensorGatherRowsU16;
+	uint64_t columns = rowBytes / sizeof(uint16_t);
+	if ((rowBytes & 3ULL) == 0) {
+		pipelineIndex = NNMetalTensorGatherRowsU32;
+		columns = rowBytes / sizeof(uint32_t);
+	}
+	if (columns > UINT32_MAX) {
+		nn_metal_set_error("metal: encode gather rows: row width exceeds uint32");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
+	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[pipelineIndex];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalAttentionMathError);
+		return NNMetalStatusError;
+	}
+
+	const uint64_t maxChunkRows = 512; // 512 * sizeof(uint64_t) == 4096 bytes (Metal setBytes limit).
 	@autoreleasepool {
-		nn_metal_scope_end_compute_encoder(scopeRecord);
-		id<MTLBlitCommandEncoder> encoder = [scopeRecord->commandBuffer blitCommandEncoder];
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode gather rows");
 		if (encoder == nil) {
-			nn_metal_set_error("metal: encode gather rows: create blit encoder returned nil");
 			return NNMetalStatusError;
 		}
-		for (uint64_t i = 0; i < count; i++) {
-			[encoder copyFromBuffer:sourceRecord->value sourceOffset:(NSUInteger)((uint64_t)rows[i] * rowBytes)
-				toBuffer:destinationRecord->value destinationOffset:(NSUInteger)(i * rowBytes) size:(NSUInteger)rowBytes];
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:sourceRecord->value offset:0 atIndex:0];
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		if ((NSUInteger)columns < threadWidth) {
+			threadWidth = (NSUInteger)columns;
 		}
-		[encoder endEncoding];
-		[scopeRecord->retainedResources addObject:sourceRecord->value];
-		[scopeRecord->retainedResources addObject:destinationRecord->value];
+		for (uint64_t offset = 0; offset < count; offset += maxChunkRows) {
+			uint64_t chunk = count - offset;
+			if (chunk > maxChunkRows) {
+				chunk = maxChunkRows;
+			}
+			uint32_t params[2] = { (uint32_t)columns, (uint32_t)chunk };
+			[encoder setBuffer:destinationRecord->value offset:(NSUInteger)(offset * rowBytes) atIndex:1];
+			[encoder setBytes:params length:sizeof(params) atIndex:2];
+			[encoder setBytes:(rows + offset) length:(NSUInteger)(chunk * sizeof(uint64_t)) atIndex:3];
+			[encoder dispatchThreads:MTLSizeMake((NSUInteger)columns, (NSUInteger)chunk, 1)
+				threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		}
+		nn_metal_scope_retain_buffer(scopeRecord, sourceRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, destinationRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2220,8 +2486,8 @@ int nn_metal_scope_encode_gather_rows_mixed(
 			[encoder dispatchThreads:MTLSizeMake((NSUInteger)columns, (NSUInteger)chunk, 1)
 				threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:sourceRecord->value];
-		[scopeRecord->retainedResources addObject:destinationRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, sourceRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, destinationRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2261,7 +2527,7 @@ int nn_metal_scope_encode_fill(
 		[encoder setBytes:&value length:sizeof(value) atIndex:1];
 		[encoder setBytes:&shaderCount length:sizeof(shaderCount) atIndex:2];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:bufferRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, bufferRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2308,7 +2574,7 @@ int nn_metal_scope_encode_fill_f16(
 		[encoder setBytes:&value length:sizeof(value) atIndex:1];
 		[encoder setBytes:&shaderCount length:sizeof(shaderCount) atIndex:2];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:bufferRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, bufferRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2360,11 +2626,11 @@ int nn_metal_scope_encode_tensor_elementwise(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:leftRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
 		if (rightRecord != NULL) {
-			[scopeRecord->retainedResources addObject:rightRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2482,11 +2748,11 @@ int nn_metal_scope_encode_tensor_elementwise_f16(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:leftRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
 		if (rightRecord != NULL) {
-			[scopeRecord->retainedResources addObject:rightRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2553,8 +2819,8 @@ int nn_metal_scope_encode_tensor_cast(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2602,8 +2868,8 @@ int nn_metal_scope_encode_tensor_clip(
 		[encoder setBytes:&maxVal length:sizeof(maxVal) atIndex:3];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2653,8 +2919,8 @@ int nn_metal_scope_encode_tensor_clip_f16(
 		[encoder setBytes:&maxVal length:sizeof(maxVal) atIndex:3];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2700,8 +2966,8 @@ int nn_metal_scope_encode_tensor_leaky_relu(
 		[encoder setBytes:&alpha length:sizeof(alpha) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2749,8 +3015,8 @@ int nn_metal_scope_encode_tensor_leaky_relu_f16(
 		[encoder setBytes:&alpha length:sizeof(alpha) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2822,8 +3088,8 @@ static int nn_metal_scope_encode_tensor_quantize_dequantize_common(
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -2916,7 +3182,10 @@ int nn_metal_scope_encode_tensor_dynamic_quantize(
 				nn_metal_set_error("metal: encode dynamic quantize: allocate scratch buffer failed");
 				return NNMetalStatusError;
 			}
-			[scopeRecord->retainedResources addObject:scratch];
+			if (scopeRecord->retainedScratch == nil) {
+				scopeRecord->retainedScratch = [[NSMutableArray alloc] init];
+			}
+			[scopeRecord->retainedScratch addObject:scratch];
 			scopeRecord->scratchBuffer = scratch;
 			scopeRecord->scratchBytes = neededScratch;
 			[scratch release];
@@ -2963,9 +3232,9 @@ int nn_metal_scope_encode_tensor_dynamic_quantize(
 		[encoder setBytes:&params length:sizeof(params) atIndex:3];
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
 
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:shiftedRecord->value];
-		[scopeRecord->retainedResources addObject:scaleRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, shiftedRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, scaleRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3010,8 +3279,8 @@ int nn_metal_scope_encode_tensor_scale(
 		[encoder setBytes:&scale length:sizeof(scale) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3056,8 +3325,8 @@ int nn_metal_scope_encode_tensor_scale_f16(
 		[encoder setBytes:&scale length:sizeof(scale) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3125,8 +3394,8 @@ int nn_metal_scope_encode_tensor_resize_nearest_2d(
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3185,8 +3454,8 @@ int nn_metal_scope_encode_tensor_resize_nearest_2d_f16(
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3241,8 +3510,8 @@ static int nn_metal_scope_encode_tensor_resize_2d_common(
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3373,9 +3642,9 @@ int nn_metal_scope_encode_tensor_broadcast(
 		} else {
 			[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(maxThreads, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3486,9 +3755,9 @@ int nn_metal_scope_encode_tensor_broadcast_f16(
 		} else {
 			[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(maxThreads, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3574,8 +3843,8 @@ int nn_metal_scope_encode_tensor_reduce_sum(
 			[encoder dispatchThreads:MTLSizeMake((NSUInteger)totalOut, 1, 1)
 				threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3647,8 +3916,8 @@ int nn_metal_scope_encode_tensor_slice_axis(
 		NSUInteger tgZ = MIN((NSUInteger)params.outer, MIN(maxTG / (tgX * tgY), limits.depth));
 		[encoder dispatchThreads:MTLSizeMake(params.inner, params.outAxis, params.outer)
 			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3740,10 +4009,10 @@ int nn_metal_scope_encode_tensor_where(
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1)
 			threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:condRecord->value];
-		[scopeRecord->retainedResources addObject:xRecord->value];
-		[scopeRecord->retainedResources addObject:yRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, condRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, xRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, yRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3821,8 +4090,8 @@ int nn_metal_scope_encode_tensor_softmax(
 			NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 			[encoder dispatchThreads:MTLSizeMake(totalSlices, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3900,8 +4169,8 @@ int nn_metal_scope_encode_tensor_softmax_f16(
 			NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 			[encoder dispatchThreads:MTLSizeMake(totalSlices, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -3995,12 +4264,12 @@ int nn_metal_scope_encode_tensor_layernorm(
 		}
 		tgSize = MIN(tgSize, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:weightRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightRecord);
 		if (biasRecord != NULL) {
-			[scopeRecord->retainedResources addObject:biasRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4094,12 +4363,12 @@ int nn_metal_scope_encode_tensor_layernorm_f16(
 		}
 		tgSize = MIN(tgSize, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:weightRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightRecord);
 		if (biasRecord != NULL) {
-			[scopeRecord->retainedResources addObject:biasRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4195,12 +4464,12 @@ int nn_metal_scope_encode_tensor_layernorm_channel_first(
 		NSUInteger totalPos = (NSUInteger)batch * (NSUInteger)spatial;
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(totalPos, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:weightRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightRecord);
 		if (biasRecord != NULL) {
-			[scopeRecord->retainedResources addObject:biasRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4290,12 +4559,12 @@ int nn_metal_scope_encode_tensor_batchnorm(
 		NSUInteger tgZ = MIN((NSUInteger)batch, MIN(maxTG / (tgX * tgY), limits.depth));
 		[encoder dispatchThreads:MTLSizeMake(gridX, channels, batch)
 			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:scaleRecord->value];
-		[scopeRecord->retainedResources addObject:biasRecord->value];
-		[scopeRecord->retainedResources addObject:meanRecord->value];
-		[scopeRecord->retainedResources addObject:varianceRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, scaleRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, meanRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, varianceRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4385,12 +4654,12 @@ int nn_metal_scope_encode_tensor_batchnorm_f16(
 		NSUInteger tgZ = MIN((NSUInteger)batch, MIN(maxTG / (tgX * tgY), limits.depth));
 		[encoder dispatchThreads:MTLSizeMake(gridX, channels, batch)
 			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:scaleRecord->value];
-		[scopeRecord->retainedResources addObject:biasRecord->value];
-		[scopeRecord->retainedResources addObject:meanRecord->value];
-		[scopeRecord->retainedResources addObject:varianceRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, scaleRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, meanRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, varianceRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4462,8 +4731,8 @@ int nn_metal_scope_encode_tensor_pool2d(
 		NSUInteger tgZ = MIN((NSUInteger)params.channelsTotal, MIN(maxTG / (tgX * tgY), limits.depth));
 		[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, params.channelsTotal)
 			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4535,8 +4804,8 @@ int nn_metal_scope_encode_tensor_pool2d_f16(
 		NSUInteger tgZ = MIN((NSUInteger)params.channelsTotal, MIN(maxTG / (tgX * tgY), limits.depth));
 		[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, params.channelsTotal)
 			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4672,12 +4941,12 @@ int nn_metal_scope_encode_tensor_conv2d(
 			[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, totalNM)
 				threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
 		}
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:weightsRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightsRecord);
 		if (biasRecord != NULL) {
-			[scopeRecord->retainedResources addObject:biasRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4813,12 +5082,12 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 			[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, totalNM)
 				threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
 		}
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:weightsRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightsRecord);
 		if (biasRecord != NULL) {
-			[scopeRecord->retainedResources addObject:biasRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4913,12 +5182,12 @@ int nn_metal_scope_encode_tensor_conv_transpose2d(
 		[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, totalNM)
 			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
 
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:weightsRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightsRecord);
 		if (biasRecord != NULL) {
-			[scopeRecord->retainedResources addObject:biasRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -4991,8 +5260,8 @@ int nn_metal_scope_encode_tensor_transpose(
 			NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 			[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5073,10 +5342,10 @@ int nn_metal_scope_encode_tensor_concat(
 					destinationOffset:(NSUInteger)dstOffsetBytes
 					size:(NSUInteger)inRecord->bytes];
 				dstOffsetBytes += inRecord->bytes;
-				[scopeRecord->retainedResources addObject:inRecord->value];
+				nn_metal_scope_retain_buffer(scopeRecord, inRecord);
 			}
 			[encoder endEncoding];
-			[scopeRecord->retainedResources addObject:resultRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 		}
 		return NNMetalStatusSuccess;
 	}
@@ -5123,10 +5392,10 @@ int nn_metal_scope_encode_tensor_concat(
 			NSUInteger tgZ = MIN((NSUInteger)outer, MIN(maxTG / (tgX * tgY), limits.depth));
 			[encoder dispatchThreads:MTLSizeMake(inner, srcAxisLen, outer)
 				threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
-			[scopeRecord->retainedResources addObject:inRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, inRecord);
 			dstAxisOffset += srcAxisLen;
 		}
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5215,9 +5484,9 @@ int nn_metal_scope_encode_matmul_left_transpose(
 			NSUInteger groupHeight = ((NSUInteger)m + 15) / 16;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 		}
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5259,9 +5528,12 @@ int nn_metal_scope_encode_batched_matmul(
 	pthread_once(&nnMetalBatchedMatMulOnce, nn_metal_initialize_batched_matmul);
 	int useTiled = (params.n >= 8 && params.k >= 8 &&
 		(params.rightTransposed != 0 ? params.m >= 8 : params.m >= 4));
+	int useGemv = (!useTiled && (params.m < 4 || (params.rightTransposed != 0 && params.m < 8)));
 	NSUInteger pipelineIndex = 0;
 	if (useTiled) {
 		pipelineIndex = NNMetalBatchedMatMulF32TiledNN + (NSUInteger)rightDType * 2 + (params.rightTransposed != 0 ? 1 : 0);
+	} else if (useGemv) {
+		pipelineIndex = NNMetalBatchedMatMulF32GemvNN + (NSUInteger)rightDType * 2 + (params.rightTransposed != 0 ? 1 : 0);
 	} else {
 		pipelineIndex = NNMetalBatchedMatMulF32 + rightDType;
 	}
@@ -5272,7 +5544,7 @@ int nn_metal_scope_encode_batched_matmul(
 	}
 
 	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
-	if (useTiled) {
+	if (useTiled || useGemv) {
 		if (128 > limits.width || 128 > [pipeline maxTotalThreadsPerThreadgroup]) {
 			nn_metal_set_error("metal: encode batched matmul: threadgroup size exceeds Metal limits");
 			return NNMetalStatusError;
@@ -5302,15 +5574,21 @@ int nn_metal_scope_encode_batched_matmul(
 			NSUInteger groupHeight = ((NSUInteger)params.m + 31) / 32;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, params.totalBatches)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useGemv) {
+			NSUInteger groupWidth = (params.rightTransposed != 0)
+				? (((NSUInteger)params.n + 3) / 4)
+				: (((NSUInteger)params.n + 15) / 16);
+			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, params.m, params.totalBatches)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else {
 			NSUInteger groupWidth = ((NSUInteger)params.n + 15) / 16;
 			NSUInteger groupHeight = ((NSUInteger)params.m + 15) / 16;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, params.totalBatches)
 				threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 		}
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5350,9 +5628,12 @@ int nn_metal_scope_encode_batched_matmul_f16_act(
 	pthread_once(&nnMetalBatchedMatMulOnce, nn_metal_initialize_batched_matmul);
 	int useTiled = (params.n >= 8 && params.k >= 8 &&
 		(params.rightTransposed != 0 ? params.m >= 8 : params.m >= 4));
+	int useGemv = (!useTiled && (params.m < 4 || (params.rightTransposed != 0 && params.m < 8)));
 	NSUInteger pipelineIndex = 0;
 	if (useTiled) {
 		pipelineIndex = (params.rightTransposed != 0) ? NNMetalBatchedMatMulF16ActTiledNT : NNMetalBatchedMatMulF16ActTiledNN;
+	} else if (useGemv) {
+		pipelineIndex = (params.rightTransposed != 0) ? NNMetalBatchedMatMulF16ActGemvNT : NNMetalBatchedMatMulF16ActGemvNN;
 	} else {
 		pipelineIndex = NNMetalBatchedMatMulF16Act;
 	}
@@ -5363,7 +5644,7 @@ int nn_metal_scope_encode_batched_matmul_f16_act(
 	}
 
 	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
-	if (useTiled) {
+	if (useTiled || useGemv) {
 		if (128 > limits.width || 128 > [pipeline maxTotalThreadsPerThreadgroup]) {
 			nn_metal_set_error("metal: encode batched matmul f16 act: threadgroup size exceeds Metal limits");
 			return NNMetalStatusError;
@@ -5393,15 +5674,21 @@ int nn_metal_scope_encode_batched_matmul_f16_act(
 			NSUInteger groupHeight = ((NSUInteger)params.m + 31) / 32;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, params.totalBatches)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useGemv) {
+			NSUInteger groupWidth = (params.rightTransposed != 0)
+				? (((NSUInteger)params.n + 3) / 4)
+				: (((NSUInteger)params.n + 15) / 16);
+			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, params.m, params.totalBatches)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else {
 			NSUInteger groupWidth = ((NSUInteger)params.n + 15) / 16;
 			NSUInteger groupHeight = ((NSUInteger)params.m + 15) / 16;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, params.totalBatches)
 				threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 		}
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5419,25 +5706,37 @@ int nn_metal_scope_encode_kv_append(
 
 	if (scopeRecord == NULL || keyRows == NULL || valueRows == NULL || result == NULL ||
 		scopeRecord->committed || keyRows == result || valueRows == result ||
-		keyRows->bytes == 0 || keyRows->bytes != valueRows->bytes || prefixBytes > planeBytes ||
+		keyRows->bytes == 0 || keyRows->bytes % sizeof(float) != 0 ||
+		keyRows->bytes != valueRows->bytes || prefixBytes > planeBytes ||
 		keyRows->bytes > planeBytes - prefixBytes || result->bytes != 2 * planeBytes) {
 		nn_metal_set_error("metal: encode KV append: invalid state, buffers or range");
 		return NNMetalStatusError;
 	}
 
+	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
+	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[NNMetalTensorKVAppendFloat32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalAttentionMathError);
+		return NNMetalStatusError;
+	}
+
+	uint32_t count = (uint32_t)(keyRows->bytes / sizeof(float));
 	@autoreleasepool {
-		nn_metal_scope_end_compute_encoder(scopeRecord);
-		id<MTLBlitCommandEncoder> encoder = [scopeRecord->commandBuffer blitCommandEncoder];
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode KV append");
 		if (encoder == nil) {
-			nn_metal_set_error("metal: encode KV append: create blit encoder returned nil");
 			return NNMetalStatusError;
 		}
-		[encoder copyFromBuffer:keyRows->value sourceOffset:0 toBuffer:result->value destinationOffset:(NSUInteger)prefixBytes size:(NSUInteger)keyRows->bytes];
-		[encoder copyFromBuffer:valueRows->value sourceOffset:0 toBuffer:result->value destinationOffset:(NSUInteger)(planeBytes + prefixBytes) size:(NSUInteger)valueRows->bytes];
-		[encoder endEncoding];
-		[scopeRecord->retainedResources addObject:keyRows->value];
-		[scopeRecord->retainedResources addObject:valueRows->value];
-		[scopeRecord->retainedResources addObject:result->value];
+		uint32_t params[3] = { plane, prefix, count };
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:keyRows->value offset:0 atIndex:0];
+		[encoder setBuffer:valueRows->value offset:0 atIndex:1];
+		[encoder setBuffer:result->value offset:0 atIndex:2];
+		[encoder setBytes:params length:sizeof(params) atIndex:3];
+		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, keyRows);
+		nn_metal_scope_retain_buffer(scopeRecord, valueRows);
+		nn_metal_scope_retain_buffer(scopeRecord, result);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5483,9 +5782,9 @@ int nn_metal_scope_encode_kv_append_f16(
 		[encoder setBuffer:result->value offset:0 atIndex:2];
 		[encoder setBytes:params length:sizeof(params) atIndex:3];
 		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:keyRows->value];
-		[scopeRecord->retainedResources addObject:valueRows->value];
-		[scopeRecord->retainedResources addObject:result->value];
+		nn_metal_scope_retain_buffer(scopeRecord, keyRows);
+		nn_metal_scope_retain_buffer(scopeRecord, valueRows);
+		nn_metal_scope_retain_buffer(scopeRecord, result);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5559,7 +5858,7 @@ int nn_metal_scope_encode_attention_math(
 		[encoder setComputePipelineState:pipeline];
 		for (NSUInteger index = 0; index < 4 && buffers[index] != NULL; index++) {
 			[encoder setBuffer:buffers[index]->value offset:0 atIndex:index];
-			[scopeRecord->retainedResources addObject:buffers[index]->value];
+			nn_metal_scope_retain_buffer(scopeRecord, buffers[index]);
 		}
 		[encoder setBytes:params length:6 * sizeof(uint32_t) atIndex:4];
 		if (operation == NNMetalTensorRMSNorm ||
@@ -5665,7 +5964,17 @@ int nn_metal_scope_encode_tensor_sdpa(
 	}
 
 	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
+	int useTiledD64 = (params.seqQ >= 4 && params.headDim <= 64 && params.valueDim <= 64);
+	int useTiledD128 = (!useTiledD64 && params.seqQ >= 4 && params.headDim <= 128 && params.valueDim <= 128);
+	int useDecode = (!useTiledD64 && !useTiledD128 && params.seqK >= 64 && params.headDim <= 128 && params.valueDim <= 128);
 	NSUInteger pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16 : NNMetalTensorSDPA;
+	if (useTiledD64) {
+		pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16TiledD64 : NNMetalTensorSDPATiledD64;
+	} else if (useTiledD128) {
+		pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16TiledD128 : NNMetalTensorSDPATiledD128;
+	} else if (useDecode) {
+		pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16Decode : NNMetalTensorSDPADecode;
+	}
 	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[pipelineIndex];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalAttentionMathError);
@@ -5684,15 +5993,37 @@ int nn_metal_scope_encode_tensor_sdpa(
 		[encoder setBuffer:(mRecord != NULL ? mRecord->value : qRecord->value) offset:0 atIndex:3];
 		[encoder setBuffer:rRecord->value offset:0 atIndex:4];
 		[encoder setBytes:&params length:sizeof(params) atIndex:5];
-		[encoder dispatchThreadgroups:MTLSizeMake(params.seqQ, (NSUInteger)bh, 1)
-			threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-		[scopeRecord->retainedResources addObject:qRecord->value];
-		[scopeRecord->retainedResources addObject:kRecord->value];
-		[scopeRecord->retainedResources addObject:vRecord->value];
-		if (mRecord != NULL) {
-			[scopeRecord->retainedResources addObject:mRecord->value];
+		if (useTiledD64) {
+			NSUInteger qGroups = ((NSUInteger)params.seqQ + 7) / 8;
+			[encoder dispatchThreadgroups:MTLSizeMake(qGroups, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+		} else if (useTiledD128) {
+			NSUInteger qGroups = ((NSUInteger)params.seqQ + 3) / 4;
+			[encoder dispatchThreadgroups:MTLSizeMake(qGroups, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useDecode) {
+			NSUInteger numSG = (params.seqK >= 256) ? 8 : 4;
+			NSUInteger tgSize = numSG * 32;
+			NSUInteger maxThreads = [pipeline maxTotalThreadsPerThreadgroup];
+			if (tgSize > maxThreads) {
+				tgSize = (maxThreads / 32) * 32;
+			}
+			if (tgSize < 32) {
+				tgSize = 32;
+			}
+			[encoder dispatchThreadgroups:MTLSizeMake(params.seqQ, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		} else {
+			[encoder dispatchThreadgroups:MTLSizeMake(params.seqQ, (NSUInteger)bh, 1)
+				threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 		}
-		[scopeRecord->retainedResources addObject:rRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, qRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, kRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, vRecord);
+		if (mRecord != NULL) {
+			nn_metal_scope_retain_buffer(scopeRecord, mRecord);
+		}
+		nn_metal_scope_retain_buffer(scopeRecord, rRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5738,8 +6069,8 @@ int nn_metal_scope_encode_add_row_vector(
 		[encoder setBytes:&count length:sizeof(count) atIndex:2];
 		[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:valuesRecord->value];
-		[scopeRecord->retainedResources addObject:rowVectorRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, valuesRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rowVectorRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5792,8 +6123,8 @@ int nn_metal_scope_encode_add_row_vector_f16(
 		[encoder setBytes:&count length:sizeof(count) atIndex:2];
 		[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:valuesRecord->value];
-		[scopeRecord->retainedResources addObject:rowVectorRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, valuesRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rowVectorRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5839,9 +6170,9 @@ int nn_metal_scope_encode_add_scaled(
 		[encoder setBytes:&scale length:sizeof(scale) atIndex:3];
 		[encoder setBytes:&count length:sizeof(count) atIndex:4];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5881,8 +6212,8 @@ int nn_metal_scope_encode_relu(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&count length:sizeof(count) atIndex:2];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5926,9 +6257,9 @@ int nn_metal_scope_encode_relu_backward(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&count length:sizeof(count) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:outputGradientRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, outputGradientRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -5972,8 +6303,8 @@ int nn_metal_scope_encode_softmax_rows(
 		[encoder setBytes:&rows length:sizeof(rows) atIndex:2];
 		[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6021,9 +6352,9 @@ int nn_metal_scope_encode_softmax_rows_backward(
 		[encoder setBytes:&rows length:sizeof(rows) atIndex:3];
 		[encoder setBytes:&cols length:sizeof(cols) atIndex:4];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:outputGradientRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, outputGradientRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6069,8 +6400,8 @@ int nn_metal_scope_encode_column_sums(
 		[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
 		[encoder setBytes:&accumulate length:sizeof(accumulate) atIndex:4];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:inputRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6118,9 +6449,9 @@ int nn_metal_scope_encode_categorical_cross_entropy(
 		[encoder setBytes:&cols length:sizeof(cols) atIndex:4];
 		[encoder setBytes:&epsilon length:sizeof(epsilon) atIndex:5];
 		[encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-		[scopeRecord->retainedResources addObject:predictionRecord->value];
-		[scopeRecord->retainedResources addObject:targetRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, predictionRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, targetRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6179,9 +6510,9 @@ int nn_metal_scope_encode_categorical_cross_entropy_gradient(
 		[encoder setBytes:&rows length:sizeof(rows) atIndex:4];
 		[encoder setBytes:&epsilon length:sizeof(epsilon) atIndex:5];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
-		[scopeRecord->retainedResources addObject:predictionRecord->value];
-		[scopeRecord->retainedResources addObject:targetRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, predictionRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, targetRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6260,9 +6591,9 @@ int nn_metal_scope_encode_matmul(
 				[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 				[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 				[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-				[scopeRecord->retainedResources addObject:leftRecord->value];
-				[scopeRecord->retainedResources addObject:rightRecord->value];
-				[scopeRecord->retainedResources addObject:resultRecord->value];
+				nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+				nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+				nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 			}
 			return NNMetalStatusSuccess;
 		}
@@ -6286,9 +6617,9 @@ int nn_metal_scope_encode_matmul(
 				[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 				[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 				[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-				[scopeRecord->retainedResources addObject:leftRecord->value];
-				[scopeRecord->retainedResources addObject:rightRecord->value];
-				[scopeRecord->retainedResources addObject:resultRecord->value];
+				nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+				nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+				nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 			}
 			return NNMetalStatusSuccess;
 		}
@@ -6313,9 +6644,9 @@ int nn_metal_scope_encode_matmul(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, threadHeight, 1)];
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6405,9 +6736,9 @@ int nn_metal_scope_encode_matmul_mixed(
 			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 			[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-			[scopeRecord->retainedResources addObject:leftRecord->value];
-			[scopeRecord->retainedResources addObject:rightRecord->value];
-			[scopeRecord->retainedResources addObject:resultRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 		}
 		return NNMetalStatusSuccess;
 	}
@@ -6431,9 +6762,9 @@ int nn_metal_scope_encode_matmul_mixed(
 			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-			[scopeRecord->retainedResources addObject:leftRecord->value];
-			[scopeRecord->retainedResources addObject:rightRecord->value];
-			[scopeRecord->retainedResources addObject:resultRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 		}
 		return NNMetalStatusSuccess;
 	}
@@ -6458,9 +6789,9 @@ int nn_metal_scope_encode_matmul_mixed(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, threadHeight, 1)];
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6543,9 +6874,9 @@ int nn_metal_scope_encode_matmul_f16_act(
 			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 			[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-			[scopeRecord->retainedResources addObject:leftRecord->value];
-			[scopeRecord->retainedResources addObject:rightRecord->value];
-			[scopeRecord->retainedResources addObject:resultRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 		}
 		return NNMetalStatusSuccess;
 	}
@@ -6569,9 +6900,9 @@ int nn_metal_scope_encode_matmul_f16_act(
 			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-			[scopeRecord->retainedResources addObject:leftRecord->value];
-			[scopeRecord->retainedResources addObject:rightRecord->value];
-			[scopeRecord->retainedResources addObject:resultRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 		}
 		return NNMetalStatusSuccess;
 	}
@@ -6596,9 +6927,9 @@ int nn_metal_scope_encode_matmul_f16_act(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, threadHeight, 1)];
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6707,9 +7038,9 @@ int nn_metal_scope_encode_matmul_quant(
 			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 			[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-			[scopeRecord->retainedResources addObject:leftRecord->value];
-			[scopeRecord->retainedResources addObject:rightRecord->value];
-			[scopeRecord->retainedResources addObject:resultRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 		}
 		return NNMetalStatusSuccess;
 	}
@@ -6733,9 +7064,9 @@ int nn_metal_scope_encode_matmul_quant(
 			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-			[scopeRecord->retainedResources addObject:leftRecord->value];
-			[scopeRecord->retainedResources addObject:rightRecord->value];
-			[scopeRecord->retainedResources addObject:resultRecord->value];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 		}
 		return NNMetalStatusSuccess;
 	}
@@ -6760,9 +7091,9 @@ int nn_metal_scope_encode_matmul_quant(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, threadHeight, 1)];
-		[scopeRecord->retainedResources addObject:leftRecord->value];
-		[scopeRecord->retainedResources addObject:rightRecord->value];
-		[scopeRecord->retainedResources addObject:resultRecord->value];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
 }
@@ -6820,9 +7151,18 @@ void nn_metal_scope_release(NNMetalScope scope) {
 			[record->commandBuffer waitUntilCompleted];
 			nn_metal_record_command_completed(record);
 		}
-		[record->retainedResources release];
+		for (size_t i = 0; i < record->retainedCapacity; i++) {
+			if (record->retainedBuffers[i] != NULL) {
+				nn_metal_buffer_record_unref(record->retainedBuffers[i]);
+			}
+		}
+		free(record->retainedBuffers);
+		record->retainedBuffers = NULL;
+		record->retainedCapacity = 0;
+		record->retainedCount = 0;
+		[record->retainedScratch release];
 		[record->commandBuffer release];
-		record->retainedResources = nil;
+		record->retainedScratch = nil;
 		record->commandBuffer = nil;
 	}
 	nn_metal_record_scope_released();
