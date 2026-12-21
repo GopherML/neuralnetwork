@@ -624,6 +624,14 @@ typedef enum {
 	NNMetalBatchedMatMulF16Act,
 	NNMetalBatchedMatMulF16ActTiledNN,
 	NNMetalBatchedMatMulF16ActTiledNT,
+	NNMetalBatchedMatMulF32GemvNN,
+	NNMetalBatchedMatMulF32GemvNT,
+	NNMetalBatchedMatMulF16GemvNN,
+	NNMetalBatchedMatMulF16GemvNT,
+	NNMetalBatchedMatMulBF16GemvNN,
+	NNMetalBatchedMatMulBF16GemvNT,
+	NNMetalBatchedMatMulF16ActGemvNN,
+	NNMetalBatchedMatMulF16ActGemvNT,
 	NNMetalBatchedMatMulCount,
 } NNMetalBatchedMatMulPipeline;
 static pthread_once_t nnMetalBatchedMatMulOnce = PTHREAD_ONCE_INIT;
@@ -1554,6 +1562,14 @@ static void nn_metal_initialize_batched_matmul(void) {
 			[NNMetalBatchedMatMulF16Act] = @"nn_batched_matmul_f16_act",
 			[NNMetalBatchedMatMulF16ActTiledNN] = @"nn_batched_matmul_f16_act_tiled_nn",
 			[NNMetalBatchedMatMulF16ActTiledNT] = @"nn_batched_matmul_f16_act_tiled_nt",
+			[NNMetalBatchedMatMulF32GemvNN] = @"nn_batched_matmul_f32_gemv_nn",
+			[NNMetalBatchedMatMulF32GemvNT] = @"nn_batched_matmul_f32_gemv_nt",
+			[NNMetalBatchedMatMulF16GemvNN] = @"nn_batched_matmul_f16_gemv_nn",
+			[NNMetalBatchedMatMulF16GemvNT] = @"nn_batched_matmul_f16_gemv_nt",
+			[NNMetalBatchedMatMulBF16GemvNN] = @"nn_batched_matmul_bf16_gemv_nn",
+			[NNMetalBatchedMatMulBF16GemvNT] = @"nn_batched_matmul_bf16_gemv_nt",
+			[NNMetalBatchedMatMulF16ActGemvNN] = @"nn_batched_matmul_f16_act_gemv_nn",
+			[NNMetalBatchedMatMulF16ActGemvNT] = @"nn_batched_matmul_f16_act_gemv_nt",
 		};
 		for (NSUInteger i = 0; i < NNMetalBatchedMatMulCount; i++) {
 			nnMetalBatchedMatMulPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -5500,9 +5516,12 @@ int nn_metal_scope_encode_batched_matmul(
 	pthread_once(&nnMetalBatchedMatMulOnce, nn_metal_initialize_batched_matmul);
 	int useTiled = (params.n >= 8 && params.k >= 8 &&
 		(params.rightTransposed != 0 ? params.m >= 8 : params.m >= 4));
+	int useGemv = (!useTiled && (params.m < 4 || (params.rightTransposed != 0 && params.m < 8)));
 	NSUInteger pipelineIndex = 0;
 	if (useTiled) {
 		pipelineIndex = NNMetalBatchedMatMulF32TiledNN + (NSUInteger)rightDType * 2 + (params.rightTransposed != 0 ? 1 : 0);
+	} else if (useGemv) {
+		pipelineIndex = NNMetalBatchedMatMulF32GemvNN + (NSUInteger)rightDType * 2 + (params.rightTransposed != 0 ? 1 : 0);
 	} else {
 		pipelineIndex = NNMetalBatchedMatMulF32 + rightDType;
 	}
@@ -5513,7 +5532,7 @@ int nn_metal_scope_encode_batched_matmul(
 	}
 
 	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
-	if (useTiled) {
+	if (useTiled || useGemv) {
 		if (128 > limits.width || 128 > [pipeline maxTotalThreadsPerThreadgroup]) {
 			nn_metal_set_error("metal: encode batched matmul: threadgroup size exceeds Metal limits");
 			return NNMetalStatusError;
@@ -5542,6 +5561,12 @@ int nn_metal_scope_encode_batched_matmul(
 			NSUInteger groupWidth = ((NSUInteger)params.n + 63) / 64;
 			NSUInteger groupHeight = ((NSUInteger)params.m + 31) / 32;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, params.totalBatches)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useGemv) {
+			NSUInteger groupWidth = (params.rightTransposed != 0)
+				? (((NSUInteger)params.n + 3) / 4)
+				: (((NSUInteger)params.n + 15) / 16);
+			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, params.m, params.totalBatches)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else {
 			NSUInteger groupWidth = ((NSUInteger)params.n + 15) / 16;
@@ -5591,9 +5616,12 @@ int nn_metal_scope_encode_batched_matmul_f16_act(
 	pthread_once(&nnMetalBatchedMatMulOnce, nn_metal_initialize_batched_matmul);
 	int useTiled = (params.n >= 8 && params.k >= 8 &&
 		(params.rightTransposed != 0 ? params.m >= 8 : params.m >= 4));
+	int useGemv = (!useTiled && (params.m < 4 || (params.rightTransposed != 0 && params.m < 8)));
 	NSUInteger pipelineIndex = 0;
 	if (useTiled) {
 		pipelineIndex = (params.rightTransposed != 0) ? NNMetalBatchedMatMulF16ActTiledNT : NNMetalBatchedMatMulF16ActTiledNN;
+	} else if (useGemv) {
+		pipelineIndex = (params.rightTransposed != 0) ? NNMetalBatchedMatMulF16ActGemvNT : NNMetalBatchedMatMulF16ActGemvNN;
 	} else {
 		pipelineIndex = NNMetalBatchedMatMulF16Act;
 	}
@@ -5604,7 +5632,7 @@ int nn_metal_scope_encode_batched_matmul_f16_act(
 	}
 
 	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
-	if (useTiled) {
+	if (useTiled || useGemv) {
 		if (128 > limits.width || 128 > [pipeline maxTotalThreadsPerThreadgroup]) {
 			nn_metal_set_error("metal: encode batched matmul f16 act: threadgroup size exceeds Metal limits");
 			return NNMetalStatusError;
@@ -5633,6 +5661,12 @@ int nn_metal_scope_encode_batched_matmul_f16_act(
 			NSUInteger groupWidth = ((NSUInteger)params.n + 63) / 64;
 			NSUInteger groupHeight = ((NSUInteger)params.m + 31) / 32;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, params.totalBatches)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useGemv) {
+			NSUInteger groupWidth = (params.rightTransposed != 0)
+				? (((NSUInteger)params.n + 3) / 4)
+				: (((NSUInteger)params.n + 15) / 16);
+			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, params.m, params.totalBatches)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else {
 			NSUInteger groupWidth = ((NSUInteger)params.n + 15) / 16;
