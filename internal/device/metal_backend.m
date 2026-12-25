@@ -2328,6 +2328,30 @@ int nn_metal_scope_encode_gather_rows(
 		}
 	}
 
+	// Small row gathers run on the DMA blit engine so independent compute passes
+	// (such as multi-tower Vision + Text encoders) can overlap across encoder boundaries.
+	if (count <= 256) {
+		@autoreleasepool {
+			nn_metal_scope_end_compute_encoder(scopeRecord);
+			id<MTLBlitCommandEncoder> encoder = [scopeRecord->commandBuffer blitCommandEncoder];
+			if (encoder == nil) {
+				nn_metal_set_error("metal: encode gather rows: create blit encoder returned nil");
+				return NNMetalStatusError;
+			}
+			for (uint64_t i = 0; i < count; i++) {
+				[encoder copyFromBuffer:sourceRecord->value
+					sourceOffset:(NSUInteger)((uint64_t)rows[i] * rowBytes)
+					toBuffer:destinationRecord->value
+					destinationOffset:(NSUInteger)(i * rowBytes)
+					size:(NSUInteger)rowBytes];
+			}
+			[encoder endEncoding];
+			nn_metal_scope_retain_buffer(scopeRecord, sourceRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, destinationRecord);
+		}
+		return NNMetalStatusSuccess;
+	}
+
 	NSUInteger pipelineIndex = NNMetalTensorGatherRowsU16;
 	uint64_t columns = rowBytes / sizeof(uint16_t);
 	if ((rowBytes & 3ULL) == 0) {
