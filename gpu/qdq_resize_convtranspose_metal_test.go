@@ -515,6 +515,61 @@ func TestMetalScopeConvTranspose2D(t *testing.T) {
 			},
 			withBias: false,
 		},
+		{
+			name: "gemm_unet_4x4_s2p1_with_bias",
+			n:    2, cIn: 16, inH: 8, inW: 9,
+			cOut: 24, outH: 16, outW: 18, kH: 4, kW: 4,
+			cfg: ConvTranspose2DConfig{
+				StrideH: 2, StrideW: 2,
+				PadTop: 1, PadBottom: 1, PadLeft: 1, PadRight: 1,
+				DilationH: 1, DilationW: 1, Group: 1,
+			},
+			withBias: true,
+		},
+		{
+			name: "gemm_non_multiple_tail_3x3_s1p1_no_bias",
+			n:    2, cIn: 13, inH: 7, inW: 11,
+			cOut: 19, outH: 7, outW: 11, kH: 3, kW: 3,
+			cfg: ConvTranspose2DConfig{
+				StrideH: 1, StrideW: 1,
+				PadTop: 1, PadBottom: 1, PadLeft: 1, PadRight: 1,
+				DilationH: 1, DilationW: 1, Group: 1,
+			},
+			withBias: false,
+		},
+		{
+			name: "gemm_asymmetric_stride_dilation_with_bias",
+			n:    2, cIn: 12, inH: 5, inW: 6,
+			cOut: 16, outH: 15, outW: 13, kH: 3, kW: 3,
+			cfg: ConvTranspose2DConfig{
+				StrideH: 3, StrideW: 2,
+				PadTop: 1, PadBottom: 1, PadLeft: 0, PadRight: 1,
+				DilationH: 2, DilationW: 2, Group: 1,
+			},
+			withBias: true,
+		},
+		{
+			name: "gemm_grouped_2_with_bias",
+			n:    2, cIn: 20, inH: 6, inW: 6,
+			cOut: 24, outH: 12, outW: 12, kH: 4, kW: 4,
+			cfg: ConvTranspose2DConfig{
+				StrideH: 2, StrideW: 2,
+				PadTop: 1, PadBottom: 1, PadLeft: 1, PadRight: 1,
+				DilationH: 1, DilationW: 1, Group: 2,
+			},
+			withBias: true,
+		},
+		{
+			name: "gemm_stride_gt_kernel_empty_phase_with_bias",
+			n:    1, cIn: 12, inH: 4, inW: 4,
+			cOut: 16, outH: 11, outW: 11, kH: 2, kW: 2,
+			cfg: ConvTranspose2DConfig{
+				StrideH: 3, StrideW: 3,
+				PadTop: 0, PadBottom: 0, PadLeft: 0, PadRight: 0,
+				DilationH: 1, DilationW: 1, Group: 1,
+			},
+			withBias: true,
+		},
 	}
 
 	for _, tc := range cases {

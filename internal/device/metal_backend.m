@@ -109,6 +109,28 @@ typedef enum {
 	NNMetalTensorLeakyReLUF16Vec4,
 	NNMetalTensorQuantizeDequantizeF16,
 	NNMetalTensorQuantizeDequantizeF16Vec4,
+	NNMetalTensorAddVec4,
+	NNMetalTensorSubVec4,
+	NNMetalTensorMulVec4,
+	NNMetalTensorDivVec4,
+	NNMetalTensorSiLUVec4,
+	NNMetalTensorSwiGLUVec4,
+	NNMetalTensorReLUVec4,
+	NNMetalTensorSigmoidVec4,
+	NNMetalTensorTanhVec4,
+	NNMetalTensorGELUVec4,
+	NNMetalTensorGELUTanhVec4,
+	NNMetalTensorSqrtVec4,
+	NNMetalTensorAbsVec4,
+	NNMetalTensorExpVec4,
+	NNMetalTensorErfVec4,
+	NNMetalTensorClipVec4,
+	NNMetalTensorLeakyReLUVec4,
+	NNMetalTensorQuantizeDequantizeVec4,
+	NNMetalTensorSwiGLUF16Vec4,
+	NNMetalTensorSigmoidF16Vec4,
+	NNMetalTensorTanhF16Vec4,
+	NNMetalTensorGELUTanhF16Vec4,
 	NNMetalTensorElementwiseCount,
 } NNMetalTensorElementwiseOperation;
 
@@ -143,8 +165,13 @@ static const char *nnMetalShaderSource =
 	"    constant uint &count [[buffer(2)]],\n"
 	"    uint index [[thread_position_in_grid]]\n"
 	") {\n"
-	"    if (index < count) {\n"
-	"        values[index] = value;\n"
+	"    uint base = index * 4u;\n"
+	"    if (base + 4u <= count) {\n"
+	"        *(device float4 *)(values + base) = float4(value);\n"
+	"    } else {\n"
+	"        for (uint i = base; i < count; i++) {\n"
+	"            values[i] = value;\n"
+	"        }\n"
 	"    }\n"
 	"}\n"
 	"kernel void nn_add_row_vector(\n"
@@ -532,6 +559,8 @@ static char nnMetalTensorConv2DError[1024];
 typedef enum {
 	NNMetalTensorConvTranspose2DF32,
 	NNMetalTensorConvTranspose2DF16,
+	NNMetalTensorConvTranspose2DGEMMF32,
+	NNMetalTensorConvTranspose2DGEMMF16,
 	NNMetalTensorConvTranspose2DCount,
 } NNMetalTensorConvTranspose2DPipeline;
 static pthread_once_t nnMetalTensorConvTranspose2DOnce = PTHREAD_ONCE_INIT;
@@ -650,6 +679,10 @@ typedef enum {
 	NNMetalTensorResizeNearest2DF16,
 	NNMetalTensorFillF16,
 	NNMetalTensorAddRowVectorF16,
+	NNMetalTensorBroadcastLastAxisVec4,
+	NNMetalTensorBroadcastLastAxisF16Vec4,
+	NNMetalTensorAddRowVectorVec4,
+	NNMetalTensorAddRowVectorF16Vec4,
 	NNMetalTensorBroadcastCount,
 } NNMetalTensorBroadcastPipeline;
 static pthread_once_t nnMetalTensorBroadcastOnce = PTHREAD_ONCE_INIT;
@@ -960,6 +993,28 @@ static void nn_metal_initialize_tensor_elementwise(void) {
 			[NNMetalTensorLeakyReLUF16Vec4] = @"nn_tensor_leaky_relu_f16_vec4",
 			[NNMetalTensorQuantizeDequantizeF16] = @"nn_tensor_quantize_dequantize_f16",
 			[NNMetalTensorQuantizeDequantizeF16Vec4] = @"nn_tensor_quantize_dequantize_f16_vec4",
+			[NNMetalTensorAddVec4] = @"nn_tensor_add_vec4",
+			[NNMetalTensorSubVec4] = @"nn_tensor_sub_vec4",
+			[NNMetalTensorMulVec4] = @"nn_tensor_mul_vec4",
+			[NNMetalTensorDivVec4] = @"nn_tensor_div_vec4",
+			[NNMetalTensorSiLUVec4] = @"nn_tensor_silu_vec4",
+			[NNMetalTensorSwiGLUVec4] = @"nn_tensor_swiglu_vec4",
+			[NNMetalTensorReLUVec4] = @"nn_tensor_relu_vec4",
+			[NNMetalTensorSigmoidVec4] = @"nn_tensor_sigmoid_vec4",
+			[NNMetalTensorTanhVec4] = @"nn_tensor_tanh_vec4",
+			[NNMetalTensorGELUVec4] = @"nn_tensor_gelu_vec4",
+			[NNMetalTensorGELUTanhVec4] = @"nn_tensor_gelu_tanh_vec4",
+			[NNMetalTensorSqrtVec4] = @"nn_tensor_sqrt_vec4",
+			[NNMetalTensorAbsVec4] = @"nn_tensor_abs_vec4",
+			[NNMetalTensorExpVec4] = @"nn_tensor_exp_vec4",
+			[NNMetalTensorErfVec4] = @"nn_tensor_erf_vec4",
+			[NNMetalTensorClipVec4] = @"nn_tensor_clip_vec4",
+			[NNMetalTensorLeakyReLUVec4] = @"nn_tensor_leaky_relu_vec4",
+			[NNMetalTensorQuantizeDequantizeVec4] = @"nn_tensor_quantize_dequantize_vec4",
+			[NNMetalTensorSwiGLUF16Vec4] = @"nn_tensor_swiglu_f16_vec4",
+			[NNMetalTensorSigmoidF16Vec4] = @"nn_tensor_sigmoid_f16_vec4",
+			[NNMetalTensorTanhF16Vec4] = @"nn_tensor_tanh_f16_vec4",
+			[NNMetalTensorGELUTanhF16Vec4] = @"nn_tensor_gelu_tanh_f16_vec4",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorElementwiseCount; i++) {
 			nnMetalTensorElementwisePipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1004,6 +1059,10 @@ static void nn_metal_initialize_tensor_broadcast(void) {
 			[NNMetalTensorResizeNearest2DF16] = @"nn_tensor_resize_nearest_2d_f16",
 			[NNMetalTensorFillF16] = @"nn_tensor_fill_f16",
 			[NNMetalTensorAddRowVectorF16] = @"nn_add_row_vector_f16",
+			[NNMetalTensorBroadcastLastAxisVec4] = @"nn_tensor_broadcast_last_axis_vec4",
+			[NNMetalTensorBroadcastLastAxisF16Vec4] = @"nn_tensor_broadcast_last_axis_f16_vec4",
+			[NNMetalTensorAddRowVectorVec4] = @"nn_add_row_vector_vec4",
+			[NNMetalTensorAddRowVectorF16Vec4] = @"nn_add_row_vector_f16_vec4",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorBroadcastCount; i++) {
 			nnMetalTensorBroadcastPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1379,6 +1438,8 @@ static void nn_metal_initialize_tensor_conv_transpose2d(void) {
 		NSString *names[NNMetalTensorConvTranspose2DCount] = {
 			[NNMetalTensorConvTranspose2DF32] = @"nn_conv_transpose2d_f32",
 			[NNMetalTensorConvTranspose2DF16] = @"nn_conv_transpose2d_f16",
+			[NNMetalTensorConvTranspose2DGEMMF32] = @"nn_conv_transpose2d_gemm_f32",
+			[NNMetalTensorConvTranspose2DGEMMF16] = @"nn_conv_transpose2d_gemm_f16",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorConvTranspose2DCount; i++) {
 			nnMetalTensorConvTranspose2DPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -2544,8 +2605,9 @@ int nn_metal_scope_encode_fill(
 			return NNMetalStatusError;
 		}
 		shaderCount = (uint32_t)count;
+		NSUInteger vecCount = ((NSUInteger)count + 3u) / 4u;
 		threadWidth = MIN((NSUInteger)256, [nnMetalFillPipeline maxTotalThreadsPerThreadgroup]);
-		groupCount = ((NSUInteger)count + threadWidth - 1) / threadWidth;
+		groupCount = (vecCount + threadWidth - 1) / threadWidth;
 		[encoder setComputePipelineState:nnMetalFillPipeline];
 		[encoder setBuffer:bufferRecord->value offset:0 atIndex:0];
 		[encoder setBytes:&value length:sizeof(value) atIndex:1];
@@ -2591,8 +2653,9 @@ int nn_metal_scope_encode_fill_f16(
 			return NNMetalStatusError;
 		}
 		shaderCount = (uint32_t)count;
+		NSUInteger vecCount = ((NSUInteger)count + 3u) / 4u;
 		threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		groupCount = ((NSUInteger)count + threadWidth - 1) / threadWidth;
+		groupCount = (vecCount + threadWidth - 1) / threadWidth;
 		[encoder setComputePipelineState:pipeline];
 		[encoder setBuffer:bufferRecord->value offset:0 atIndex:0];
 		[encoder setBytes:&value length:sizeof(value) atIndex:1];
@@ -2631,7 +2694,29 @@ int nn_metal_scope_encode_tensor_elementwise(
 	}
 
 	pthread_once(&nnMetalTensorElementwiseOnce, nn_metal_initialize_tensor_elementwise);
-	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[operation];
+	int useVec4 = (count >= 4u);
+	NNMetalTensorElementwiseOperation pipelineIdx = (NNMetalTensorElementwiseOperation)operation;
+	if (useVec4) {
+		switch (operation) {
+		case NNMetalTensorAdd: pipelineIdx = NNMetalTensorAddVec4; break;
+		case NNMetalTensorSub: pipelineIdx = NNMetalTensorSubVec4; break;
+		case NNMetalTensorMul: pipelineIdx = NNMetalTensorMulVec4; break;
+		case NNMetalTensorDiv: pipelineIdx = NNMetalTensorDivVec4; break;
+		case NNMetalTensorSiLU: pipelineIdx = NNMetalTensorSiLUVec4; break;
+		case NNMetalTensorSwiGLU: pipelineIdx = NNMetalTensorSwiGLUVec4; break;
+		case NNMetalTensorReLU: pipelineIdx = NNMetalTensorReLUVec4; break;
+		case NNMetalTensorSigmoid: pipelineIdx = NNMetalTensorSigmoidVec4; break;
+		case NNMetalTensorTanh: pipelineIdx = NNMetalTensorTanhVec4; break;
+		case NNMetalTensorGELU: pipelineIdx = NNMetalTensorGELUVec4; break;
+		case NNMetalTensorGELUTanh: pipelineIdx = NNMetalTensorGELUTanhVec4; break;
+		case NNMetalTensorSqrt: pipelineIdx = NNMetalTensorSqrtVec4; break;
+		case NNMetalTensorAbs: pipelineIdx = NNMetalTensorAbsVec4; break;
+		case NNMetalTensorExp: pipelineIdx = NNMetalTensorExpVec4; break;
+		case NNMetalTensorErf: pipelineIdx = NNMetalTensorErfVec4; break;
+		default: useVec4 = 0; break;
+		}
+	}
+	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[pipelineIdx];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalTensorElementwiseError);
 		return NNMetalStatusError;
@@ -2642,14 +2727,18 @@ int nn_metal_scope_encode_tensor_elementwise(
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}
+		uint32_t threads = useVec4 ? ((count + 3u) / 4u) : count;
 		[encoder setComputePipelineState:pipeline];
 		[encoder setBuffer:leftRecord->value offset:0 atIndex:0];
 		if (rightRecord != NULL) {
 			[encoder setBuffer:rightRecord->value offset:0 atIndex:1];
 		}
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
+		if (useVec4) {
+			[encoder setBytes:&count length:sizeof(count) atIndex:3];
+		}
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
 		if (rightRecord != NULL) {
 			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
@@ -2713,24 +2802,28 @@ int nn_metal_scope_encode_tensor_elementwise_f16(
 		pipelineIdx = useVec4 ? NNMetalTensorSiLUF16Vec4 : NNMetalTensorSiLUF16;
 		break;
 	case NNMetalTensorSwiGLU:
-		pipelineIdx = NNMetalTensorSwiGLUF16;
+		useVec4 = (count % 4u == 0u);
+		pipelineIdx = useVec4 ? NNMetalTensorSwiGLUF16Vec4 : NNMetalTensorSwiGLUF16;
 		break;
 	case NNMetalTensorReLU:
 		useVec4 = (count % 4u == 0u);
 		pipelineIdx = useVec4 ? NNMetalTensorReLUF16Vec4 : NNMetalTensorReLUF16;
 		break;
 	case NNMetalTensorSigmoid:
-		pipelineIdx = NNMetalTensorSigmoidF16;
+		useVec4 = (count % 4u == 0u);
+		pipelineIdx = useVec4 ? NNMetalTensorSigmoidF16Vec4 : NNMetalTensorSigmoidF16;
 		break;
 	case NNMetalTensorTanh:
-		pipelineIdx = NNMetalTensorTanhF16;
+		useVec4 = (count % 4u == 0u);
+		pipelineIdx = useVec4 ? NNMetalTensorTanhF16Vec4 : NNMetalTensorTanhF16;
 		break;
 	case NNMetalTensorGELU:
 		useVec4 = (count % 4u == 0u);
 		pipelineIdx = useVec4 ? NNMetalTensorGELUF16Vec4 : NNMetalTensorGELUF16;
 		break;
 	case NNMetalTensorGELUTanh:
-		pipelineIdx = NNMetalTensorGELUTanhF16;
+		useVec4 = (count % 4u == 0u);
+		pipelineIdx = useVec4 ? NNMetalTensorGELUTanhF16Vec4 : NNMetalTensorGELUTanhF16;
 		break;
 	case NNMetalTensorSqrt:
 		useVec4 = (count % 4u == 0u);
@@ -2874,7 +2967,8 @@ int nn_metal_scope_encode_tensor_clip(
 	}
 
 	pthread_once(&nnMetalTensorElementwiseOnce, nn_metal_initialize_tensor_elementwise);
-	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[NNMetalTensorClip];
+	int useVec4 = (count >= 4u);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[useVec4 ? NNMetalTensorClipVec4 : NNMetalTensorClip];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalTensorElementwiseError);
 		return NNMetalStatusError;
@@ -2885,13 +2979,17 @@ int nn_metal_scope_encode_tensor_clip(
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}
+		uint32_t threads = useVec4 ? ((count + 3u) / 4u) : count;
 		[encoder setComputePipelineState:pipeline];
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&minVal length:sizeof(minVal) atIndex:2];
 		[encoder setBytes:&maxVal length:sizeof(maxVal) atIndex:3];
+		if (useVec4) {
+			[encoder setBytes:&count length:sizeof(count) atIndex:4];
+		}
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
@@ -2973,7 +3071,8 @@ int nn_metal_scope_encode_tensor_leaky_relu(
 	}
 
 	pthread_once(&nnMetalTensorElementwiseOnce, nn_metal_initialize_tensor_elementwise);
-	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[NNMetalTensorLeakyReLU];
+	int useVec4 = (count >= 4u);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[useVec4 ? NNMetalTensorLeakyReLUVec4 : NNMetalTensorLeakyReLU];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalTensorElementwiseError);
 		return NNMetalStatusError;
@@ -2984,12 +3083,16 @@ int nn_metal_scope_encode_tensor_leaky_relu(
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}
+		uint32_t threads = useVec4 ? ((count + 3u) / 4u) : count;
 		[encoder setComputePipelineState:pipeline];
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&alpha length:sizeof(alpha) atIndex:2];
+		if (useVec4) {
+			[encoder setBytes:&count length:sizeof(count) atIndex:3];
+		}
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
@@ -3082,8 +3185,8 @@ static int nn_metal_scope_encode_tensor_quantize_dequantize_common(
 	}
 
 	pthread_once(&nnMetalTensorElementwiseOnce, nn_metal_initialize_tensor_elementwise);
-	int useVec4 = isFloat16 && (count % 4u == 0u);
-	NSUInteger pipelineIndex = NNMetalTensorQuantizeDequantize;
+	int useVec4 = isFloat16 ? (count % 4u == 0u) : (count >= 4u);
+	NSUInteger pipelineIndex = useVec4 ? NNMetalTensorQuantizeDequantizeVec4 : NNMetalTensorQuantizeDequantize;
 	if (isFloat16) {
 		pipelineIndex = useVec4 ? NNMetalTensorQuantizeDequantizeF16Vec4 : NNMetalTensorQuantizeDequantizeF16;
 	}
@@ -3105,11 +3208,14 @@ static int nn_metal_scope_encode_tensor_quantize_dequantize_common(
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}
-		uint32_t threads = useVec4 ? (count / 4u) : count;
+		uint32_t threads = useVec4 ? ((count + 3u) / 4u) : count;
 		[encoder setComputePipelineState:pipeline];
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		if (!isFloat16 && useVec4) {
+			[encoder setBytes:&count length:sizeof(count) atIndex:3];
+		}
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
 		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
@@ -3297,12 +3403,14 @@ int nn_metal_scope_encode_tensor_scale(
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}
+		uint32_t threads = (count + 3u) / 4u;
 		[encoder setComputePipelineState:pipeline];
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&scale length:sizeof(scale) atIndex:2];
+		[encoder setBytes:&count length:sizeof(count) atIndex:3];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
@@ -3343,12 +3451,14 @@ int nn_metal_scope_encode_tensor_scale_f16(
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}
+		uint32_t threads = (count + 3u) / 4u;
 		[encoder setComputePipelineState:pipeline];
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&scale length:sizeof(scale) atIndex:2];
+		[encoder setBytes:&count length:sizeof(count) atIndex:3];
 		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
@@ -3632,11 +3742,11 @@ int nn_metal_scope_encode_tensor_broadcast(
 		if (params.leftStrides[0] == cols && params.leftStrides[1] == 1u &&
 			params.rightStrides[0] == 0u && params.rightStrides[1] == 1u) {
 			params.mode = 0u;
-			pipelineIndex = NNMetalTensorBroadcastLastAxis;
+			pipelineIndex = (cols % 4u == 0u) ? NNMetalTensorBroadcastLastAxisVec4 : NNMetalTensorBroadcastLastAxis;
 		} else if (params.rightStrides[0] == cols && params.rightStrides[1] == 1u &&
 			params.leftStrides[0] == 0u && params.leftStrides[1] == 1u) {
 			params.mode = 1u;
-			pipelineIndex = NNMetalTensorBroadcastLastAxis;
+			pipelineIndex = (cols % 4u == 0u) ? NNMetalTensorBroadcastLastAxisVec4 : NNMetalTensorBroadcastLastAxis;
 		}
 	}
 
@@ -3657,12 +3767,17 @@ int nn_metal_scope_encode_tensor_broadcast(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&params length:sizeof(params) atIndex:3];
 		NSUInteger maxThreads = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		if (pipelineIndex == NNMetalTensorBroadcastLastAxis) {
+		if (pipelineIndex == NNMetalTensorBroadcastLastAxis || pipelineIndex == NNMetalTensorBroadcastLastAxisVec4) {
 			NSUInteger rows = (NSUInteger)params.dims[0];
-			NSUInteger cols = (NSUInteger)params.dims[1];
+			NSUInteger cols = (pipelineIndex == NNMetalTensorBroadcastLastAxisVec4)
+				? ((NSUInteger)params.dims[1] / 4u)
+				: (NSUInteger)params.dims[1];
 			NSUInteger tgX = MIN(cols, maxThreads);
 			NSUInteger tgY = MIN(rows, MAX((NSUInteger)1, maxThreads / tgX));
 			[encoder dispatchThreads:MTLSizeMake(cols, rows, 1) threadsPerThreadgroup:MTLSizeMake(tgX, tgY, 1)];
+		} else if (pipelineIndex == NNMetalTensorBroadcastScalar) {
+			NSUInteger threads = ((NSUInteger)params.count + 3u) / 4u;
+			[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(maxThreads, 1, 1)];
 		} else {
 			[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(maxThreads, 1, 1)];
 		}
@@ -3745,11 +3860,11 @@ int nn_metal_scope_encode_tensor_broadcast_f16(
 		if (params.leftStrides[0] == cols && params.leftStrides[1] == 1u &&
 			params.rightStrides[0] == 0u && params.rightStrides[1] == 1u) {
 			params.mode = 0u;
-			pipelineIndex = NNMetalTensorBroadcastLastAxisF16;
+			pipelineIndex = (cols % 4u == 0u) ? NNMetalTensorBroadcastLastAxisF16Vec4 : NNMetalTensorBroadcastLastAxisF16;
 		} else if (params.rightStrides[0] == cols && params.rightStrides[1] == 1u &&
 			params.leftStrides[0] == 0u && params.leftStrides[1] == 1u) {
 			params.mode = 1u;
-			pipelineIndex = NNMetalTensorBroadcastLastAxisF16;
+			pipelineIndex = (cols % 4u == 0u) ? NNMetalTensorBroadcastLastAxisF16Vec4 : NNMetalTensorBroadcastLastAxisF16;
 		}
 	}
 
@@ -3770,12 +3885,17 @@ int nn_metal_scope_encode_tensor_broadcast_f16(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&params length:sizeof(params) atIndex:3];
 		NSUInteger maxThreads = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		if (pipelineIndex == NNMetalTensorBroadcastLastAxisF16) {
+		if (pipelineIndex == NNMetalTensorBroadcastLastAxisF16 || pipelineIndex == NNMetalTensorBroadcastLastAxisF16Vec4) {
 			NSUInteger rows = (NSUInteger)params.dims[0];
-			NSUInteger cols = (NSUInteger)params.dims[1];
+			NSUInteger cols = (pipelineIndex == NNMetalTensorBroadcastLastAxisF16Vec4)
+				? ((NSUInteger)params.dims[1] / 4u)
+				: (NSUInteger)params.dims[1];
 			NSUInteger tgX = MIN(cols, maxThreads);
 			NSUInteger tgY = MIN(rows, MAX((NSUInteger)1, maxThreads / tgX));
 			[encoder dispatchThreads:MTLSizeMake(cols, rows, 1) threadsPerThreadgroup:MTLSizeMake(tgX, tgY, 1)];
+		} else if (pipelineIndex == NNMetalTensorBroadcastScalarF16) {
+			NSUInteger threads = ((NSUInteger)params.count + 3u) / 4u;
+			[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(maxThreads, 1, 1)];
 		} else {
 			[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(maxThreads, 1, 1)];
 		}
@@ -5086,13 +5206,13 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 
 		if (use1x1FastPath) {
 			NSUInteger gridX = ((NSUInteger)inSpatial + 63u) / 64u;
-			NSUInteger gridY = ((NSUInteger)params.outChannels + 31u) / 32u;
+			NSUInteger gridY = ((NSUInteger)params.outChannels + 63u) / 64u;
 			NSUInteger gridZ = (NSUInteger)params.batch;
 			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else if (useImplicitGEMM) {
 			NSUInteger gridX = ((NSUInteger)gemmN + 63u) / 64u;
-			NSUInteger gridY = ((NSUInteger)gemmM + 31u) / 32u;
+			NSUInteger gridY = ((NSUInteger)gemmM + 63u) / 64u;
 			NSUInteger gridZ = (NSUInteger)params.groups;
 			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -5176,15 +5296,33 @@ int nn_metal_scope_encode_tensor_conv_transpose2d(
 	}
 
 	pthread_once(&nnMetalTensorConvTranspose2DOnce, nn_metal_initialize_tensor_conv_transpose2d);
-	id<MTLComputePipelineState> pipeline = nnMetalTensorConvTranspose2DPipelines[
-		isFloat16 ? NNMetalTensorConvTranspose2DF16 : NNMetalTensorConvTranspose2DF32
-	];
+	uint64_t inChannelsPerGroup = (uint64_t)(params.inChannels / params.groups);
+	uint64_t maxPhaseH = ((uint64_t)params.outH + (uint64_t)params.strideH - 1u) / (uint64_t)params.strideH;
+	uint64_t maxPhaseW = ((uint64_t)params.outW + (uint64_t)params.strideW - 1u) / (uint64_t)params.strideW;
+	uint64_t maxMPhase = (uint64_t)params.batch * maxPhaseH * maxPhaseW;
+	uint64_t numPhases = (uint64_t)params.strideH * (uint64_t)params.strideW;
+	int useGEMM = (
+		params.kernelH <= 16u && params.kernelW <= 16u &&
+		params.strideH <= 8u && params.strideW <= 8u &&
+		outChannelsPerGroup >= 8u && inChannelsPerGroup >= 8u && maxMPhase >= 8u &&
+		(uint64_t)params.groups * numPhases <= 65535u
+	);
+	NSUInteger pipelineIndex = isFloat16
+		? (useGEMM ? NNMetalTensorConvTranspose2DGEMMF16 : NNMetalTensorConvTranspose2DF16)
+		: (useGEMM ? NNMetalTensorConvTranspose2DGEMMF32 : NNMetalTensorConvTranspose2DF32);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorConvTranspose2DPipelines[pipelineIndex];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalTensorConvTranspose2DError);
 		return NNMetalStatusError;
 	}
 
 	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
+	if (useGEMM) {
+		if (128u > limits.width || 128u > [pipeline maxTotalThreadsPerThreadgroup]) {
+			nn_metal_set_error("metal: encode tensor ConvTranspose2D: threadgroup size exceeds Metal limits");
+			return NNMetalStatusError;
+		}
+	}
 	@autoreleasepool {
 		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor ConvTranspose2D");
 		if (encoder == nil) {
@@ -5197,14 +5335,23 @@ int nn_metal_scope_encode_tensor_conv_transpose2d(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:3];
 		[encoder setBytes:&params length:sizeof(params) atIndex:4];
 
-		NSUInteger totalNM = (NSUInteger)params.batch * (NSUInteger)params.outChannels;
-		NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		NSUInteger targetX = (params.outH > 1u) ? (NSUInteger)16 : maxTG;
-		NSUInteger tgX = MIN((NSUInteger)params.outW, MIN(targetX, MIN(maxTG, limits.width)));
-		NSUInteger tgY = MIN((NSUInteger)params.outH, MIN(maxTG / tgX, limits.height));
-		NSUInteger tgZ = MIN(totalNM, MIN(maxTG / (tgX * tgY), limits.depth));
-		[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, totalNM)
-			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
+		if (useGEMM) {
+			NSUInteger bm = isFloat16 ? 64u : 32u;
+			NSUInteger gridX = ((NSUInteger)outChannelsPerGroup + 63u) / 64u;
+			NSUInteger gridY = ((NSUInteger)maxMPhase + bm - 1u) / bm;
+			NSUInteger gridZ = (NSUInteger)((uint64_t)params.groups * numPhases);
+			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else {
+			NSUInteger totalNM = (NSUInteger)params.batch * (NSUInteger)params.outChannels;
+			NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+			NSUInteger targetX = (params.outH > 1u) ? (NSUInteger)16 : maxTG;
+			NSUInteger tgX = MIN((NSUInteger)params.outW, MIN(targetX, MIN(maxTG, limits.width)));
+			NSUInteger tgY = MIN((NSUInteger)params.outH, MIN(maxTG / tgX, limits.height));
+			NSUInteger tgZ = MIN(totalNM, MIN(maxTG / (tgX * tgY), limits.depth));
+			[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, totalNM)
+				threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
+		}
 
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, weightsRecord);
@@ -5695,7 +5842,7 @@ int nn_metal_scope_encode_batched_matmul_f16_act(
 		[encoder setBytes:&params length:sizeof(params) atIndex:3];
 		if (useTiled) {
 			NSUInteger groupWidth = ((NSUInteger)params.n + 63) / 64;
-			NSUInteger groupHeight = ((NSUInteger)params.m + 31) / 32;
+			NSUInteger groupHeight = ((NSUInteger)params.m + 63) / 64;
 			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, params.totalBatches)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else if (useGemv) {
@@ -6075,6 +6222,34 @@ int nn_metal_scope_encode_add_row_vector(
 		return NNMetalStatusError;
 	}
 
+	if (cols % 4u == 0u) {
+		pthread_once(&nnMetalTensorBroadcastOnce, nn_metal_initialize_tensor_broadcast);
+		id<MTLComputePipelineState> vecPipeline = nnMetalTensorBroadcastPipelines[NNMetalTensorAddRowVectorVec4];
+		if (vecPipeline == nil) {
+			nn_metal_set_error(nnMetalTensorBroadcastError);
+			return NNMetalStatusError;
+		}
+		@autoreleasepool {
+			encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode row-vector addition");
+			if (encoder == nil) {
+				return NNMetalStatusError;
+			}
+			NSUInteger maxThreads = MIN((NSUInteger)256, [vecPipeline maxTotalThreadsPerThreadgroup]);
+			NSUInteger cols4 = (NSUInteger)(cols / 4u);
+			NSUInteger tgX = MIN(cols4, maxThreads);
+			NSUInteger tgY = MIN((NSUInteger)rows, MAX((NSUInteger)1, maxThreads / tgX));
+			[encoder setComputePipelineState:vecPipeline];
+			[encoder setBuffer:valuesRecord->value offset:0 atIndex:0];
+			[encoder setBuffer:rowVectorRecord->value offset:0 atIndex:1];
+			[encoder setBytes:&rows length:sizeof(rows) atIndex:2];
+			[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
+			[encoder dispatchThreads:MTLSizeMake(cols4, rows, 1) threadsPerThreadgroup:MTLSizeMake(tgX, tgY, 1)];
+			nn_metal_scope_retain_buffer(scopeRecord, valuesRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rowVectorRecord);
+		}
+		return NNMetalStatusSuccess;
+	}
+
 	@autoreleasepool {
 		count = (uint32_t)countValue;
 		encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode row-vector addition");
@@ -6123,7 +6298,10 @@ int nn_metal_scope_encode_add_row_vector_f16(
 	}
 
 	pthread_once(&nnMetalTensorBroadcastOnce, nn_metal_initialize_tensor_broadcast);
-	id<MTLComputePipelineState> pipeline = nnMetalTensorBroadcastPipelines[NNMetalTensorAddRowVectorF16];
+	int useVec4 = (cols % 4u == 0u);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorBroadcastPipelines[
+		useVec4 ? NNMetalTensorAddRowVectorF16Vec4 : NNMetalTensorAddRowVectorF16
+	];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalTensorBroadcastError);
 		return NNMetalStatusError;
@@ -6135,14 +6313,27 @@ int nn_metal_scope_encode_add_row_vector_f16(
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}
-		threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		groupCount = ((NSUInteger)count + threadWidth - 1) / threadWidth;
-		[encoder setComputePipelineState:pipeline];
-		[encoder setBuffer:valuesRecord->value offset:0 atIndex:0];
-		[encoder setBuffer:rowVectorRecord->value offset:0 atIndex:1];
-		[encoder setBytes:&count length:sizeof(count) atIndex:2];
-		[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
-		[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		if (useVec4) {
+			NSUInteger maxThreads = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+			NSUInteger cols4 = (NSUInteger)(cols / 4u);
+			NSUInteger tgX = MIN(cols4, maxThreads);
+			NSUInteger tgY = MIN((NSUInteger)rows, MAX((NSUInteger)1, maxThreads / tgX));
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:valuesRecord->value offset:0 atIndex:0];
+			[encoder setBuffer:rowVectorRecord->value offset:0 atIndex:1];
+			[encoder setBytes:&rows length:sizeof(rows) atIndex:2];
+			[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
+			[encoder dispatchThreads:MTLSizeMake(cols4, rows, 1) threadsPerThreadgroup:MTLSizeMake(tgX, tgY, 1)];
+		} else {
+			threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+			groupCount = ((NSUInteger)count + threadWidth - 1) / threadWidth;
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:valuesRecord->value offset:0 atIndex:0];
+			[encoder setBuffer:rowVectorRecord->value offset:0 atIndex:1];
+			[encoder setBytes:&count length:sizeof(count) atIndex:2];
+			[encoder setBytes:&cols length:sizeof(cols) atIndex:3];
+			[encoder dispatchThreadgroups:MTLSizeMake(groupCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		}
 		nn_metal_scope_retain_buffer(scopeRecord, valuesRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, rowVectorRecord);
 	}
@@ -6913,7 +7104,7 @@ int nn_metal_scope_encode_matmul_f16_act(
 				return NNMetalStatusError;
 			}
 			NSUInteger groupWidth = ((NSUInteger)dimensions.resultCols + 63) / 64;
-			NSUInteger groupHeight = ((NSUInteger)dimensions.resultRows + 31) / 32;
+			NSUInteger groupHeight = ((NSUInteger)dimensions.resultRows + 63) / 64;
 			[encoder setComputePipelineState:pipeline];
 			[encoder setBuffer:leftRecord->value offset:0 atIndex:0];
 			[encoder setBuffer:rightRecord->value offset:0 atIndex:1];
