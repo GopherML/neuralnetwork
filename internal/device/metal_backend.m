@@ -5988,8 +5988,8 @@ int nn_metal_scope_encode_tensor_sdpa(
 	}
 
 	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
-	int useTiledD64 = (params.seqQ >= 4 && params.headDim <= 64 && params.valueDim <= 64);
-	int useTiledD128 = (!useTiledD64 && params.seqQ >= 4 && params.headDim <= 128 && params.valueDim <= 128);
+	int useTiledD64 = (params.seqQ >= 8 && params.headDim <= 64 && params.valueDim <= 64);
+	int useTiledD128 = (!useTiledD64 && params.seqQ >= 8 && params.headDim <= 128 && params.valueDim <= 128);
 	int useDecode = (!useTiledD64 && !useTiledD128 && params.seqK >= 64 && params.headDim <= 128 && params.valueDim <= 128);
 	NSUInteger pipelineIndex = (isFloat16 != 0u) ? NNMetalTensorSDPAFloat16 : NNMetalTensorSDPA;
 	if (useTiledD64) {
@@ -6017,12 +6017,8 @@ int nn_metal_scope_encode_tensor_sdpa(
 		[encoder setBuffer:(mRecord != NULL ? mRecord->value : qRecord->value) offset:0 atIndex:3];
 		[encoder setBuffer:rRecord->value offset:0 atIndex:4];
 		[encoder setBytes:&params length:sizeof(params) atIndex:5];
-		if (useTiledD64) {
-			NSUInteger qGroups = ((NSUInteger)params.seqQ + 7) / 8;
-			[encoder dispatchThreadgroups:MTLSizeMake(qGroups, (NSUInteger)bh, 1)
-				threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-		} else if (useTiledD128) {
-			NSUInteger qGroups = ((NSUInteger)params.seqQ + 3) / 4;
+		if (useTiledD64 || useTiledD128) {
+			NSUInteger qGroups = ((NSUInteger)params.seqQ + 31) / 32;
 			[encoder dispatchThreadgroups:MTLSizeMake(qGroups, (NSUInteger)bh, 1)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else if (useDecode) {
