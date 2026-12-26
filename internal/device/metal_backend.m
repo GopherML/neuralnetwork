@@ -715,6 +715,10 @@ typedef enum {
 	NNMetalTensorSDPAFloat16TiledD128,
 	NNMetalTensorSDPADecode,
 	NNMetalTensorSDPAFloat16Decode,
+	NNMetalTensorCausalAttentionTiledD64,
+	NNMetalTensorCausalAttentionFloat16TiledD64,
+	NNMetalTensorCausalAttentionTiledD128,
+	NNMetalTensorCausalAttentionFloat16TiledD128,
 	NNMetalAttentionMathCount,
 } NNMetalAttentionMathOperation;
 
@@ -1695,6 +1699,10 @@ static void nn_metal_initialize_attention_math(void) {
 			[NNMetalTensorSDPAFloat16TiledD128] = @"nn_tensor_sdpa_f16_tiled_d128",
 			[NNMetalTensorSDPADecode] = @"nn_tensor_sdpa_decode",
 			[NNMetalTensorSDPAFloat16Decode] = @"nn_tensor_sdpa_f16_decode",
+			[NNMetalTensorCausalAttentionTiledD64] = @"nn_tensor_causal_attention_tiled_d64",
+			[NNMetalTensorCausalAttentionFloat16TiledD64] = @"nn_tensor_causal_attention_f16_tiled_d64",
+			[NNMetalTensorCausalAttentionTiledD128] = @"nn_tensor_causal_attention_tiled_d128",
+			[NNMetalTensorCausalAttentionFloat16TiledD128] = @"nn_tensor_causal_attention_f16_tiled_d128",
 		};
 		for (NSUInteger i = 0; i < NNMetalAttentionMathCount; i++) {
 			nnMetalAttentionMathPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -6015,7 +6023,26 @@ int nn_metal_scope_encode_attention_math(
 	}
 
 	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
-	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[operation];
+	NSUInteger pipelineIndex = operation;
+	int useCausalTiled = 0;
+	uint32_t causalQueryRows = 0;
+	if (operation == NNMetalTensorCausalAttention ||
+		operation == NNMetalTensorCausalAttentionFloat16) {
+		causalQueryRows = threads / params[1];
+		if (causalQueryRows >= 8u && params[0] <= 128u) {
+			useCausalTiled = 1;
+			if (params[0] <= 64u) {
+				pipelineIndex = (operation == NNMetalTensorCausalAttentionFloat16)
+					? NNMetalTensorCausalAttentionFloat16TiledD64
+					: NNMetalTensorCausalAttentionTiledD64;
+			} else {
+				pipelineIndex = (operation == NNMetalTensorCausalAttentionFloat16)
+					? NNMetalTensorCausalAttentionFloat16TiledD128
+					: NNMetalTensorCausalAttentionTiledD128;
+			}
+		}
+	}
+	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[pipelineIndex];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalAttentionMathError);
 		return NNMetalStatusError;
@@ -6031,50 +6058,60 @@ int nn_metal_scope_encode_attention_math(
 			[encoder setBuffer:buffers[index]->value offset:0 atIndex:index];
 			nn_metal_scope_retain_buffer(scopeRecord, buffers[index]);
 		}
-		[encoder setBytes:params length:6 * sizeof(uint32_t) atIndex:4];
-		if (operation == NNMetalTensorRMSNorm ||
-			operation == NNMetalTensorRMSNormFloat16 ||
-			operation == NNMetalTensorRMSNormBFloat16) {
-			NSUInteger tgSize = 256;
-			if (params[0] <= 32) {
-				tgSize = 32;
-			} else if (params[0] <= 64) {
-				tgSize = 64;
-			} else if (params[0] <= 128) {
-				tgSize = 128;
-			}
-			tgSize = MIN(tgSize, [pipeline maxTotalThreadsPerThreadgroup]);
-			[encoder dispatchThreadgroups:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
-		} else if (operation == NNMetalTensorCausalAttention ||
-			operation == NNMetalTensorCausalAttentionFloat16) {
-			NSUInteger simdWidth = [pipeline threadExecutionWidth];
-			if (simdWidth == 0) {
-				simdWidth = 32;
-			}
-			uint64_t queryRows = (uint64_t)threads / params[1];
-			uint64_t maxVisible = (uint64_t)params[5] + queryRows;
-			if (maxVisible > params[4]) {
-				maxVisible = params[4];
-			}
-			NSUInteger tgSize = simdWidth;
-			if (params[0] <= 128) {
-				if (maxVisible >= 256) {
-					tgSize = simdWidth * 8;
-				} else if (maxVisible >= 64) {
-					tgSize = simdWidth * 4;
-				}
-			}
-			NSUInteger maxThreads = [pipeline maxTotalThreadsPerThreadgroup];
-			if (tgSize > maxThreads) {
-				tgSize = (maxThreads / simdWidth) * simdWidth;
-			}
-			if (tgSize < simdWidth) {
-				tgSize = simdWidth;
-			}
-			[encoder dispatchThreadgroups:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		if (useCausalTiled) {
+			uint32_t tiledParams[7] = {
+				params[0], params[1], params[2], params[3], params[4], params[5], causalQueryRows
+			};
+			[encoder setBytes:tiledParams length:7 * sizeof(uint32_t) atIndex:4];
+			NSUInteger qGroups = ((NSUInteger)causalQueryRows + 31) / 32;
+			[encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)params[1], qGroups, 1)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 		} else {
-			NSUInteger threadWidth = MIN([pipeline threadExecutionWidth], [pipeline maxTotalThreadsPerThreadgroup]);
-			[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+			[encoder setBytes:params length:6 * sizeof(uint32_t) atIndex:4];
+			if (operation == NNMetalTensorRMSNorm ||
+				operation == NNMetalTensorRMSNormFloat16 ||
+				operation == NNMetalTensorRMSNormBFloat16) {
+				NSUInteger tgSize = 256;
+				if (params[0] <= 32) {
+					tgSize = 32;
+				} else if (params[0] <= 64) {
+					tgSize = 64;
+				} else if (params[0] <= 128) {
+					tgSize = 128;
+				}
+				tgSize = MIN(tgSize, [pipeline maxTotalThreadsPerThreadgroup]);
+				[encoder dispatchThreadgroups:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+			} else if (operation == NNMetalTensorCausalAttention ||
+				operation == NNMetalTensorCausalAttentionFloat16) {
+				NSUInteger simdWidth = [pipeline threadExecutionWidth];
+				if (simdWidth == 0) {
+					simdWidth = 32;
+				}
+				uint64_t queryRows = (uint64_t)threads / params[1];
+				uint64_t maxVisible = (uint64_t)params[5] + queryRows;
+				if (maxVisible > params[4]) {
+					maxVisible = params[4];
+				}
+				NSUInteger tgSize = simdWidth;
+				if (params[0] <= 128) {
+					if (maxVisible >= 256) {
+						tgSize = simdWidth * 8;
+					} else if (maxVisible >= 64) {
+						tgSize = simdWidth * 4;
+					}
+				}
+				NSUInteger maxThreads = [pipeline maxTotalThreadsPerThreadgroup];
+				if (tgSize > maxThreads) {
+					tgSize = (maxThreads / simdWidth) * simdWidth;
+				}
+				if (tgSize < simdWidth) {
+					tgSize = simdWidth;
+				}
+				[encoder dispatchThreadgroups:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+			} else {
+				NSUInteger threadWidth = MIN([pipeline threadExecutionWidth], [pipeline maxTotalThreadsPerThreadgroup]);
+				[encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+			}
 		}
 	}
 	return NNMetalStatusSuccess;

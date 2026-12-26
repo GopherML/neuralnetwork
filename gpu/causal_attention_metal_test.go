@@ -114,6 +114,198 @@ func Test_MetalCausalAttentionParallelShapesAndWidths(t *testing.T) {
 	}
 }
 
+func Test_MetalCausalAttentionTiledPrefillGQA(t *testing.T) {
+	type prefillCase struct {
+		name     string
+		rows     int64
+		heads    int64
+		kvHeads  int64
+		headDim  int64
+		history  int64
+		position int64
+	}
+
+	var cases = []prefillCase{
+		// Non-multiple-of-32 seqQ with startPos = 0 across GQA ratios (1:1, 4:1, 8:1) and headDim <= 64 / <= 128.
+		{name: "MHA_1to1_Q17_D64_Pos0", rows: 17, heads: 8, kvHeads: 8, headDim: 64, history: 17, position: 0},
+		{name: "GQA_4to1_Q17_D64_Pos0", rows: 17, heads: 32, kvHeads: 8, headDim: 64, history: 17, position: 0},
+		{name: "GQA_8to1_Q17_D64_Pos0", rows: 17, heads: 16, kvHeads: 2, headDim: 64, history: 17, position: 0},
+		{name: "GQA_4to1_Q33_D64_Pos0", rows: 33, heads: 32, kvHeads: 8, headDim: 64, history: 33, position: 0},
+		{name: "GQA_8to1_Q65_D64_Pos0", rows: 65, heads: 16, kvHeads: 2, headDim: 64, history: 65, position: 0},
+		{name: "GQA_4to1_Q129_D64_Pos0", rows: 129, heads: 32, kvHeads: 8, headDim: 64, history: 129, position: 0},
+		{name: "MHA_1to1_Q17_D128_Pos0", rows: 17, heads: 8, kvHeads: 8, headDim: 128, history: 17, position: 0},
+		{name: "GQA_4to1_Q33_D128_Pos0", rows: 33, heads: 32, kvHeads: 8, headDim: 128, history: 33, position: 0},
+		{name: "GQA_8to1_Q65_D128_Pos0", rows: 65, heads: 16, kvHeads: 2, headDim: 128, history: 65, position: 0},
+		{name: "GQA_4to1_Q129_D128_Pos0", rows: 129, heads: 16, kvHeads: 4, headDim: 128, history: 129, position: 0},
+		// Chunked prefill (startPos > 0) including cross-tile startPos boundaries and startPos > length clamp.
+		{name: "GQA_4to1_Q17_D64_Pos1", rows: 17, heads: 32, kvHeads: 8, headDim: 64, history: 40, position: 1},
+		{name: "GQA_4to1_Q33_D64_Pos17", rows: 33, heads: 32, kvHeads: 8, headDim: 64, history: 50, position: 17},
+		{name: "GQA_8to1_Q65_D64_Pos64", rows: 65, heads: 16, kvHeads: 2, headDim: 64, history: 129, position: 64},
+		{name: "MHA_1to1_Q33_D128_Pos33", rows: 33, heads: 8, kvHeads: 8, headDim: 128, history: 66, position: 33},
+		{name: "GQA_4to1_Q65_D128_Pos65", rows: 65, heads: 16, kvHeads: 4, headDim: 128, history: 130, position: 65},
+		{name: "GQA_8to1_Q17_D128_Pos100_Clamped", rows: 17, heads: 8, kvHeads: 1, headDim: 128, history: 40, position: 100},
+		// Non-multiple-of-4 headDim within tiled range and fallback headDim > 128.
+		{name: "GQA_4to1_Q17_D33_Pos15", rows: 17, heads: 8, kvHeads: 2, headDim: 33, history: 32, position: 15},
+		{name: "GQA_4to1_Q33_D65_Pos19", rows: 33, heads: 8, kvHeads: 2, headDim: 65, history: 52, position: 19},
+		{name: "GQA_4to1_Q17_D129_Fallback", rows: 17, heads: 8, kvHeads: 2, headDim: 129, history: 33, position: 16},
+	}
+
+	var (
+		device   = requireMetalDevice(t)
+		native   = device.state.backend.(metalBackend).runtime
+		baseline = native.ResourceSnapshot()
+	)
+
+	for _, tc := range cases {
+		for _, kvDType := range []DType{Float32, Float16} {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, kvDType), func(t *testing.T) {
+				var (
+					queries    = requireTensor(t, device, tc.rows, tc.heads, tc.headDim)
+					output     = requireTensor(t, device, tc.rows, tc.heads, tc.headDim)
+					keys       = requireTensor(t, device, tc.history, tc.kvHeads, tc.headDim)
+					values     = requireTensor(t, device, tc.history, tc.kvHeads, tc.headDim)
+					cache, err = NewKVCacheWithDType(device, tc.history, tc.kvHeads, tc.headDim, kvDType)
+				)
+				requireError(t, err, nil)
+				t.Cleanup(func() { requireError(t, cache.Close(), nil) })
+
+				var (
+					qData = attentionValues(tc.rows*tc.heads*tc.headDim, uint64(tc.history*53+tc.headDim*17+tc.rows+tc.position), 0.5)
+					kData = attentionValues(tc.history*tc.kvHeads*tc.headDim, uint64(tc.history*59+tc.headDim*19+tc.heads+tc.position), 0.5)
+					vData = attentionValues(tc.history*tc.kvHeads*tc.headDim, uint64(tc.history*61+tc.headDim*23+tc.kvHeads+tc.position), 0.5)
+				)
+				requireError(t, queries.Upload(qData), nil)
+				requireError(t, keys.Upload(kData), nil)
+				requireError(t, values.Upload(vData), nil)
+
+				var (
+					seedScope = requireScope(t, device)
+					update    = stageKV(t, seedScope, cache, keys, values, 0)
+				)
+				completeAttentionScope(t, seedScope)
+				requireError(t, update.Publish(), nil)
+
+				var attnScope = requireScope(t, device)
+				requireError(t, attnScope.CausalAttention(queries, cache, output, tc.position), nil)
+				completeAttentionScope(t, attnScope)
+
+				var got = make([]float32, len(qData))
+				requireError(t, output.DownloadInto(got), nil)
+
+				var nanCount int
+				for i, v := range got {
+					if math.IsNaN(float64(v)) {
+						nanCount++
+					} else if math.IsInf(float64(v), 0) {
+						t.Fatalf("%s/%s output[%d] = %v (infinite)", tc.name, kvDType, i, v)
+					}
+				}
+				if nanCount != 0 {
+					t.Fatalf("%s/%s produced %d NaN outputs", tc.name, kvDType, nanCount)
+				}
+
+				var (
+					effK             = dequantizeForRef(kData, kvDType)
+					effV             = dequantizeForRef(vData, kvDType)
+					want             = referenceAttention(testFP64(qData), testFP64(effK), testFP64(effV), tc.heads, tc.kvHeads, tc.headDim, tc.position)
+					p50, p95, p99, m = fp64ErrorStats(got, want)
+				)
+				if m > 1e-5 {
+					t.Fatalf("%s/%s max abs err = %g (p50=%g p95=%g p99=%g)", tc.name, kvDType, m, p50, p95, p99)
+				}
+			})
+		}
+	}
+
+	var after = native.ResourceSnapshot()
+	if after.LiveBuffers != baseline.LiveBuffers || after.LiveBufferBytes != baseline.LiveBufferBytes || after.LiveScopes != baseline.LiveScopes {
+		t.Fatalf("tiled prefill GQA causal attention leaked resources: before %+v after %+v", baseline, after)
+	}
+}
+
+func Test_MetalCausalAttentionTiledPrefillExtremeScoresNoNaN(t *testing.T) {
+	var (
+		device = requireMetalDevice(t)
+		dims   = []int64{64, 128}
+	)
+	for _, headDim := range dims {
+		for _, kvDType := range []DType{Float32, Float16} {
+			t.Run(fmt.Sprintf("D%d/%s", headDim, kvDType), func(t *testing.T) {
+				const (
+					rows     int64 = 33
+					heads    int64 = 8
+					kvHeads  int64 = 2
+					history  int64 = 66
+					position int64 = 17
+				)
+				var (
+					queries    = requireTensor(t, device, rows, heads, headDim)
+					output     = requireTensor(t, device, rows, heads, headDim)
+					keys       = requireTensor(t, device, history, kvHeads, headDim)
+					values     = requireTensor(t, device, history, kvHeads, headDim)
+					cache, err = NewKVCacheWithDType(device, history, kvHeads, headDim, kvDType)
+				)
+				requireError(t, err, nil)
+				t.Cleanup(func() { requireError(t, cache.Close(), nil) })
+
+				var (
+					qData = make([]float32, rows*heads*headDim)
+					kData = make([]float32, history*kvHeads*headDim)
+					vData = attentionValues(history*kvHeads*headDim, uint64(headDim*97), 2.0)
+				)
+				for r := range rows {
+					for h := range heads {
+						qData[(r*heads+h)*headDim] = 200
+					}
+				}
+				for pos := range history {
+					for kv := range kvHeads {
+						var val float32 = -50
+						if pos == 0 || pos == 32 || pos == history-1 {
+							val = 150
+						} else if pos == 17 {
+							val = 149
+						}
+						kData[(pos*kvHeads+kv)*headDim] = val
+					}
+				}
+				requireError(t, queries.Upload(qData), nil)
+				requireError(t, keys.Upload(kData), nil)
+				requireError(t, values.Upload(vData), nil)
+
+				var (
+					seedScope = requireScope(t, device)
+					update    = stageKV(t, seedScope, cache, keys, values, 0)
+				)
+				completeAttentionScope(t, seedScope)
+				requireError(t, update.Publish(), nil)
+
+				var attnScope = requireScope(t, device)
+				requireError(t, attnScope.CausalAttention(queries, cache, output, position), nil)
+				completeAttentionScope(t, attnScope)
+
+				var got = make([]float32, len(qData))
+				requireError(t, output.DownloadInto(got), nil)
+				for i, v := range got {
+					if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+						t.Fatalf("D%d/%s output[%d] = %v (non-finite)", headDim, kvDType, i, v)
+					}
+				}
+
+				var (
+					effK             = dequantizeForRef(kData, kvDType)
+					effV             = dequantizeForRef(vData, kvDType)
+					want             = referenceAttention(testFP64(qData), testFP64(effK), testFP64(effV), heads, kvHeads, headDim, position)
+					p50, p95, p99, m = fp64ErrorStats(got, want)
+				)
+				if m > 1e-5 {
+					t.Fatalf("D%d/%s extreme scores max abs err = %g (p50=%g p95=%g p99=%g)", headDim, kvDType, m, p50, p95, p99)
+				}
+			})
+		}
+	}
+}
+
 func Test_MetalCausalAttentionOverflowGuardAndEmptyCache(t *testing.T) {
 	var (
 		device = requireMetalDevice(t)
