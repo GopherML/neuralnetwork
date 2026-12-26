@@ -551,6 +551,18 @@ typedef enum {
 	NNMetalTensorConv2DDirectIOF16OutF32,
 	NNMetalTensorConv2DImplicitGEMMIOF16OutF32,
 	NNMetalTensorConv2D1x1IOF16OutF32,
+	NNMetalTensorConv2D1x1IOF16BM32,
+	NNMetalTensorConv2D1x1IOF16BM32OutF32,
+	NNMetalTensorConv2D1x1IOF16BM16BN32,
+	NNMetalTensorConv2D1x1IOF16BM16BN32OutF32,
+	NNMetalTensorConv2DImplicitGEMMIOF16BN32,
+	NNMetalTensorConv2DImplicitGEMMIOF16BN32OutF32,
+	NNMetalTensorConv2DImplicitGEMMIOF16BM32,
+	NNMetalTensorConv2DImplicitGEMMIOF16BM32OutF32,
+	NNMetalTensorConv2DDW3x3S1IOF16,
+	NNMetalTensorConv2DDW3x3S1IOF16OutF32,
+	NNMetalTensorConv2DDW3x3S2IOF16,
+	NNMetalTensorConv2DDW3x3S2IOF16OutF32,
 	NNMetalTensorConv2DCount,
 } NNMetalTensorConv2DPipeline;
 static pthread_once_t nnMetalTensorConv2DOnce = PTHREAD_ONCE_INIT;
@@ -1409,6 +1421,18 @@ static void nn_metal_initialize_tensor_conv2d(void) {
 			[NNMetalTensorConv2DDirectIOF16OutF32] = @"nn_conv2d_direct_io_f16_out_f32",
 			[NNMetalTensorConv2DImplicitGEMMIOF16OutF32] = @"nn_conv2d_implicit_gemm_io_f16_out_f32",
 			[NNMetalTensorConv2D1x1IOF16OutF32] = @"nn_conv2d_1x1_io_f16_out_f32",
+			[NNMetalTensorConv2D1x1IOF16BM32] = @"nn_conv2d_1x1_io_f16_bm32",
+			[NNMetalTensorConv2D1x1IOF16BM32OutF32] = @"nn_conv2d_1x1_io_f16_bm32_out_f32",
+			[NNMetalTensorConv2D1x1IOF16BM16BN32] = @"nn_conv2d_1x1_io_f16_bm16_bn32",
+			[NNMetalTensorConv2D1x1IOF16BM16BN32OutF32] = @"nn_conv2d_1x1_io_f16_bm16_bn32_out_f32",
+			[NNMetalTensorConv2DImplicitGEMMIOF16BN32] = @"nn_conv2d_implicit_gemm_io_f16_bn32",
+			[NNMetalTensorConv2DImplicitGEMMIOF16BN32OutF32] = @"nn_conv2d_implicit_gemm_io_f16_bn32_out_f32",
+			[NNMetalTensorConv2DImplicitGEMMIOF16BM32] = @"nn_conv2d_implicit_gemm_io_f16_bm32",
+			[NNMetalTensorConv2DImplicitGEMMIOF16BM32OutF32] = @"nn_conv2d_implicit_gemm_io_f16_bm32_out_f32",
+			[NNMetalTensorConv2DDW3x3S1IOF16] = @"nn_conv2d_dw3x3_s1_io_f16",
+			[NNMetalTensorConv2DDW3x3S1IOF16OutF32] = @"nn_conv2d_dw3x3_s1_io_f16_out_f32",
+			[NNMetalTensorConv2DDW3x3S2IOF16] = @"nn_conv2d_dw3x3_s2_io_f16",
+			[NNMetalTensorConv2DDW3x3S2IOF16OutF32] = @"nn_conv2d_dw3x3_s2_io_f16_out_f32",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorConv2DCount; i++) {
 			nnMetalTensorConv2DPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -5179,12 +5203,45 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 		params.groups == 1u &&
 		params.outChannels >= 8u && params.inChannels >= 8u && inSpatial >= 8u
 	);
+	int use1x1BM16BN32 = (use1x1FastPath && params.outChannels <= 64u && (params.outChannels <= 32u || (uint64_t)params.batch * ((inSpatial + 63u) / 64u) * ((params.outChannels + 31u) / 32u) < 32u));
+	int use1x1BM32 = (use1x1FastPath && !use1x1BM16BN32 && params.outChannels <= 64u);
 	int useImplicitGEMM = (!use1x1FastPath && gemmN >= 8u && gemmM >= 8u && gemmK >= 8u);
+	int useImplicitBN32 = (useImplicitGEMM && gemmN <= 32u);
+	int useImplicitBM32 = (useImplicitGEMM && !useImplicitBN32 && gemmM <= 1024u);
+	uint64_t totalNM64 = (uint64_t)params.batch * (uint64_t)params.outChannels;
+	int useDW3x3 = (
+		!use1x1FastPath && !useImplicitGEMM &&
+		params.groups == params.inChannels &&
+		params.groups == params.outChannels &&
+		params.kernelH == 3u && params.kernelW == 3u &&
+		params.dilationH == 1u && params.dilationW == 1u &&
+		params.strideH <= 2u && params.strideW <= 2u &&
+		totalNM64 <= 65535u
+	);
+	int useDW3x3S1 = (useDW3x3 && params.strideH == 1u && params.strideW == 1u);
 	NSUInteger pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DDirectIOF16OutF32 : NNMetalTensorConv2DDirectIOF16;
 	if (use1x1FastPath) {
-		pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2D1x1IOF16OutF32 : NNMetalTensorConv2D1x1IOF16;
+		if (use1x1BM16BN32) {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2D1x1IOF16BM16BN32OutF32 : NNMetalTensorConv2D1x1IOF16BM16BN32;
+		} else if (use1x1BM32) {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2D1x1IOF16BM32OutF32 : NNMetalTensorConv2D1x1IOF16BM32;
+		} else {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2D1x1IOF16OutF32 : NNMetalTensorConv2D1x1IOF16;
+		}
 	} else if (useImplicitGEMM) {
-		pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DImplicitGEMMIOF16OutF32 : NNMetalTensorConv2DImplicitGEMMIOF16;
+		if (useImplicitBN32) {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DImplicitGEMMIOF16BN32OutF32 : NNMetalTensorConv2DImplicitGEMMIOF16BN32;
+		} else if (useImplicitBM32) {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DImplicitGEMMIOF16BM32OutF32 : NNMetalTensorConv2DImplicitGEMMIOF16BM32;
+		} else {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DImplicitGEMMIOF16OutF32 : NNMetalTensorConv2DImplicitGEMMIOF16;
+		}
+	} else if (useDW3x3) {
+		if (useDW3x3S1) {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DDW3x3S1IOF16OutF32 : NNMetalTensorConv2DDW3x3S1IOF16;
+		} else {
+			pipelineIndex = (outFloat32 != 0u) ? NNMetalTensorConv2DDW3x3S2IOF16OutF32 : NNMetalTensorConv2DDW3x3S2IOF16;
+		}
 	}
 	id<MTLComputePipelineState> pipeline = nnMetalTensorConv2DPipelines[pipelineIndex];
 	if (pipeline == nil) {
@@ -5194,8 +5251,14 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 
 	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
 	if (use1x1FastPath || useImplicitGEMM) {
-		if (128u > limits.width || 128u > [pipeline maxTotalThreadsPerThreadgroup]) {
+		NSUInteger tgThreads = use1x1BM16BN32 ? 64u : 128u;
+		if (tgThreads > limits.width || tgThreads > [pipeline maxTotalThreadsPerThreadgroup]) {
 			nn_metal_set_error("metal: encode tensor Conv2D f16: threadgroup size exceeds Metal limits");
+			return NNMetalStatusError;
+		}
+	} else if (useDW3x3) {
+		if (16u > limits.width || 4u > limits.height || 64u > [pipeline maxTotalThreadsPerThreadgroup]) {
+			nn_metal_set_error("metal: encode tensor Conv2D f16: depthwise threadgroup size exceeds Metal limits");
 			return NNMetalStatusError;
 		}
 	}
@@ -5213,17 +5276,29 @@ int nn_metal_scope_encode_tensor_conv2d_f16(
 		[encoder setBytes:&params length:sizeof(params) atIndex:4];
 
 		if (use1x1FastPath) {
-			NSUInteger gridX = ((NSUInteger)inSpatial + 63u) / 64u;
-			NSUInteger gridY = ((NSUInteger)params.outChannels + 63u) / 64u;
+			NSUInteger bm = use1x1BM16BN32 ? 16u : (use1x1BM32 ? 32u : 64u);
+			NSUInteger bn = use1x1BM16BN32 ? 32u : 64u;
+			NSUInteger tgThreads = use1x1BM16BN32 ? 64u : 128u;
+			NSUInteger gridX = ((NSUInteger)inSpatial + bn - 1u) / bn;
+			NSUInteger gridY = ((NSUInteger)params.outChannels + bm - 1u) / bm;
 			NSUInteger gridZ = (NSUInteger)params.batch;
 			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
-				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+				threadsPerThreadgroup:MTLSizeMake(tgThreads, 1, 1)];
 		} else if (useImplicitGEMM) {
-			NSUInteger gridX = ((NSUInteger)gemmN + 63u) / 64u;
-			NSUInteger gridY = ((NSUInteger)gemmM + 63u) / 64u;
+			NSUInteger bm = useImplicitBM32 ? 32u : 64u;
+			NSUInteger bn = useImplicitBN32 ? 32u : 64u;
+			NSUInteger gridX = ((NSUInteger)gemmN + bn - 1u) / bn;
+			NSUInteger gridY = ((NSUInteger)gemmM + bm - 1u) / bm;
 			NSUInteger gridZ = (NSUInteger)params.groups;
 			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
 				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useDW3x3) {
+			NSUInteger tileH = useDW3x3S1 ? 16u : 8u;
+			NSUInteger gridX = ((NSUInteger)params.outW + 15u) / 16u;
+			NSUInteger gridY = ((NSUInteger)params.outH + tileH - 1u) / tileH;
+			NSUInteger gridZ = (NSUInteger)totalNM64;
+			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
+				threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
 		} else {
 			NSUInteger totalNM = (NSUInteger)params.batch * (NSUInteger)params.outChannels;
 			NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);

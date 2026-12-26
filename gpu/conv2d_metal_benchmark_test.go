@@ -546,3 +546,149 @@ func Benchmark_ResNetBottleneckMetal(b *testing.B) {
 		b.ReportMetric(ms, "ms/op")
 	})
 }
+
+// Benchmark_Conv2DMetal_FP16VsFP32_CNNShapes measures batched GPU execution time
+// (32 dispatches per Metal scope) of Float32 vs Float16 Conv2D across MobileNet,
+// EfficientNet, and YOLOv8n depthwise 3x3, pointwise 1x1, and 3x3 shapes.
+func Benchmark_Conv2DMetal_FP16VsFP32_CNNShapes(b *testing.B) {
+	type testcase struct {
+		name    string
+		inShape []int64
+		wShape  []int64
+		cfg     Conv2DConfig
+	}
+	var cases = []testcase{
+		{
+			name:    "DW3x3_96x56x56",
+			inShape: []int64{1, 96, 56, 56},
+			wShape:  []int64{96, 1, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 96, Activation: Conv2DActivationReLU},
+		},
+		{
+			name:    "DW3x3_192x28x28",
+			inShape: []int64{1, 192, 28, 28},
+			wShape:  []int64{192, 1, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 192, Activation: Conv2DActivationReLU},
+		},
+		{
+			name:    "DW3x3_384x14x14",
+			inShape: []int64{1, 384, 14, 14},
+			wShape:  []int64{384, 1, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 384, Activation: Conv2DActivationReLU},
+		},
+		{
+			name:    "DW3x3_96x56x56_s2",
+			inShape: []int64{1, 96, 56, 56},
+			wShape:  []int64{96, 1, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{2, 2}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 96, Activation: Conv2DActivationReLU},
+		},
+		{
+			name:    "PW1x1_32x112x112_16",
+			inShape: []int64{1, 32, 112, 112},
+			wShape:  []int64{16, 32, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+		},
+		{
+			name:    "PW1x1_96x56x56_24",
+			inShape: []int64{1, 96, 56, 56},
+			wShape:  []int64{24, 96, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+		},
+		{
+			name:    "PW1x1_192x28x28_32",
+			inShape: []int64{1, 192, 28, 28},
+			wShape:  []int64{32, 192, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+		},
+		{
+			name:    "PW1x1_384x14x14_64",
+			inShape: []int64{1, 384, 14, 14},
+			wShape:  []int64{64, 384, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+		},
+		{
+			name:    "PW1x1_128x80x80_128",
+			inShape: []int64{1, 128, 80, 80},
+			wShape:  []int64{128, 128, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+		},
+		{
+			name:    "C3x3_16x320x320_32_s2",
+			inShape: []int64{1, 16, 320, 320},
+			wShape:  []int64{32, 16, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{2, 2}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+		},
+		{
+			name:    "C3x3_64x80x80_64_s1",
+			inShape: []int64{1, 64, 80, 80},
+			wShape:  []int64{64, 64, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+		},
+	}
+
+	const reps = 32
+	for _, tc := range cases {
+		var (
+			outShape, shapeErr = Conv2DShape(tc.inShape, tc.wShape, tc.cfg)
+			inCount            = tc.inShape[0] * tc.inShape[1] * tc.inShape[2] * tc.inShape[3]
+			wCount             = tc.wShape[0] * tc.wShape[1] * tc.wShape[2] * tc.wShape[3]
+			inData             = attentionValues(inCount, 901, 1)
+			wData              = attentionValues(wCount, 907, 2)
+			bData              = attentionValues(tc.wShape[0], 911, 3)
+		)
+		requireError(b, shapeErr, nil)
+
+		for _, dt := range []DType{Float32, Float16} {
+			b.Run(fmt.Sprintf("%s/%s", tc.name, dt), func(b *testing.B) {
+				var (
+					dev  = requireMetalDevice(b)
+					ctx  = context.Background()
+					inT  = requireTensorWithDType(b, dev, dt, tc.inShape...)
+					wT   = requireTensorWithDType(b, dev, dt, tc.wShape...)
+					bT   = requireTensorWithDType(b, dev, dt, tc.wShape[0])
+					outT = requireTensorWithDType(b, dev, dt, outShape...)
+				)
+				defer inT.Close()
+				defer wT.Close()
+				defer bT.Close()
+				defer outT.Close()
+				if dt == Float32 {
+					requireError(b, inT.Upload(inData), nil)
+					requireError(b, wT.Upload(wData), nil)
+					requireError(b, bT.Upload(bData), nil)
+				} else {
+					requireError(b, inT.UploadFloat32As(inData), nil)
+					requireError(b, wT.UploadFloat32As(wData), nil)
+					requireError(b, bT.UploadFloat32As(bData), nil)
+				}
+
+				runBatch := func() (elapsed time.Duration) {
+					var (
+						start      = time.Now()
+						scope, err = dev.NewScope()
+					)
+					requireError(b, err, nil)
+					defer scope.Close()
+					for range reps {
+						requireError(b, scope.Conv2D(inT, wT, bT, outT, tc.cfg), nil)
+					}
+					requireError(b, scope.Submit(ctx), nil)
+					requireError(b, scope.Wait(ctx), nil)
+					requireError(b, scope.Close(), nil)
+					return time.Since(start)
+				}
+				for range 3 {
+					runBatch()
+				}
+				var total time.Duration
+				b.ResetTimer()
+				for b.Loop() {
+					total += runBatch()
+				}
+				b.StopTimer()
+				var usPerConv = float64(total.Nanoseconds()) / float64(b.N*reps) / 1e3
+				b.ReportMetric(usPerConv, "us/conv")
+			})
+		}
+	}
+}
