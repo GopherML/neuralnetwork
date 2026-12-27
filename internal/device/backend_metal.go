@@ -473,6 +473,43 @@ func (m *metalBackend) encodeElementwiseFloat16(scope, left, right, result any, 
 	return nil
 }
 
+func (m *metalBackend) encodeTensorSwiGLUSplit(scope, packedGateUp, result any, rows, hiddenDim uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		packedHandle C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		flag         C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if packedHandle, err = m.bufferHandle(packedGateUp); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if isFloat16 {
+		flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_swiglu_split(
+		scopeHandle,
+		packedHandle,
+		resultHandle,
+		C.uint32_t(rows),
+		C.uint32_t(hiddenDim),
+		flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor SwiGLU split")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorCast(scope, input, result any, count, srcDType, dstDType uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -1930,6 +1967,51 @@ func (m *metalBackend) encodeKVAppendFloat16(scope, keys, values, target any, pl
 		C.uint32_t(plane), C.uint32_t(prefix))
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal FP16 KV append")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeQKVRoPEAppendKV(scope, packedQKV, cosine, sine, qDest, kvCache any, spec QKVRoPEAppendKVSpec) (err error) {
+	var scopeHandle C.NNMetalScope
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	var handles [5]C.NNMetalBuffer
+	for index, buffer := range [5]any{packedQKV, cosine, sine, qDest, kvCache} {
+		if handles[index], err = m.bufferHandle(buffer); err != nil {
+			return err
+		}
+	}
+	var (
+		params = C.NNMetalQKVRoPEAppendKVParams{
+			rows:        C.uint32_t(spec.Rows),
+			qHeads:      C.uint32_t(spec.QHeads),
+			kvHeads:     C.uint32_t(spec.KVHeads),
+			halfHead:    C.uint32_t(spec.HeadWidth / 2),
+			position:    C.uint32_t(spec.Position),
+			tableOffset: C.uint32_t(spec.TableOffset),
+			planePairs:  C.uint32_t(spec.Plane / 2),
+		}
+		cacheF16 C.uint32_t
+	)
+	if spec.CacheFloat16 {
+		cacheF16 = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var status = C.nn_metal_scope_encode_qkv_rope_append_kv(
+		scopeHandle,
+		handles[0],
+		handles[1],
+		handles[2],
+		handles[3],
+		handles[4],
+		params,
+		cacheF16,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal QKV RoPE append KV")
 	}
 	return nil
 }

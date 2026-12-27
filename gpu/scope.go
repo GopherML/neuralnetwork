@@ -982,6 +982,55 @@ func (s *Scope) SwiGLU(gate, up, destination *Tensor) (err error) {
 	return s.elementwise("swiglu", device.ElementwiseSwiGLU, destination, gate, up)
 }
 
+// SwiGLUSplit computes SiLU(gate) * up directly from a packed [..., 2*hiddenDim]
+// tensor into a disjoint [..., hiddenDim] destination tensor in one vectorized
+// dispatch for matching Float32 or Float16 tensors of rank >= 2.
+func (s *Scope) SwiGLUSplit(packedGateUp, destination *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if packedGateUp == nil || packedGateUp.state == nil || destination == nil || destination.state == nil {
+		return state.reject("SwiGLU split", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = packedGateUp.state.storage
+		dstStorage = destination.state.storage
+		srcShape   = packedGateUp.state.shape
+		dstShape   = destination.state.shape
+		rank       = len(srcShape)
+	)
+	if (srcStorage.dtype != Float32 && srcStorage.dtype != Float16) || dstStorage.dtype != srcStorage.dtype {
+		return state.reject("SwiGLU split", fmt.Errorf("%w: SwiGLU split requires matching float32 or float16 tensors", ErrInvalid))
+	}
+	if rank < 2 || len(dstShape) != rank {
+		return state.reject("SwiGLU split", fmt.Errorf("%w: SwiGLU split requires matching tensors of rank >= 2", ErrInvalid))
+	}
+	for d := range rank - 1 {
+		if srcShape[d] != dstShape[d] {
+			return state.reject("SwiGLU split", fmt.Errorf("%w: leading shape mismatch along axis %d", ErrInvalid, d))
+		}
+	}
+	var hiddenDim = dstShape[rank-1]
+	if srcShape[rank-1] != 2*hiddenDim {
+		return state.reject("SwiGLU split", fmt.Errorf("%w: packed last dimension %d must equal 2 * destination last dimension %d", ErrInvalid, srcShape[rank-1], hiddenDim))
+	}
+	if srcStorage.count > math.MaxUint32 {
+		return state.reject("SwiGLU split", fmt.Errorf("%w: tensor element count exceeds the Metal SwiGLU split index range", ErrInvalid))
+	}
+	if err = state.acquire(destination, packedGateUp); err != nil {
+		return state.reject("SwiGLU split", err)
+	}
+	var rows = dstStorage.count / uint64(hiddenDim)
+	if err = state.commands.encodeSwiGLUSplit(srcStorage.buffer, dstStorage.buffer, uint32(rows), uint32(hiddenDim), srcStorage.dtype); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode SwiGLU split: %w", err)
+	}
+	return nil
+}
+
 // ReLU records max(input, 0) while propagating NaN for matching Float32 or
 // Float16 tensors (evaluated in FP32 and converted to Float16 on store). It
 // uses the shape and ownership rules of SiLU.
@@ -2913,6 +2962,130 @@ func (s *Scope) AppendKV(cache *KVCache, keys, values *Tensor, position int64) (
 	return &KVAppend{state: appendState}, nil
 }
 
+// QKVRoPEAppendKV splits a packed FP32 [rows, (qHeads+2*kvHeads)*headWidth]
+// projection into Q, K, and V, applies interleaved rotary pair rotation
+// (matching RotatePairs) to Q and K, writes rotated Q to qDestination
+// ([rows, qHeads*headWidth] or [rows, qHeads, headWidth]), and writes rotated K
+// and raw V directly into the uncommitted tail of cache (Float32 or Float16) at
+// position..position+rows-1. The returned KVAppend follows AppendKV publication
+// semantics.
+func (s *Scope) QKVRoPEAppendKV(
+	packedQKV, cosine, sine, qDestination *Tensor,
+	cache *KVCache,
+	qHeads, kvHeads, headWidth, position, tableStart int64,
+) (update *KVAppend, err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return nil, err
+	}
+	defer state.mutex.Unlock()
+
+	var (
+		appendState *kvAppendState
+		kvSlot      *Tensor
+		spec        device.QKVRoPEAppendKVSpec
+	)
+	if appendState, kvSlot, spec, err = state.reserveQKVRoPEAppend(
+		packedQKV, cosine, sine, qDestination, cache,
+		qHeads, kvHeads, headWidth, position, tableStart,
+	); err != nil {
+		return nil, state.reject("QKV RoPE append KV", err)
+	}
+	if err = state.commands.encodeQKVRoPEAppendKV(
+		packedQKV.state.storage.buffer,
+		cosine.state.storage.buffer,
+		sine.state.storage.buffer,
+		qDestination.state.storage.buffer,
+		kvSlot.state.storage.buffer,
+		spec,
+	); err != nil {
+		state.status = scopePoisoned
+		return nil, fmt.Errorf("gpu: encode QKV RoPE append KV: %w", err)
+	}
+	return &KVAppend{state: appendState}, nil
+}
+
+func (s *scopeState) reserveQKVRoPEAppend(
+	packedQKV, cosine, sine, qDestination *Tensor,
+	cache *KVCache,
+	qHeads, kvHeads, headWidth, position, tableStart int64,
+) (update *kvAppendState, kvSlot *Tensor, spec device.QKVRoPEAppendKVSpec, err error) {
+	var cacheState *kvCacheState
+	if cacheState, err = s.cacheState(cache); err != nil {
+		return nil, nil, spec, err
+	}
+	if qHeads <= 0 || kvHeads <= 0 || headWidth <= 0 || headWidth%2 != 0 ||
+		kvHeads != cacheState.heads || headWidth != cacheState.width ||
+		kvHeads > (math.MaxInt64-qHeads)/2 {
+		return nil, nil, spec, fmt.Errorf("%w: invalid QKV head configuration or cache dimensions", ErrInvalid)
+	}
+	var totalHeads = qHeads + 2*kvHeads
+	if totalHeads > math.MaxInt64/headWidth {
+		return nil, nil, spec, fmt.Errorf("%w: QKV row width overflows", ErrInvalid)
+	}
+	var totalWidth = totalHeads * headWidth
+	if packedQKV == nil || packedQKV.state == nil || len(packedQKV.state.shape) != 2 ||
+		packedQKV.state.shape[1] != totalWidth || packedQKV.state.storage.count > math.MaxUint32 {
+		return nil, nil, spec, fmt.Errorf("%w: invalid packed QKV shape", ErrInvalid)
+	}
+	var (
+		rows             = packedQKV.state.shape[0]
+		qRows, qDstHeads = headRows(qDestination, headWidth)
+	)
+	if qRows != rows || qDstHeads != qHeads {
+		return nil, nil, spec, fmt.Errorf("%w: invalid Q destination shape", ErrInvalid)
+	}
+	if cosine == nil || cosine.state == nil || len(cosine.state.shape) != 2 ||
+		cosine.state.storage.count > math.MaxUint32 || cosine.state.shape[1] != headWidth/2 ||
+		!hasShape(sine, cosine.state.shape...) {
+		return nil, nil, spec, fmt.Errorf("%w: invalid cosine or sine table shape", ErrInvalid)
+	}
+	if err = requireFloat32("QKV RoPE append KV", packedQKV, cosine, sine, qDestination); err != nil {
+		return nil, nil, spec, err
+	}
+	var tableRows = cosine.state.shape[0]
+	if tableStart < 0 || position < tableStart || tableStart > math.MaxInt64-(tableRows-1) {
+		return nil, nil, spec, fmt.Errorf("%w: invalid absolute coefficient positions", ErrInvalid)
+	}
+	var offset = position - tableStart
+	if offset > tableRows || rows > tableRows-offset {
+		return nil, nil, spec, fmt.Errorf("%w: input positions are outside the coefficient table", ErrInvalid)
+	}
+	if position < 0 || position > cacheState.capacity || rows > cacheState.capacity-position {
+		return nil, nil, spec, fmt.Errorf("%w: invalid append shape or cache bounds", ErrInvalid)
+	}
+
+	s.device.mutex.Lock()
+	defer s.device.mutex.Unlock()
+	if cacheState.closed {
+		return nil, nil, spec, ErrClosed
+	}
+	if cacheState.pending != nil {
+		return nil, nil, spec, ErrBusy
+	}
+	if position != cacheState.length {
+		return nil, nil, spec, fmt.Errorf("%w: append position must equal committed KV length", ErrInvalid)
+	}
+	kvSlot = cacheState.slot
+	if err = s.acquireMultiWriteLocked([]*Tensor{qDestination, kvSlot}, packedQKV, cosine, sine); err != nil {
+		return nil, nil, spec, err
+	}
+	update = &kvAppendState{cache: cacheState, scope: s, length: position + rows}
+	cacheState.pending = update
+	s.kvAppends = append(s.kvAppends, update)
+	spec = device.QKVRoPEAppendKVSpec{
+		Rows:         uint32(rows),
+		QHeads:       uint32(qHeads),
+		KVHeads:      uint32(kvHeads),
+		HeadWidth:    uint32(headWidth),
+		Position:     uint32(position),
+		TableOffset:  uint32(offset),
+		Plane:        uint32(cacheState.capacity * cacheState.heads * cacheState.width),
+		CacheFloat16: cacheState.dtype == Float16,
+	}
+	return update, kvSlot, spec, nil
+}
+
 func (s *scopeState) reserveAppend(cache *KVCache, keys, values *Tensor, position int64) (update *kvAppendState, dest *Tensor, err error) {
 	var state *kvCacheState
 	if state, err = s.cacheState(cache); err != nil {
@@ -3262,6 +3435,46 @@ func (s *scopeState) acquireLocked(destination *Tensor, sources ...*Tensor) (err
 	}
 	targetStorage.writer = s
 	s.leases[targetStorage] = writeAccess
+	for _, source := range sources {
+		var sourceStorage = source.state.storage
+		if s.leases[sourceStorage] == 0 {
+			sourceStorage.readers++
+			s.leases[sourceStorage] = readAccess
+		}
+	}
+	return nil
+}
+
+func (s *scopeState) acquireMultiWriteLocked(destinations []*Tensor, sources ...*Tensor) (err error) {
+	for i, destination := range destinations {
+		var target = destination.state
+		if err = s.validateAccess(target, writeAccess); err != nil {
+			return err
+		}
+		for j := i + 1; j < len(destinations); j++ {
+			if destinations[j].state.storage == target.storage {
+				return fmt.Errorf("%w: destinations alias each other", ErrInvalid)
+			}
+		}
+		for _, source := range sources {
+			if source.state.storage == target.storage {
+				return fmt.Errorf("%w: destination aliases a source", ErrInvalid)
+			}
+		}
+	}
+	for _, source := range sources {
+		if err = s.validateAccess(source.state, readAccess); err != nil {
+			return err
+		}
+	}
+	for _, destination := range destinations {
+		var targetStorage = destination.state.storage
+		if s.leases[targetStorage] == readAccess {
+			targetStorage.readers--
+		}
+		targetStorage.writer = s
+		s.leases[targetStorage] = writeAccess
+	}
 	for _, source := range sources {
 		var sourceStorage = source.state.storage
 		if s.leases[sourceStorage] == 0 {

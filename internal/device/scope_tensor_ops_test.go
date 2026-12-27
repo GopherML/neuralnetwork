@@ -86,6 +86,11 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 	if err = plainScope.EncodeKVAppendFloat16(plainBuf, plainBuf, plainByte, 4, 0); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("EncodeKVAppendFloat16 without attentionBackend = %v, want ErrUnavailable", err)
 	}
+	if err = plainScope.EncodeQKVRoPEAppendKV(plainBuf, plainBuf, plainBuf, plainDst, plainByte, QKVRoPEAppendKVSpec{
+		Rows: 1, QHeads: 1, KVHeads: 1, HeadWidth: 2, Plane: 2,
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("EncodeQKVRoPEAppendKV without attentionBackend = %v, want ErrUnavailable", err)
+	}
 	if err = plainScope.EncodeAttentionMath(TensorRMSNorm, plainBuf, plainBuf, plainDst, nil, [6]uint32{4}, 1); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("EncodeAttentionMath without attentionBackend = %v, want ErrUnavailable", err)
 	}
@@ -579,6 +584,18 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 		}},
 		{"kv", func(sc *Scope) error { return sc.EncodeKVAppend(f4, f4B, f8, 4, 0) }},
 		{"kvF16", func(sc *Scope) error { return sc.EncodeKVAppendFloat16(f4, f4B, b16, 4, 0) }},
+		{"swigluSplit", func(sc *Scope) error { return sc.EncodeTensorSwiGLUSplit(f8, f4, 1, 4, false) }},
+		{"swigluSplitF16", func(sc *Scope) error { return sc.EncodeTensorSwiGLUSplit(b16, b8, 1, 4, true) }},
+		{"qkvRoPEAppendKV", func(sc *Scope) error {
+			return sc.EncodeQKVRoPEAppendKV(f8, f1, f1, f4, f4B, QKVRoPEAppendKVSpec{
+				Rows: 1, QHeads: 2, KVHeads: 1, HeadWidth: 2, Plane: 2,
+			})
+		}},
+		{"qkvRoPEAppendKVF16", func(sc *Scope) error {
+			return sc.EncodeQKVRoPEAppendKV(f8, f1, f1, f4, b8, QKVRoPEAppendKVSpec{
+				Rows: 1, QHeads: 2, KVHeads: 1, HeadWidth: 2, Plane: 2, CacheFloat16: true,
+			})
+		}},
 		{"attn", func(sc *Scope) error {
 			return sc.EncodeAttentionMath(TensorRotatePairs, f4, f4B, f6, f8, [6]uint32{2, 1}, 1)
 		}},

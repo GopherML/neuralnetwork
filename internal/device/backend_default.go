@@ -75,6 +75,10 @@ func (unavailableBackend) encodeElementwiseFloat16(any, any, any, any, uint32, E
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorSwiGLUSplit(any, any, any, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorCast(any, any, any, uint32, uint32, uint32) (err error) {
 	return ErrUnavailable
 }

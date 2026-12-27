@@ -97,6 +97,14 @@ int nn_metal_scope_encode_tensor_elementwise_f16(
 	uint32_t count,
 	uint32_t operation
 );
+int nn_metal_scope_encode_tensor_swiglu_split(
+	NNMetalScope scope,
+	NNMetalBuffer packedGateUp,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t hiddenDim,
+	uint32_t isFloat16
+);
 int nn_metal_scope_encode_tensor_cast(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -533,6 +541,25 @@ int nn_metal_scope_encode_kv_append(
 int nn_metal_scope_encode_kv_append_f16(
 	NNMetalScope scope, NNMetalBuffer keys, NNMetalBuffer values,
 	NNMetalBuffer target, uint32_t plane, uint32_t prefix
+);
+typedef struct {
+	uint32_t rows;
+	uint32_t qHeads;
+	uint32_t kvHeads;
+	uint32_t halfHead;
+	uint32_t position;
+	uint32_t tableOffset;
+	uint32_t planePairs;
+} NNMetalQKVRoPEAppendKVParams;
+int nn_metal_scope_encode_qkv_rope_append_kv(
+	NNMetalScope scope,
+	NNMetalBuffer packedQKV,
+	NNMetalBuffer cosine,
+	NNMetalBuffer sine,
+	NNMetalBuffer qDest,
+	NNMetalBuffer kvCache,
+	NNMetalQKVRoPEAppendKVParams params,
+	uint32_t cacheFloat16
 );
 int nn_metal_scope_encode_attention_math(
 	NNMetalScope scope, uint32_t operation, NNMetalBuffer first, NNMetalBuffer second,

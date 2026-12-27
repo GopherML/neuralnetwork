@@ -18,6 +18,7 @@ type backend interface {
 	encodeFillFloat16(scope, buffer any, value float32, count uint64) (err error)
 	encodeElementwise(scope, left, right, result any, count uint32, operation ElementwiseOperation) (err error)
 	encodeElementwiseFloat16(scope, left, right, result any, count uint32, operation ElementwiseOperation) (err error)
+	encodeTensorSwiGLUSplit(scope, packedGateUp, result any, rows, hiddenDim uint32, isFloat16 bool) (err error)
 	encodeTensorCast(scope, input, result any, count, srcDType, dstDType uint32) (err error)
 	encodeTensorClip(scope, input, result any, minVal, maxVal float32, count uint32) (err error)
 	encodeTensorClipFloat16(scope, input, result any, minVal, maxVal float32, count uint32) (err error)
@@ -89,6 +90,7 @@ type backend interface {
 type attentionBackend interface {
 	encodeKVAppend(scope, keys, values, target any, plane, prefix uint32) (err error)
 	encodeKVAppendFloat16(scope, keys, values, target any, plane, prefix uint32) (err error)
+	encodeQKVRoPEAppendKV(scope, packedQKV, cosine, sine, qDest, kvCache any, spec QKVRoPEAppendKVSpec) (err error)
 	encodeGatherRowsMixed(scope, source, destination any, columns uint64, rows []int64, sourceDType uint32) (err error)
 	encodeAttentionMath(scope any, operation AttentionMathOperation, buffers [4]any, params [6]uint32, threads uint32) (err error)
 }

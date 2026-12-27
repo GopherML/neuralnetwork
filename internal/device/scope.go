@@ -293,6 +293,41 @@ func (s *Scope) EncodeElementwiseFloat16(left, right, result *Buffer, operation 
 	return err
 }
 
+// EncodeTensorSwiGLUSplit computes SiLU(gate) * up from packed [rows, 2*hiddenDim]
+// into a disjoint [rows, hiddenDim] buffer for Float32 or Float16 tensors.
+func (s *Scope) EncodeTensorSwiGLUSplit(packedGateUp, result *Buffer, rows, hiddenDim uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(packedGateUp, "SwiGLU split input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "SwiGLU split destination"); err != nil {
+		return err
+	}
+	if packedGateUp == result || rows == 0 || hiddenDim == 0 {
+		return errors.New("device: invalid SwiGLU split destination or dimensions")
+	}
+	var elemBytes uint64 = 4
+	if isFloat16 {
+		elemBytes = 2
+	}
+	var (
+		dstCount = uint64(rows) * uint64(hiddenDim)
+		srcCount = dstCount * 2
+	)
+	if srcCount > math.MaxUint32 || packedGateUp.bytes != srcCount*elemBytes || result.bytes != dstCount*elemBytes {
+		return errors.New("device: invalid SwiGLU split buffer length or index range")
+	}
+	if err = s.runtime.backend.encodeTensorSwiGLUSplit(s.handle, packedGateUp.handle, result.handle, rows, hiddenDim, isFloat16); err != nil {
+		err = fmt.Errorf("device: encode tensor SwiGLU split: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorCast converts count elements between distinct non-quantized
 // floating-point representations (0 = Float32, 1 = Float16, 2 = BFloat16) into
 // a disjoint destination buffer.
@@ -1832,6 +1867,65 @@ func (s *Scope) EncodeKVAppendFloat16(keys, values, target *Buffer, plane, prefi
 		return errors.New("device: invalid FP16 KV append buffers or range")
 	}
 	if err = backend.encodeKVAppendFloat16(s.handle, keys.handle, values.handle, target.handle, plane, prefix); err != nil {
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeQKVRoPEAppendKV splits packed [rows, (qHeads+2*kvHeads)*headWidth],
+// applies rotary pairs to Q and K, writes rotated Q to qDest, and writes
+// rotated K and raw V directly into the uncommitted tail of kvCache.
+func (s *Scope) EncodeQKVRoPEAppendKV(packedQKV, cosine, sine, qDest, kvCache *Buffer, spec QKVRoPEAppendKVSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+	var backend, available = s.runtime.backend.(attentionBackend)
+	if !available {
+		return ErrUnavailable
+	}
+	for _, buffer := range [5]*Buffer{packedQKV, cosine, sine, qDest, kvCache} {
+		if err = s.validateBuffer(buffer, "QKV RoPE append KV"); err != nil {
+			return err
+		}
+	}
+	if qDest == kvCache ||
+		qDest == packedQKV || qDest == cosine || qDest == sine ||
+		kvCache == packedQKV || kvCache == cosine || kvCache == sine ||
+		spec.Rows == 0 || spec.QHeads == 0 || spec.KVHeads == 0 ||
+		spec.HeadWidth == 0 || spec.HeadWidth%2 != 0 || spec.Plane == 0 || spec.Plane%2 != 0 {
+		return errors.New("device: invalid QKV RoPE append KV buffers or dimensions")
+	}
+	var (
+		totalHeads  = uint64(spec.QHeads) + 2*uint64(spec.KVHeads)
+		packedCount = uint64(spec.Rows) * totalHeads * uint64(spec.HeadWidth)
+		qCount      = uint64(spec.Rows) * uint64(spec.QHeads) * uint64(spec.HeadWidth)
+		halfHead    = uint64(spec.HeadWidth / 2)
+		kvRow       = uint64(spec.KVHeads) * uint64(spec.HeadWidth)
+		kvElemBytes = uint64(4)
+	)
+	if spec.CacheFloat16 {
+		kvElemBytes = 2
+	}
+	if packedCount > math.MaxUint32 ||
+		packedQKV.bytes != packedCount*4 ||
+		qDest.bytes != qCount*4 ||
+		cosine.bytes%4 != 0 || cosine.bytes != sine.bytes ||
+		uint64(spec.Plane)%kvRow != 0 ||
+		kvCache.bytes != 2*uint64(spec.Plane)*kvElemBytes {
+		return errors.New("device: invalid QKV RoPE append KV buffer lengths")
+	}
+	var (
+		cosCount  = cosine.bytes / 4
+		tableRows = cosCount / halfHead
+		capacity  = uint64(spec.Plane) / kvRow
+	)
+	if cosCount > math.MaxUint32 || cosCount%halfHead != 0 ||
+		uint64(spec.TableOffset)+uint64(spec.Rows) > tableRows ||
+		uint64(spec.Position)+uint64(spec.Rows) > capacity {
+		return errors.New("device: QKV RoPE append KV position or table range out of bounds")
+	}
+	if err = backend.encodeQKVRoPEAppendKV(s.handle, packedQKV.handle, cosine.handle, sine.handle, qDest.handle, kvCache.handle, spec); err != nil {
 		s.fail(err)
 	}
 	return err
