@@ -33,6 +33,10 @@ func (b *testAttentionBackend) encodeKVAppendFloat16(any, any, any, any, uint32,
 	return b.encodeErr
 }
 
+func (b *testAttentionBackend) encodeQKVRoPEAppendKV(any, any, any, any, any, any, QKVRoPEAppendKVSpec) (err error) {
+	return b.encodeErr
+}
+
 func (b *testAttentionBackend) encodeAttentionMath(any, AttentionMathOperation, [4]any, [6]uint32, uint32) (err error) {
 	return b.encodeErr
 }

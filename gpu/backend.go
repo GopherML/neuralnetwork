@@ -23,6 +23,7 @@ type commandBuffer interface {
 	encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) (err error)
 	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType) (err error)
 	encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) (err error)
+	encodeSwiGLUSplit(packedGateUp, destination allocation, rows, hiddenDim uint32, dtype DType) (err error)
 	encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error)
 	encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error)
 	encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) (err error)
@@ -50,6 +51,7 @@ type commandBuffer interface {
 	encodeBatchedMatMul(left, right, destination allocation, spec device.BatchedMatMulSpec) (err error)
 	encodeSDPA(queries, keys, values, mask, destination allocation, spec device.SDPASpec) (err error)
 	encodeKVAppend(keys, values, target allocation, plane, prefix uint32, cacheDType DType) (err error)
+	encodeQKVRoPEAppendKV(packedQKV, cosine, sine, qDestination, kvCache allocation, spec device.QKVRoPEAppendKVSpec) (err error)
 	encodeAttentionMath(operation device.AttentionMathOperation, first, second, target, extra allocation, params [6]uint32, threads uint32) (err error)
 	Commit() (err error)
 	Wait() (err error)
@@ -126,6 +128,10 @@ func (m metalCommandBuffer) encodeElementwise(left, right, destination allocatio
 		return m.EncodeElementwiseFloat16(left.(*device.Buffer), second, destination.(*device.Buffer), operation)
 	}
 	return m.EncodeElementwise(left.(*device.Buffer), second, destination.(*device.Buffer), operation)
+}
+
+func (m metalCommandBuffer) encodeSwiGLUSplit(packedGateUp, destination allocation, rows, hiddenDim uint32, dtype DType) (err error) {
+	return m.EncodeTensorSwiGLUSplit(packedGateUp.(*device.Buffer), destination.(*device.Buffer), rows, hiddenDim, dtype == Float16)
 }
 
 func (m metalCommandBuffer) encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error) {
@@ -438,6 +444,17 @@ func (m metalCommandBuffer) encodeKVAppend(keys, values, target allocation, plan
 		return m.EncodeKVAppendFloat16(keys.(*device.Buffer), values.(*device.Buffer), target.(*device.Buffer), plane, prefix)
 	}
 	return m.EncodeKVAppend(keys.(*device.Buffer), values.(*device.Buffer), target.(*device.Buffer), plane, prefix)
+}
+
+func (m metalCommandBuffer) encodeQKVRoPEAppendKV(packedQKV, cosine, sine, qDestination, kvCache allocation, spec device.QKVRoPEAppendKVSpec) (err error) {
+	return m.EncodeQKVRoPEAppendKV(
+		packedQKV.(*device.Buffer),
+		cosine.(*device.Buffer),
+		sine.(*device.Buffer),
+		qDestination.(*device.Buffer),
+		kvCache.(*device.Buffer),
+		spec,
+	)
 }
 
 func (m metalCommandBuffer) encodeAttentionMath(operation device.AttentionMathOperation, first, second, target, extra allocation, params [6]uint32, threads uint32) (err error) {

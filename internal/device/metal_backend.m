@@ -131,6 +131,10 @@ typedef enum {
 	NNMetalTensorSigmoidF16Vec4,
 	NNMetalTensorTanhF16Vec4,
 	NNMetalTensorGELUTanhF16Vec4,
+	NNMetalTensorSwiGLUSplit,
+	NNMetalTensorSwiGLUSplitVec4,
+	NNMetalTensorSwiGLUSplitF16,
+	NNMetalTensorSwiGLUSplitF16Vec4,
 	NNMetalTensorElementwiseCount,
 } NNMetalTensorElementwiseOperation;
 
@@ -731,6 +735,8 @@ typedef enum {
 	NNMetalTensorCausalAttentionFloat16TiledD64,
 	NNMetalTensorCausalAttentionTiledD128,
 	NNMetalTensorCausalAttentionFloat16TiledD128,
+	NNMetalTensorQKVRoPEAppendKVFloat32,
+	NNMetalTensorQKVRoPEAppendKVFloat16,
 	NNMetalAttentionMathCount,
 } NNMetalAttentionMathOperation;
 
@@ -1031,6 +1037,10 @@ static void nn_metal_initialize_tensor_elementwise(void) {
 			[NNMetalTensorSigmoidF16Vec4] = @"nn_tensor_sigmoid_f16_vec4",
 			[NNMetalTensorTanhF16Vec4] = @"nn_tensor_tanh_f16_vec4",
 			[NNMetalTensorGELUTanhF16Vec4] = @"nn_tensor_gelu_tanh_f16_vec4",
+			[NNMetalTensorSwiGLUSplit] = @"nn_tensor_swiglu_split",
+			[NNMetalTensorSwiGLUSplitVec4] = @"nn_tensor_swiglu_split_vec4",
+			[NNMetalTensorSwiGLUSplitF16] = @"nn_tensor_swiglu_split_f16",
+			[NNMetalTensorSwiGLUSplitF16Vec4] = @"nn_tensor_swiglu_split_f16_vec4",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorElementwiseCount; i++) {
 			nnMetalTensorElementwisePipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1727,6 +1737,8 @@ static void nn_metal_initialize_attention_math(void) {
 			[NNMetalTensorCausalAttentionFloat16TiledD64] = @"nn_tensor_causal_attention_f16_tiled_d64",
 			[NNMetalTensorCausalAttentionTiledD128] = @"nn_tensor_causal_attention_tiled_d128",
 			[NNMetalTensorCausalAttentionFloat16TiledD128] = @"nn_tensor_causal_attention_f16_tiled_d128",
+			[NNMetalTensorQKVRoPEAppendKVFloat32] = @"nn_tensor_qkv_rope_append_kv_f32",
+			[NNMetalTensorQKVRoPEAppendKVFloat16] = @"nn_tensor_qkv_rope_append_kv_f16",
 		};
 		for (NSUInteger i = 0; i < NNMetalAttentionMathCount; i++) {
 			nnMetalAttentionMathPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -2906,6 +2918,71 @@ int nn_metal_scope_encode_tensor_elementwise_f16(
 	return NNMetalStatusSuccess;
 }
 
+int nn_metal_scope_encode_tensor_swiglu_split(
+	NNMetalScope scope,
+	NNMetalBuffer packedGateUp,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t hiddenDim,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *packedRecord = nn_metal_buffer_record(packedGateUp);
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+
+	if (scopeRecord == NULL || packedRecord == NULL || resultRecord == NULL ||
+		scopeRecord->committed || packedRecord == resultRecord ||
+		rows == 0 || hiddenDim == 0 || isFloat16 > 1u) {
+		nn_metal_set_error("metal: encode tensor swiglu split: invalid state, alias or dimensions");
+		return NNMetalStatusError;
+	}
+	uint64_t elemBytes = isFloat16 ? sizeof(uint16_t) : sizeof(float);
+	uint64_t dstCount = (uint64_t)rows * (uint64_t)hiddenDim;
+	uint64_t srcCount = dstCount * 2ULL;
+	if (srcCount > UINT32_MAX ||
+		packedRecord->bytes != srcCount * elemBytes ||
+		resultRecord->bytes != dstCount * elemBytes) {
+		nn_metal_set_error("metal: encode tensor swiglu split: buffer length or index range mismatch");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalTensorElementwiseOnce, nn_metal_initialize_tensor_elementwise);
+	int useVec4 = ((hiddenDim & 3u) == 0u);
+	NNMetalTensorElementwiseOperation pipelineIdx;
+	if (isFloat16) {
+		pipelineIdx = useVec4 ? NNMetalTensorSwiGLUSplitF16Vec4 : NNMetalTensorSwiGLUSplitF16;
+	} else {
+		pipelineIdx = useVec4 ? NNMetalTensorSwiGLUSplitVec4 : NNMetalTensorSwiGLUSplit;
+	}
+	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[pipelineIdx];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorElementwiseError);
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor swiglu split");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		uint32_t gridX = (hiddenDim + 3u) / 4u;
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:packedRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&rows length:sizeof(rows) atIndex:2];
+		[encoder setBytes:&hiddenDim length:sizeof(hiddenDim) atIndex:3];
+		MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
+		NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		NSUInteger tgX = MIN((NSUInteger)gridX, MIN(maxTG, limits.width));
+		NSUInteger tgY = MIN((NSUInteger)rows, MIN(maxTG / tgX, limits.height));
+		[encoder dispatchThreads:MTLSizeMake(gridX, rows, 1)
+			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, packedRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
 int nn_metal_scope_encode_tensor_cast(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -3618,8 +3695,15 @@ int nn_metal_scope_encode_tensor_resize_nearest_2d_f16(
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
-		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
+		uint32_t gridX = (outW + 3u) / 4u;
+		NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		NSUInteger targetX = (outH > 1u) ? (NSUInteger)32 : maxTG;
+		NSUInteger tgX = MIN((NSUInteger)gridX, MIN(targetX, MIN(maxTG, limits.width)));
+		NSUInteger tgY = MIN((NSUInteger)outH, MIN(maxTG / tgX, limits.height));
+		NSUInteger tgZ = MIN((NSUInteger)outer, MIN(maxTG / (tgX * tgY), limits.depth));
+		[encoder dispatchThreads:MTLSizeMake(gridX, outH, outer)
+			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
@@ -4973,12 +5057,13 @@ int nn_metal_scope_encode_tensor_pool2d_f16(
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
 
 		MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
+		uint32_t gridX = average ? params.outW : ((params.outW + 3u) / 4u);
 		NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		NSUInteger targetX = (params.outH > 1u) ? (NSUInteger)16 : maxTG;
-		NSUInteger tgX = MIN((NSUInteger)params.outW, MIN(targetX, MIN(maxTG, limits.width)));
+		NSUInteger targetX = (params.outH > 1u) ? (NSUInteger)32 : maxTG;
+		NSUInteger tgX = MIN((NSUInteger)gridX, MIN(targetX, MIN(maxTG, limits.width)));
 		NSUInteger tgY = MIN((NSUInteger)params.outH, MIN(maxTG / tgX, limits.height));
 		NSUInteger tgZ = MIN((NSUInteger)params.channelsTotal, MIN(maxTG / (tgX * tgY), limits.depth));
-		[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, params.channelsTotal)
+		[encoder dispatchThreads:MTLSizeMake(gridX, params.outH, params.channelsTotal)
 			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
@@ -6039,6 +6124,102 @@ int nn_metal_scope_encode_kv_append_f16(
 		nn_metal_scope_retain_buffer(scopeRecord, keyRows);
 		nn_metal_scope_retain_buffer(scopeRecord, valueRows);
 		nn_metal_scope_retain_buffer(scopeRecord, result);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_qkv_rope_append_kv(
+	NNMetalScope scope,
+	NNMetalBuffer packedQKV,
+	NNMetalBuffer cosine,
+	NNMetalBuffer sine,
+	NNMetalBuffer qDest,
+	NNMetalBuffer kvCache,
+	NNMetalQKVRoPEAppendKVParams params,
+	uint32_t cacheFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *packedRecord = nn_metal_buffer_record(packedQKV);
+	NNMetalBufferRecord *cosRecord = nn_metal_buffer_record(cosine);
+	NNMetalBufferRecord *sinRecord = nn_metal_buffer_record(sine);
+	NNMetalBufferRecord *qDestRecord = nn_metal_buffer_record(qDest);
+	NNMetalBufferRecord *kvCacheRecord = nn_metal_buffer_record(kvCache);
+
+	if (scopeRecord == NULL || packedRecord == NULL || cosRecord == NULL || sinRecord == NULL ||
+		qDestRecord == NULL || kvCacheRecord == NULL ||
+		scopeRecord->committed || cacheFloat16 > 1u ||
+		qDestRecord == kvCacheRecord ||
+		qDestRecord == packedRecord || qDestRecord == cosRecord || qDestRecord == sinRecord ||
+		kvCacheRecord == packedRecord || kvCacheRecord == cosRecord || kvCacheRecord == sinRecord ||
+		params.rows == 0 || params.qHeads == 0 || params.kvHeads == 0 ||
+		params.halfHead == 0 || params.planePairs == 0) {
+		nn_metal_set_error("metal: encode QKV RoPE append KV: invalid state, alias or dimensions");
+		return NNMetalStatusError;
+	}
+
+	uint64_t headWidth = (uint64_t)params.halfHead * 2ULL;
+	uint64_t totalHeads = (uint64_t)params.qHeads + 2ULL * (uint64_t)params.kvHeads;
+	uint64_t packedCount = (uint64_t)params.rows * totalHeads * headWidth;
+	uint64_t qCount = (uint64_t)params.rows * (uint64_t)params.qHeads * headWidth;
+	uint64_t kvElemBytes = cacheFloat16 ? sizeof(uint16_t) : sizeof(float);
+	uint64_t kvRowPairs = (uint64_t)params.kvHeads * (uint64_t)params.halfHead;
+	uint64_t kvPlanePairs = (uint64_t)params.planePairs;
+	if (packedCount > UINT32_MAX ||
+		packedRecord->bytes != packedCount * sizeof(float) ||
+		qDestRecord->bytes != qCount * sizeof(float) ||
+		cosRecord->bytes % sizeof(float) != 0 ||
+		cosRecord->bytes != sinRecord->bytes ||
+		kvPlanePairs % kvRowPairs != 0 ||
+		kvCacheRecord->bytes != 4ULL * kvPlanePairs * kvElemBytes) {
+		nn_metal_set_error("metal: encode QKV RoPE append KV: buffer length mismatch");
+		return NNMetalStatusError;
+	}
+	uint64_t cosCount = cosRecord->bytes / sizeof(float);
+	if (cosCount > UINT32_MAX || cosCount % params.halfHead != 0) {
+		nn_metal_set_error("metal: encode QKV RoPE append KV: invalid rotary table length");
+		return NNMetalStatusError;
+	}
+	uint64_t tableRows = cosCount / params.halfHead;
+	uint64_t capacity = kvPlanePairs / kvRowPairs;
+	if ((uint64_t)params.tableOffset + (uint64_t)params.rows > tableRows ||
+		(uint64_t)params.position + (uint64_t)params.rows > capacity) {
+		nn_metal_set_error("metal: encode QKV RoPE append KV: position or table range out of bounds");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalAttentionMathOnce, nn_metal_initialize_attention_math);
+	id<MTLComputePipelineState> pipeline = nnMetalAttentionMathPipelines[
+		cacheFloat16 ? NNMetalTensorQKVRoPEAppendKVFloat16 : NNMetalTensorQKVRoPEAppendKVFloat32
+	];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalAttentionMathError);
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode QKV RoPE append KV");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:packedRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:cosRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:sinRecord->value offset:0 atIndex:2];
+		[encoder setBuffer:qDestRecord->value offset:0 atIndex:3];
+		[encoder setBuffer:kvCacheRecord->value offset:0 atIndex:4];
+		[encoder setBytes:&params length:sizeof(params) atIndex:5];
+		MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
+		NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		NSUInteger tgX = MIN((NSUInteger)params.halfHead, MIN(maxTG, limits.width));
+		NSUInteger tgY = MIN((NSUInteger)totalHeads, MIN(maxTG / tgX, limits.height));
+		NSUInteger tgZ = MIN((NSUInteger)params.rows, MIN(maxTG / (tgX * tgY), limits.depth));
+		[encoder dispatchThreads:MTLSizeMake(params.halfHead, totalHeads, params.rows)
+			threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
+		nn_metal_scope_retain_buffer(scopeRecord, packedRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, cosRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, sinRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, qDestRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, kvCacheRecord);
 	}
 	return NNMetalStatusSuccess;
 }

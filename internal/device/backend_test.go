@@ -702,6 +702,10 @@ func (b *testBackend) encodeTensorScale(_, _, _ any, _ float32, _ uint32) (err e
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorSwiGLUSplit(_, _, _ any, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorScaleFloat16(_, _, _ any, _ float32, _ uint32) (err error) {
 	return b.encodeErr
 }

@@ -1,6 +1,7 @@
 package gpu
 
 import (
+	"math"
 	"slices"
 	"sync/atomic"
 
@@ -18,6 +19,8 @@ type fakeBackend struct {
 	downloads           atomic.Int32
 	matmuls             atomic.Int32
 	elementwise         atomic.Int32
+	swigluSplits        atomic.Int32
+	qkvRoPEAppends      atomic.Int32
 	casts               atomic.Int32
 	clips               atomic.Int32
 	leakyReLUs          atomic.Int32
@@ -230,6 +233,65 @@ func (c *fakeCommandBuffer) encodeElementwise(_, _, _ allocation, _ device.Eleme
 	return c.encodeErr
 }
 
+func fakeSiLU(x float32) (out float32) {
+	if math.IsNaN(float64(x)) {
+		return x
+	}
+	var e = float32(math.Exp(-math.Abs(float64(x))))
+	if x < 0 {
+		return x * (e / (1 + e))
+	}
+	return x * (1 / (1 + e))
+}
+
+func (c *fakeCommandBuffer) encodeSwiGLUSplit(packedGateUp, destination allocation, rows, hiddenDim uint32, dtype DType) (err error) {
+	c.backend.swigluSplits.Add(1)
+	var (
+		src = packedGateUp.(*fakeAllocation)
+		dst = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		var (
+			rCount = int(rows)
+			hDim   = int(hiddenDim)
+		)
+		if dtype == Float16 {
+			if len(src.bits16) == 0 || len(dst.bits16) == 0 {
+				return
+			}
+			for r := range rCount {
+				var (
+					gateBase = r * 2 * hDim
+					upBase   = gateBase + hDim
+					dstBase  = r * hDim
+				)
+				for col := range hDim {
+					var (
+						g = Float16ToFloat32(src.bits16[gateBase+col])
+						u = Float16ToFloat32(src.bits16[upBase+col])
+					)
+					dst.bits16[dstBase+col] = Float32ToFloat16(fakeSiLU(g) * u)
+				}
+			}
+			return
+		}
+		if len(src.values) == 0 || len(dst.values) == 0 {
+			return
+		}
+		for r := range rCount {
+			var (
+				gateBase = r * 2 * hDim
+				upBase   = gateBase + hDim
+				dstBase  = r * hDim
+			)
+			for col := range hDim {
+				dst.values[dstBase+col] = fakeSiLU(src.values[gateBase+col]) * src.values[upBase+col]
+			}
+		}
+	})
+	return c.encodeErr
+}
+
 func (c *fakeCommandBuffer) encodeCast(_, _ allocation, _ uint32, _, _ DType) (err error) {
 	c.backend.casts.Add(1)
 	return c.encodeErr
@@ -411,6 +473,93 @@ func (c *fakeCommandBuffer) encodeKVAppend(keys, values, target allocation, plan
 		}
 		copy(output.values[prefix:plane], keyRows.values)
 		copy(output.values[plane+prefix:], valueRows.values)
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeQKVRoPEAppendKV(packedQKV, cosine, sine, qDestination, kvCache allocation, spec device.QKVRoPEAppendKVSpec) (err error) {
+	c.backend.qkvRoPEAppends.Add(1)
+	var (
+		src    = packedQKV.(*fakeAllocation)
+		cosTab = cosine.(*fakeAllocation)
+		sinTab = sine.(*fakeAllocation)
+		qOut   = qDestination.(*fakeAllocation)
+		kvOut  = kvCache.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		if len(src.values) == 0 || len(cosTab.values) == 0 || len(sinTab.values) == 0 || len(qOut.values) == 0 {
+			return
+		}
+		var (
+			rows        = int(spec.Rows)
+			qHeads      = int(spec.QHeads)
+			kvHeads     = int(spec.KVHeads)
+			headWidth   = int(spec.HeadWidth)
+			halfHead    = headWidth / 2
+			totalWidth  = (qHeads + 2*kvHeads) * headWidth
+			qWidth      = qHeads * headWidth
+			kvWidth     = kvHeads * headWidth
+			position    = int(spec.Position)
+			tableOffset = int(spec.TableOffset)
+			plane       = int(spec.Plane)
+		)
+		for r := range rows {
+			var (
+				srcRow  = r * totalWidth
+				coefRow = (tableOffset + r) * halfHead
+				qRow    = r * qWidth
+				kvRow   = (position + r) * kvWidth
+			)
+			for h := range qHeads {
+				var (
+					srcH = srcRow + h*headWidth
+					dstH = qRow + h*headWidth
+				)
+				for p := range halfHead {
+					var (
+						x0 = src.values[srcH+2*p]
+						x1 = src.values[srcH+2*p+1]
+						co = cosTab.values[coefRow+p]
+						si = sinTab.values[coefRow+p]
+					)
+					qOut.values[dstH+2*p] = x0*co - x1*si
+					qOut.values[dstH+2*p+1] = x1*co + x0*si
+				}
+			}
+			for h := range kvHeads {
+				var (
+					kSrc = srcRow + qWidth + h*headWidth
+					vSrc = srcRow + qWidth + kvWidth + h*headWidth
+					kDst = kvRow + h*headWidth
+					vDst = plane + kvRow + h*headWidth
+				)
+				for p := range halfHead {
+					var (
+						x0 = src.values[kSrc+2*p]
+						x1 = src.values[kSrc+2*p+1]
+						co = cosTab.values[coefRow+p]
+						si = sinTab.values[coefRow+p]
+						k0 = x0*co - x1*si
+						k1 = x1*co + x0*si
+						v0 = src.values[vSrc+2*p]
+						v1 = src.values[vSrc+2*p+1]
+					)
+					if spec.CacheFloat16 {
+						if len(kvOut.bits16) > 0 {
+							kvOut.bits16[kDst+2*p] = Float32ToFloat16(k0)
+							kvOut.bits16[kDst+2*p+1] = Float32ToFloat16(k1)
+							kvOut.bits16[vDst+2*p] = Float32ToFloat16(v0)
+							kvOut.bits16[vDst+2*p+1] = Float32ToFloat16(v1)
+						}
+					} else if len(kvOut.values) > 0 {
+						kvOut.values[kDst+2*p] = k0
+						kvOut.values[kDst+2*p+1] = k1
+						kvOut.values[vDst+2*p] = v0
+						kvOut.values[vDst+2*p+1] = v1
+					}
+				}
+			}
+		}
 	})
 	return c.encodeErr
 }
