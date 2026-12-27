@@ -32,18 +32,41 @@ func Benchmark_CausalAttentionMetal(b *testing.B) {
 	for _, tc := range shapes {
 		for _, dtype := range []DType{Float32, Float16} {
 			b.Run(fmt.Sprintf("%s/%s", tc.name, dtype), func(b *testing.B) {
-				benchmarkCausalAttentionMetal(b, tc.rows, tc.history, tc.position, tc.dispatches, dtype)
+				benchmarkCausalAttentionMetal(b, tc.rows, 32, 8, 64, tc.history, tc.position, tc.dispatches, dtype)
 			})
 		}
 	}
 }
 
-func benchmarkCausalAttentionMetal(b *testing.B, rows, history, position int64, dispatches int, kvDType DType) {
-	const (
-		heads   int64 = 32
-		kvHeads int64 = 8
-		headDim int64 = 64
-	)
+// Benchmark_CausalAttentionPrefillMetal measures GQA prefill latency
+// (nHeads=32, nKVHeads=8) across seqQ=128, 256, 512 and headDim=64, 128 for
+// both Float32 and Float16 KV caches.
+func Benchmark_CausalAttentionPrefillMetal(b *testing.B) {
+	type shape struct {
+		name    string
+		seqQ    int64
+		headDim int64
+	}
+
+	var shapes = []shape{
+		{name: "S128_D64", seqQ: 128, headDim: 64},
+		{name: "S256_D64", seqQ: 256, headDim: 64},
+		{name: "S512_D64", seqQ: 512, headDim: 64},
+		{name: "S128_D128", seqQ: 128, headDim: 128},
+		{name: "S256_D128", seqQ: 256, headDim: 128},
+		{name: "S512_D128", seqQ: 512, headDim: 128},
+	}
+
+	for _, tc := range shapes {
+		for _, dtype := range []DType{Float32, Float16} {
+			b.Run(fmt.Sprintf("%s/%s", tc.name, dtype), func(b *testing.B) {
+				benchmarkCausalAttentionMetal(b, tc.seqQ, 32, 8, tc.headDim, tc.seqQ, 0, 1, dtype)
+			})
+		}
+	}
+}
+
+func benchmarkCausalAttentionMetal(b *testing.B, rows, heads, kvHeads, headDim, history, position int64, dispatches int, kvDType DType) {
 	var (
 		device     = requireMetalDevice(b)
 		ctx        = context.Background()

@@ -980,3 +980,456 @@ func Test_Conv2D_Metal_Float16Activations_ViewAliasAndLeaks(t *testing.T) {
 			initial.LiveBuffers, final.LiveBuffers, initial.LiveScopes, final.LiveScopes)
 	}
 }
+
+func applyConv2DActivationFP64(x float64, act Conv2DActivation) (y float64) {
+	switch act {
+	case Conv2DActivationReLU:
+		if math.IsNaN(x) {
+			return x
+		}
+		if x > 0 {
+			return x
+		}
+		return 0
+	case Conv2DActivationSiLU:
+		if math.IsNaN(x) {
+			return x
+		}
+		var (
+			e   = math.Exp(-math.Abs(x))
+			sig float64
+		)
+		if x < 0 {
+			sig = e / (1.0 + e)
+		} else {
+			sig = 1.0 / (1.0 + e)
+		}
+		return x * sig
+	default:
+		return x
+	}
+}
+
+func Test_Conv2D_Metal_Float16_OptimizedPaths_Parity(t *testing.T) {
+	var (
+		dev = requireMetalDevice(t)
+		ctx = context.Background()
+	)
+	type testcase struct {
+		name      string
+		path      string
+		inShape   []int64
+		wShape    []int64
+		cfg       Conv2DConfig
+		hasBias   bool
+		biasDType DType
+		outDType  DType
+	}
+	var cases = []testcase{
+		// 1x1 BM16xBN32 small C_out & low-occupancy shapes
+		{
+			name:      "1x1_bm16_bn32_c16_silu_f16",
+			path:      "1x1_bm16_bn32",
+			inShape:   []int64{1, 32, 28, 28},
+			wShape:    []int64{16, 32, 1, 1},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "1x1_bm16_bn32_c24_relu_f32out",
+			path:      "1x1_bm16_bn32_out_f32",
+			inShape:   []int64{1, 96, 14, 14},
+			wShape:    []int64{24, 96, 1, 1},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float32,
+		},
+		{
+			name:     "1x1_bm16_bn32_c32_nobias",
+			path:     "1x1_bm16_bn32",
+			inShape:  []int64{1, 64, 14, 14},
+			wShape:   []int64{32, 64, 1, 1},
+			cfg:      Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			outDType: Float16,
+		},
+		{
+			name:      "1x1_bm16_bn32_c64_low_spatial_relu",
+			path:      "1x1_bm16_bn32",
+			inShape:   []int64{1, 128, 14, 14},
+			wShape:    []int64{64, 128, 1, 1},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "1x1_bm16_bn32_odd_dims_silu",
+			path:      "1x1_bm16_bn32",
+			inShape:   []int64{2, 19, 7, 11},
+			wShape:    []int64{23, 19, 1, 1},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float16,
+		},
+		// 1x1 BM32xBN64 path (32 < C_out <= 64 with >= 32 threadgroups)
+		{
+			name:      "1x1_bm32_bn64_c64_silu_f16",
+			path:      "1x1_bm32_bn64",
+			inShape:   []int64{1, 64, 40, 40},
+			wShape:    []int64{64, 64, 1, 1},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "1x1_bm32_bn64_odd_c53_relu_f32out",
+			path:      "1x1_bm32_bn64_out_f32",
+			inShape:   []int64{4, 37, 19, 17},
+			wShape:    []int64{53, 37, 1, 1},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float32,
+		},
+		// 1x1 BM64xBN64 path (C_out > 64)
+		{
+			name:      "1x1_bm64_bn64_c128_silu_f16",
+			path:      "1x1_bm64_bn64",
+			inShape:   []int64{1, 64, 20, 20},
+			wShape:    []int64{128, 64, 1, 1},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		// ImplicitGEMM BN32 path (outChannelsPerGroup <= 32)
+		{
+			name:      "igemm_bn32_3x3_s2_c32_silu_f16",
+			path:      "igemm_bn32",
+			inShape:   []int64{1, 16, 64, 64},
+			wShape:    []int64{32, 16, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{2, 2}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "igemm_bn32_odd_c23_relu_f32out",
+			path:      "igemm_bn32_out_f32",
+			inShape:   []int64{2, 11, 13, 15},
+			wShape:    []int64{23, 11, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float32,
+		},
+		// ImplicitGEMM BM32 path (outChannelsPerGroup > 32 && gemmM <= 1024)
+		{
+			name:      "igemm_bm32_3x3_c48_silu_f16",
+			path:      "igemm_bm32",
+			inShape:   []int64{1, 32, 14, 14},
+			wShape:    []int64{48, 32, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "igemm_bm32_3x3_odd_c41_relu_f32out",
+			path:      "igemm_bm32_out_f32",
+			inShape:   []int64{2, 13, 9, 11},
+			wShape:    []int64{41, 13, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float32,
+		},
+		// ImplicitGEMM BM64xBN64 path (outChannelsPerGroup > 32 && gemmM > 1024)
+		{
+			name:      "igemm_bm64_3x3_c64_silu_f16",
+			path:      "igemm_bm64",
+			inShape:   []int64{1, 64, 40, 40},
+			wShape:    []int64{64, 64, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		// Depthwise 3x3 Stride 1
+		{
+			name:      "dw3x3_s1_p1_96x56x56_relu_f16",
+			path:      "dw3x3_s1",
+			inShape:   []int64{1, 96, 56, 56},
+			wShape:    []int64{96, 1, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 96, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "dw3x3_s1_p1_384x14x14_relu_f32out",
+			path:      "dw3x3_s1_out_f32",
+			inShape:   []int64{1, 384, 14, 14},
+			wShape:    []int64{384, 1, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 384, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float32,
+		},
+		{
+			name:      "dw3x3_s1_p0_odd_silu_f16",
+			path:      "dw3x3_s1",
+			inShape:   []int64{2, 33, 19, 21},
+			wShape:    []int64{33, 1, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{0, 0, 0, 0}, Dilations: [2]int64{1, 1}, Groups: 33, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float16,
+		},
+		{
+			name:     "dw3x3_s1_p1_odd_small_nobias",
+			path:     "dw3x3_s1",
+			inShape:  []int64{3, 17, 7, 5},
+			wShape:   []int64{17, 1, 3, 3},
+			cfg:      Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 17},
+			outDType: Float16,
+		},
+		// Depthwise 3x3 Stride 2 & Asymmetric Stride
+		{
+			name:      "dw3x3_s2_p1_96x56x56_relu_f16",
+			path:      "dw3x3_s2",
+			inShape:   []int64{1, 96, 56, 56},
+			wShape:    []int64{96, 1, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{2, 2}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 96, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "dw3x3_s2_p0_odd_silu_f32out",
+			path:      "dw3x3_s2_out_f32",
+			inShape:   []int64{2, 29, 23, 19},
+			wShape:    []int64{29, 1, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{2, 2}, Pads: [4]int64{0, 0, 0, 0}, Dilations: [2]int64{1, 1}, Groups: 29, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float32,
+			outDType:  Float32,
+		},
+		{
+			name:      "dw3x3_s1x2_asym_pad_relu",
+			path:      "dw3x3_s2",
+			inShape:   []int64{2, 15, 13, 17},
+			wShape:    []int64{15, 1, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{1, 2}, Pads: [4]int64{1, 0, 1, 0}, Dilations: [2]int64{1, 1}, Groups: 15, Activation: Conv2DActivationReLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+		{
+			name:      "dw3x3_s2x1_asym_pad_silu",
+			path:      "dw3x3_s2",
+			inShape:   []int64{2, 15, 17, 13},
+			wShape:    []int64{15, 1, 3, 3},
+			cfg:       Conv2DConfig{Strides: [2]int64{2, 1}, Pads: [4]int64{0, 1, 0, 1}, Dilations: [2]int64{1, 1}, Groups: 15, Activation: Conv2DActivationSiLU},
+			hasBias:   true,
+			biasDType: Float16,
+			outDType:  Float16,
+		},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				outShape, shapeErr = Conv2DShape(tc.inShape, tc.wShape, tc.cfg)
+				inCount            = tc.inShape[0] * tc.inShape[1] * tc.inShape[2] * tc.inShape[3]
+				wCount             = tc.wShape[0] * tc.wShape[1] * tc.wShape[2] * tc.wShape[3]
+				seed               = uint64(2100 + idx*29)
+				inRaw              = attentionValues(inCount, seed, 1)
+				wRaw               = attentionValues(wCount, seed+1, 2)
+				inRef              = roundToDType(inRaw, Float16)
+				wRef               = roundToDType(wRaw, Float16)
+				bRaw               []float32
+				bRef               []float32
+			)
+			requireError(t, shapeErr, nil)
+			if tc.hasBias {
+				bRaw = attentionValues(tc.wShape[0], seed+2, 3)
+				bRef = roundToDType(bRaw, tc.biasDType)
+			}
+			var ref64 = refConv2DFP64(inRef, tc.inShape, wRef, tc.wShape, bRef, tc.cfg)
+			for i := range ref64 {
+				ref64[i] = applyConv2DActivationFP64(ref64[i], tc.cfg.Activation)
+			}
+
+			var (
+				inT  = requireTensorWithDType(t, dev, Float16, tc.inShape...)
+				wT   = requireTensorWithDType(t, dev, Float16, tc.wShape...)
+				outT = requireTensorWithDType(t, dev, tc.outDType, outShape...)
+				bT   *Tensor
+			)
+			defer inT.Close()
+			defer wT.Close()
+			defer outT.Close()
+
+			requireError(t, inT.UploadFloat32As(inRaw), nil)
+			requireError(t, wT.UploadFloat32As(wRaw), nil)
+			if tc.hasBias {
+				bT = requireTensorWithDType(t, dev, tc.biasDType, tc.wShape[0])
+				defer bT.Close()
+				if tc.biasDType == Float32 {
+					requireError(t, bT.Upload(bRaw), nil)
+				} else {
+					requireError(t, bT.UploadFloat32As(bRaw), nil)
+				}
+			}
+
+			var scope, sErr = dev.NewScope()
+			requireError(t, sErr, nil)
+			defer scope.Close()
+			requireError(t, scope.Conv2D(inT, wT, bT, outT, tc.cfg), nil)
+			requireError(t, scope.Submit(ctx), nil)
+			requireError(t, scope.Wait(ctx), nil)
+			requireError(t, scope.Close(), nil)
+
+			var got []float32
+			if tc.outDType == Float32 {
+				got = make([]float32, outT.Bytes()/4)
+				requireError(t, outT.DownloadInto(got), nil)
+			} else {
+				got = downloadFloat16AsFloat32(t, outT)
+			}
+
+			var nanCount int
+			for i, v := range got {
+				if math.IsNaN(float64(v)) {
+					nanCount++
+				}
+				if tc.outDType == Float32 {
+					var (
+						diff = math.Abs(float64(v) - ref64[i])
+						tol  = 5e-5 + 1e-4*math.Abs(ref64[i])
+					)
+					if diff > tol {
+						t.Fatalf("%s[%d]: got=%g want=%g diff=%g tol=%g", tc.name, i, v, ref64[i], diff, tol)
+					}
+				} else {
+					var (
+						wantF16 = Float16ToFloat32(Float32ToFloat16(float32(ref64[i])))
+						ulp     = fp16ULP(wantF16)
+						diff    = math.Abs(float64(v) - float64(wantF16))
+						tol     = ulp + 5e-5
+					)
+					if diff > tol {
+						t.Fatalf("%s[%d]: got=%g wantF16=%g ref64=%g diff=%g tol=%g (ulp=%g)",
+							tc.name, i, v, wantF16, ref64[i], diff, tol, ulp)
+					}
+				}
+			}
+			if nanCount != 0 {
+				t.Fatalf("%s: expected 0 NaNs, got %d", tc.name, nanCount)
+			}
+		})
+	}
+}
+
+func Test_Conv2D_Metal_Float16_DW3x3_SpecialValues(t *testing.T) {
+	var (
+		dev = requireMetalDevice(t)
+		ctx = context.Background()
+	)
+	type specialCase struct {
+		name    string
+		inShape []int64
+		wShape  []int64
+		cfg     Conv2DConfig
+	}
+	var cases = []specialCase{
+		{
+			name:    "dw3x3_s1_p1_inf_weight_on_border_and_nan_input",
+			inShape: []int64{2, 8, 9, 7},
+			wShape:  []int64{8, 1, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 8},
+		},
+		{
+			name:    "dw3x3_s2_p1_inf_weight_on_border_and_nan_input",
+			inShape: []int64{2, 8, 9, 9},
+			wShape:  []int64{8, 1, 3, 3},
+			cfg:     Conv2DConfig{Strides: [2]int64{2, 2}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 8},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				outShape, shapeErr = Conv2DShape(tc.inShape, tc.wShape, tc.cfg)
+				inCount            = tc.inShape[0] * tc.inShape[1] * tc.inShape[2] * tc.inShape[3]
+				wCount             = tc.wShape[0] * tc.wShape[1] * tc.wShape[2] * tc.wShape[3]
+				inData             = make([]float32, inCount)
+				wData              = make([]float32, wCount)
+				inSpatial          = int(tc.inShape[2] * tc.inShape[3])
+			)
+			requireError(t, shapeErr, nil)
+			for i := range inData {
+				inData[i] = 1.0
+			}
+			for i := range wData {
+				wData[i] = 1.0
+			}
+			// Channel 0: NaN input; Channel 1: +Inf weight (tests border pad skipping!);
+			// Channel 2: 0 * (+Inf) = NaN; Channel 3: -Inf input.
+			inData[0] = float32(math.NaN())
+			wData[1*9+0] = float32(math.Inf(1))
+			inData[2*inSpatial+4] = float32(math.Inf(1))
+			wData[2*9+4] = 0.0
+			inData[3*inSpatial+3] = float32(math.Inf(-1))
+
+			var (
+				inT  = requireTensorWithDType(t, dev, Float16, tc.inShape...)
+				wT   = requireTensorWithDType(t, dev, Float16, tc.wShape...)
+				outT = requireTensorWithDType(t, dev, Float16, outShape...)
+			)
+			defer inT.Close()
+			defer wT.Close()
+			defer outT.Close()
+
+			requireError(t, inT.UploadFloat32As(inData), nil)
+			requireError(t, wT.UploadFloat32As(wData), nil)
+
+			var scope, sErr = dev.NewScope()
+			requireError(t, sErr, nil)
+			defer scope.Close()
+			requireError(t, scope.Conv2D(inT, wT, nil, outT, tc.cfg), nil)
+			requireError(t, scope.Submit(ctx), nil)
+			requireError(t, scope.Wait(ctx), nil)
+			requireError(t, scope.Close(), nil)
+
+			var (
+				got   = downloadFloat16AsFloat32(t, outT)
+				ref64 = refConv2DFP64(roundToDType(inData, Float16), tc.inShape, roundToDType(wData, Float16), tc.wShape, nil, tc.cfg)
+			)
+			for i := range got {
+				var want = Float16ToFloat32(Float32ToFloat16(float32(ref64[i])))
+				if math.IsNaN(float64(want)) {
+					if !math.IsNaN(float64(got[i])) {
+						t.Fatalf("%s[%d]: got %v, want NaN", tc.name, i, got[i])
+					}
+					continue
+				}
+				if math.IsInf(float64(want), 0) {
+					if !math.IsInf(float64(got[i]), int(math.Copysign(1, float64(want)))) {
+						t.Fatalf("%s[%d]: got %v, want %v", tc.name, i, got[i], want)
+					}
+					continue
+				}
+				if math.Abs(float64(got[i])-float64(want)) > fp16ULP(want) {
+					t.Fatalf("%s[%d]: got %v, want %v", tc.name, i, got[i], want)
+				}
+			}
+		})
+	}
+}
