@@ -2122,10 +2122,15 @@ func (m *metalBackend) encodeAttentionMath(scope any, operation AttentionMathOpe
 		}
 	}
 
+	var cParams C.NNMetalAttentionMathParams
+	for index, value := range params {
+		cParams.values[index] = C.uint32_t(value)
+	}
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var status = C.nn_metal_scope_encode_attention_math(scopeHandle, C.uint32_t(operation), handles[0], handles[1], handles[2], handles[3],
-		(*C.uint32_t)(unsafe.Pointer(&params[0])), C.uint32_t(threads))
+		cParams, C.uint32_t(threads))
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal attention math")
 	}

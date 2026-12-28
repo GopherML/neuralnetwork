@@ -251,3 +251,129 @@ func Benchmark_FusedLLM16LayerMetal(b *testing.B) {
 		}
 	}
 }
+
+// Benchmark_DecodeStep16LayerAllocsMetal exercises a realistic 16-layer single-token
+// decode step inside one gpu.Scope (QKVRoPEAppendKV, CausalAttention, AddRMSNorm,
+// SwiGLUSplit, MatMulRightTranspose, and ArgMax) to guard steady-state heap
+// allocations against regressions.
+func Benchmark_DecodeStep16LayerAllocsMetal(b *testing.B) {
+	const (
+		layers    = 16
+		qHeads    = int64(32)
+		kvHeads   = int64(8)
+		headWidth = int64(64)
+		modelDim  = qHeads * headWidth // 2048
+		hiddenDim = int64(8192)
+		vocabSize = int64(1024)
+		capacity  = int64(256)
+		position  = int64(128)
+		epsilon   = float32(1e-5)
+	)
+	var (
+		dev       = requireMetalDevice(b)
+		ctx       = context.Background()
+		kvWidth   = kvHeads * headWidth
+		totalQKV  = modelDim + 2*kvWidth
+		halfHead  = headWidth / 2
+		packed    = requireTensor(b, dev, 1, totalQKV)
+		qRot      = requireTensor(b, dev, 1, modelDim)
+		attnOut   = requireTensor(b, dev, 1, modelDim)
+		residual  = requireTensor(b, dev, 1, modelDim)
+		resOut    = requireTensor(b, dev, 1, modelDim)
+		normOut   = requireTensor(b, dev, 1, modelDim)
+		normW     = requireTensor(b, dev, modelDim)
+		gateUp    = requireTensor(b, dev, 1, 2*hiddenDim)
+		ffnOut    = requireTensor(b, dev, 1, hiddenDim)
+		cosTab    = requireTensor(b, dev, capacity, halfHead)
+		sinTab    = requireTensor(b, dev, capacity, halfHead)
+		lmHeadW   = requireTensor(b, dev, vocabSize, modelDim)
+		logits    = requireTensor(b, dev, 1, vocabSize)
+		argmaxDst *Tensor
+		caches    = make([]*KVCache, layers)
+		err       error
+	)
+	if argmaxDst, err = dev.NewInt32([]int64{1, 1}); err != nil {
+		b.Fatalf("NewInt32: %v", err)
+	}
+	b.Cleanup(func() { requireError(b, argmaxDst.Close(), nil) })
+	for i := range caches {
+		if caches[i], err = NewKVCacheWithDType(dev, capacity, kvHeads, headWidth, Float16); err != nil {
+			b.Fatalf("NewKVCacheWithDType: %v", err)
+		}
+		var c = caches[i]
+		b.Cleanup(func() { requireError(b, c.Close(), nil) })
+	}
+
+	var (
+		cosData = make([]float32, capacity*halfHead)
+		sinData = make([]float32, capacity*halfHead)
+	)
+	for i := range cosData {
+		var theta = float64(i) * 0.017
+		cosData[i] = float32(math.Cos(theta))
+		sinData[i] = float32(math.Sin(theta))
+	}
+	requireError(b, packed.Upload(attentionValues(totalQKV, 911, 0.5)), nil)
+	requireError(b, residual.Upload(attentionValues(modelDim, 912, 0.5)), nil)
+	requireError(b, normW.Upload(attentionValues(modelDim, 913, 0.5)), nil)
+	requireError(b, gateUp.Upload(attentionValues(2*hiddenDim, 914, 0.5)), nil)
+	requireError(b, cosTab.Upload(cosData), nil)
+	requireError(b, sinTab.Upload(sinData), nil)
+	requireError(b, lmHeadW.Upload(attentionValues(vocabSize*modelDim, 915, 0.1)), nil)
+
+	var (
+		kSeed   = requireTensor(b, dev, position, kvWidth)
+		vSeed   = requireTensor(b, dev, position, kvWidth)
+		seedUpd = make([]*KVAppend, layers)
+		sSeed   *Scope
+	)
+	sSeed, err = dev.NewScope()
+	requireError(b, err, nil)
+	requireError(b, kSeed.Upload(attentionValues(position*kvWidth, 916, 0.5)), nil)
+	requireError(b, vSeed.Upload(attentionValues(position*kvWidth, 917, 0.5)), nil)
+	for i, c := range caches {
+		seedUpd[i], err = sSeed.AppendKV(c, kSeed, vSeed, 0)
+		requireError(b, err, nil)
+	}
+	requireError(b, sSeed.Submit(ctx), nil)
+	requireError(b, sSeed.Wait(ctx), nil)
+	requireError(b, sSeed.Close(), nil)
+	for _, u := range seedUpd {
+		requireError(b, u.Publish(), nil)
+	}
+
+	var updates = make([]*KVAppend, layers)
+	runOnce := func() {
+		var scope, e = dev.NewScope()
+		requireError(b, e, nil)
+		for i, cache := range caches {
+			if updates[i], e = scope.QKVRoPEAppendKV(
+				packed, cosTab, sinTab, qRot, cache,
+				qHeads, kvHeads, headWidth, position, 0,
+			); e != nil {
+				b.Fatalf("QKVRoPEAppendKV: %v", e)
+			}
+			requireError(b, scope.CausalAttention(qRot, cache, attnOut, position), nil)
+			requireError(b, scope.AddRMSNorm(resOut, normOut, residual, attnOut, normW, epsilon), nil)
+			requireError(b, scope.SwiGLUSplit(gateUp, ffnOut), nil)
+		}
+		requireError(b, scope.MatMulRightTranspose(normOut, lmHeadW, logits), nil)
+		requireError(b, scope.ArgMax(logits, argmaxDst), nil)
+		requireError(b, scope.Submit(ctx), nil)
+		requireError(b, scope.Wait(ctx), nil)
+		requireError(b, scope.Close(), nil)
+		for i, upd := range updates {
+			requireError(b, upd.Close(), nil)
+			updates[i] = nil
+		}
+	}
+
+	for range 3 {
+		runOnce()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		runOnce()
+	}
+}

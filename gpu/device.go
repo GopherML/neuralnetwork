@@ -50,6 +50,7 @@ type deviceState struct {
 	maxBufferLength uint64
 	children        int
 	closed          bool
+	leaseMapsPool   []map[*tensorStorage]tensorAccess
 }
 
 // NewFloat32 allocates an uninitialized contiguous row-major FP32 tensor.

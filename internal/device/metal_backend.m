@@ -6611,8 +6611,9 @@ static int nn_metal_attention_math_valid(
 
 int nn_metal_scope_encode_attention_math(
 	NNMetalScope scope, uint32_t operation, NNMetalBuffer first, NNMetalBuffer second,
-	NNMetalBuffer target, NNMetalBuffer extra, const uint32_t params[6], uint32_t threads
+	NNMetalBuffer target, NNMetalBuffer extra, NNMetalAttentionMathParams paramsValue, uint32_t threads
 ) {
+	const uint32_t *params = paramsValue.values;
 	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
 	NNMetalBufferRecord *buffers[4] = {
 		nn_metal_buffer_record(first), nn_metal_buffer_record(second),
@@ -6622,7 +6623,7 @@ int nn_metal_scope_encode_attention_math(
 		buffers[0] == NULL || buffers[1] == NULL || buffers[2] == NULL ||
 		(buffers[3] != NULL) != (operation == NNMetalTensorRotatePairs) ||
 		buffers[0] == buffers[2] || buffers[1] == buffers[2] || buffers[3] == buffers[2] ||
-		params == NULL || !nn_metal_attention_math_valid(operation, buffers[0], buffers[1], buffers[2], buffers[3], params, threads)) {
+		!nn_metal_attention_math_valid(operation, buffers[0], buffers[1], buffers[2], buffers[3], params, threads)) {
 		nn_metal_set_error("metal: encode attention math: invalid state, buffers or range");
 		return NNMetalStatusError;
 	}

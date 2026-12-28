@@ -11,12 +11,35 @@ import (
 	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
+const (
+	inlineKVAppendSlab = 32
+	maxPooledLeaseMaps = 16
+	defaultLeaseMapCap = 64
+)
+
+type kvAppendEntry struct {
+	handle KVAppend
+	state  kvAppendState
+}
+
+type scopeHandle struct {
+	scope Scope
+	state scopeState
+}
+
 func newScope(device *deviceState, commands commandBuffer) (out *Scope) {
-	var state scopeState
-	state.device = device
-	state.commands = commands
-	state.leases = make(map[*tensorStorage]tensorAccess)
-	return &Scope{state: &state}
+	var h scopeHandle
+	h.state.device = device
+	h.state.commands = commands
+	if n := len(device.leaseMapsPool); n > 0 {
+		h.state.leases = device.leaseMapsPool[n-1]
+		device.leaseMapsPool[n-1] = nil
+		device.leaseMapsPool = device.leaseMapsPool[:n-1]
+	} else {
+		h.state.leases = make(map[*tensorStorage]tensorAccess, defaultLeaseMapCap)
+	}
+	h.scope.state = &h.state
+	return &h.scope
 }
 
 // Scope records ordered operations for one explicit submission. Close releases
@@ -49,14 +72,31 @@ type scopeCompletion struct {
 }
 
 type scopeState struct {
-	mutex      sync.Mutex // Acquire before the device mutex when both are needed.
-	device     *deviceState
-	commands   commandBuffer
-	leases     map[*tensorStorage]tensorAccess
-	kvAppends  []*kvAppendState
-	status     scopeStatus
-	completion *scopeCompletion
-	result     error
+	mutex          sync.Mutex // Acquire before the device mutex when both are needed.
+	device         *deviceState
+	commands       commandBuffer
+	leases         map[*tensorStorage]tensorAccess
+	kvAppendCount  int
+	kvAppendSlab   [inlineKVAppendSlab]kvAppendEntry
+	kvAppends      []*kvAppendState
+	status         scopeStatus
+	completion     *scopeCompletion
+	completionSlot scopeCompletion
+	result         error
+}
+
+func (s *scopeState) allocKVAppendLocked(cache *kvCacheState, length int64) (update *kvAppendState, handle *KVAppend) {
+	var entry *kvAppendEntry
+	if s.kvAppendCount < len(s.kvAppendSlab) {
+		entry = &s.kvAppendSlab[s.kvAppendCount]
+		s.kvAppendCount++
+	} else {
+		entry = new(kvAppendEntry)
+		s.kvAppends = append(s.kvAppends, &entry.state)
+	}
+	entry.state = kvAppendState{cache: cache, scope: s, length: length}
+	entry.handle.state = &entry.state
+	return &entry.state, &entry.handle
 }
 
 // Fill records a full FP32 write using the given scalar.
@@ -3077,7 +3117,7 @@ func (s *Scope) AppendKV(cache *KVCache, keys, values *Tensor, position int64) (
 		appendState *kvAppendState
 		destination *Tensor
 	)
-	if appendState, destination, err = state.reserveAppend(cache, keys, values, position); err != nil {
+	if appendState, update, destination, err = state.reserveAppend(cache, keys, values, position); err != nil {
 		return nil, state.reject("append KV", err)
 	}
 	var rowWidth = appendState.cache.heads * appendState.cache.width
@@ -3086,7 +3126,7 @@ func (s *Scope) AppendKV(cache *KVCache, keys, values *Tensor, position int64) (
 		state.status = scopePoisoned
 		return nil, fmt.Errorf("gpu: encode append KV: %w", err)
 	}
-	return &KVAppend{state: appendState}, nil
+	return update, nil
 }
 
 // QKVRoPEAppendKV splits a packed FP32 [rows, (qHeads+2*kvHeads)*headWidth]
@@ -3108,11 +3148,10 @@ func (s *Scope) QKVRoPEAppendKV(
 	defer state.mutex.Unlock()
 
 	var (
-		appendState *kvAppendState
-		kvSlot      *Tensor
-		spec        device.QKVRoPEAppendKVSpec
+		kvSlot *Tensor
+		spec   device.QKVRoPEAppendKVSpec
 	)
-	if appendState, kvSlot, spec, err = state.reserveQKVRoPEAppend(
+	if update, kvSlot, spec, err = state.reserveQKVRoPEAppend(
 		packedQKV, cosine, sine, qDestination, cache,
 		qHeads, kvHeads, headWidth, position, tableStart,
 	); err != nil {
@@ -3129,14 +3168,14 @@ func (s *Scope) QKVRoPEAppendKV(
 		state.status = scopePoisoned
 		return nil, fmt.Errorf("gpu: encode QKV RoPE append KV: %w", err)
 	}
-	return &KVAppend{state: appendState}, nil
+	return update, nil
 }
 
 func (s *scopeState) reserveQKVRoPEAppend(
 	packedQKV, cosine, sine, qDestination *Tensor,
 	cache *KVCache,
 	qHeads, kvHeads, headWidth, position, tableStart int64,
-) (update *kvAppendState, kvSlot *Tensor, spec device.QKVRoPEAppendKVSpec, err error) {
+) (handle *KVAppend, kvSlot *Tensor, spec device.QKVRoPEAppendKVSpec, err error) {
 	var cacheState *kvCacheState
 	if cacheState, err = s.cacheState(cache); err != nil {
 		return nil, nil, spec, err
@@ -3197,9 +3236,9 @@ func (s *scopeState) reserveQKVRoPEAppend(
 	if err = s.acquireMultiWriteLocked([]*Tensor{qDestination, kvSlot}, packedQKV, cosine, sine); err != nil {
 		return nil, nil, spec, err
 	}
-	update = &kvAppendState{cache: cacheState, scope: s, length: position + rows}
+	var update *kvAppendState
+	update, handle = s.allocKVAppendLocked(cacheState, position+rows)
 	cacheState.pending = update
-	s.kvAppends = append(s.kvAppends, update)
 	spec = device.QKVRoPEAppendKVSpec{
 		Rows:         uint32(rows),
 		QHeads:       uint32(qHeads),
@@ -3210,13 +3249,13 @@ func (s *scopeState) reserveQKVRoPEAppend(
 		Plane:        uint32(cacheState.capacity * cacheState.heads * cacheState.width),
 		CacheFloat16: cacheState.dtype == Float16,
 	}
-	return update, kvSlot, spec, nil
+	return handle, kvSlot, spec, nil
 }
 
-func (s *scopeState) reserveAppend(cache *KVCache, keys, values *Tensor, position int64) (update *kvAppendState, dest *Tensor, err error) {
+func (s *scopeState) reserveAppend(cache *KVCache, keys, values *Tensor, position int64) (update *kvAppendState, handle *KVAppend, dest *Tensor, err error) {
 	var state *kvCacheState
 	if state, err = s.cacheState(cache); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var (
 		rows, keyHeads        = headRows(keys, state.width)
@@ -3224,31 +3263,30 @@ func (s *scopeState) reserveAppend(cache *KVCache, keys, values *Tensor, positio
 	)
 	if rows == 0 || keyHeads != state.heads || valueRows != rows || valueHeads != state.heads ||
 		position < 0 || position > state.capacity || rows > state.capacity-position {
-		return nil, nil, fmt.Errorf("%w: invalid append shape or cache bounds", ErrInvalid)
+		return nil, nil, nil, fmt.Errorf("%w: invalid append shape or cache bounds", ErrInvalid)
 	}
 	if err = requireFloat32("append KV", keys, values); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	s.device.mutex.Lock()
 	defer s.device.mutex.Unlock()
 	if state.closed {
-		return nil, nil, ErrClosed
+		return nil, nil, nil, ErrClosed
 	}
 	if state.pending != nil {
-		return nil, nil, ErrBusy
+		return nil, nil, nil, ErrBusy
 	}
 	if position != state.length {
-		return nil, nil, fmt.Errorf("%w: append position must equal committed KV length", ErrInvalid)
+		return nil, nil, nil, fmt.Errorf("%w: append position must equal committed KV length", ErrInvalid)
 	}
 	dest = state.slot
 	if err = s.acquireLocked(dest, keys, values); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	update = &kvAppendState{cache: state, scope: s, length: position + rows}
+	update, handle = s.allocKVAppendLocked(state, position+rows)
 	state.pending = update
-	s.kvAppends = append(s.kvAppends, update)
-	return update, dest, nil
+	return update, handle, dest, nil
 }
 
 // CausalAttention records scaled dot-product attention on absolute query
@@ -3322,12 +3360,13 @@ func (s *scopeState) acquireAttention(cache *kvCacheState, queries, destination 
 		length = cache.pending.length
 	}
 
-	var sources = []*Tensor{queries}
 	if length > 0 {
 		history = cache.slot
-		sources = append(sources, history)
+		err = s.acquireLocked(destination, queries, history)
+	} else {
+		err = s.acquireLocked(destination, queries)
 	}
-	if err = s.acquireLocked(destination, sources...); err != nil {
+	if err != nil {
 		return nil, 0, err
 	}
 	return history, length, nil
@@ -3686,7 +3725,9 @@ func (s *scopeState) startWait() (completion *scopeCompletion) {
 		return s.completion
 	}
 
-	completion = &scopeCompletion{done: make(chan struct{})}
+	s.completionSlot.done = make(chan struct{})
+	s.completionSlot.err = nil
+	completion = &s.completionSlot
 	s.completion = completion
 	go completion.wait(s.commands)
 	return completion
@@ -3722,10 +3763,20 @@ func (s *scopeState) finish(status scopeStatus, commandErr error, observed bool)
 		}
 		storage.releaseIfIdle()
 	}
+	var ready = observed && err == nil
+	for i := range s.kvAppendCount {
+		s.kvAppendSlab[i].state.finish(ready)
+	}
 	for _, update := range s.kvAppends {
-		update.finish(observed && err == nil)
+		update.finish(ready)
 	}
 	s.kvAppends = nil
-	s.leases = nil
+	if s.leases != nil {
+		clear(s.leases)
+		if len(s.device.leaseMapsPool) < maxPooledLeaseMaps {
+			s.device.leaseMapsPool = append(s.device.leaseMapsPool, s.leases)
+		}
+		s.leases = nil
+	}
 	return err
 }
