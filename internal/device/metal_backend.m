@@ -485,6 +485,12 @@ typedef enum {
 	NNMetalMatMulQuantQ4_1,
 	NNMetalMatMulQuantQ4_1RowRT,
 	NNMetalMatMulQuantQ4_1Tiled,
+	NNMetalMatMulQuantQ4_KRowRT,
+	NNMetalMatMulQuantQ4_KSmallM,
+	NNMetalMatMulQuantQ4_KTiled,
+	NNMetalMatMulQuantQ6_KRowRT,
+	NNMetalMatMulQuantQ6_KSmallM,
+	NNMetalMatMulQuantQ6_KTiled,
 	NNMetalMatMulQuantCount,
 } NNMetalMatMulQuantPipeline;
 static pthread_once_t nnMetalTensorMatMulQuantOnce = PTHREAD_ONCE_INIT;
@@ -743,6 +749,8 @@ typedef enum {
 	NNMetalTensorGatherRowsQ8_0ToFloat32,
 	NNMetalTensorGatherRowsQ4_0ToFloat32,
 	NNMetalTensorGatherRowsQ4_1ToFloat32,
+	NNMetalTensorGatherRowsQ4_KToFloat32,
+	NNMetalTensorGatherRowsQ6_KToFloat32,
 	NNMetalTensorCopyU32,
 	NNMetalTensorCopyU16,
 	NNMetalTensorCopyU8,
@@ -966,6 +974,12 @@ static void nn_metal_initialize_tensor_matmul_quant(void) {
 			[NNMetalMatMulQuantQ4_1] = @"nn_matmul_q4_1",
 			[NNMetalMatMulQuantQ4_1RowRT] = @"nn_matmul_q4_1_row_right_transpose",
 			[NNMetalMatMulQuantQ4_1Tiled] = @"nn_matmul_q4_1_tiled",
+			[NNMetalMatMulQuantQ4_KRowRT] = @"nn_matmul_q4_k_row_right_transpose",
+			[NNMetalMatMulQuantQ4_KSmallM] = @"nn_matmul_q4_k_gemv_small_m",
+			[NNMetalMatMulQuantQ4_KTiled] = @"nn_matmul_q4_k_tiled",
+			[NNMetalMatMulQuantQ6_KRowRT] = @"nn_matmul_q6_k_row_right_transpose",
+			[NNMetalMatMulQuantQ6_KSmallM] = @"nn_matmul_q6_k_gemv_small_m",
+			[NNMetalMatMulQuantQ6_KTiled] = @"nn_matmul_q6_k_tiled",
 		};
 		for (NSUInteger i = 0; i < NNMetalMatMulQuantCount; i++) {
 			nnMetalTensorMatMulQuantPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1820,6 +1834,8 @@ static void nn_metal_initialize_attention_math(void) {
 			[NNMetalTensorGatherRowsQ8_0ToFloat32] = @"nn_tensor_gather_rows_q8_0_to_f32",
 			[NNMetalTensorGatherRowsQ4_0ToFloat32] = @"nn_tensor_gather_rows_q4_0_to_f32",
 			[NNMetalTensorGatherRowsQ4_1ToFloat32] = @"nn_tensor_gather_rows_q4_1_to_f32",
+			[NNMetalTensorGatherRowsQ4_KToFloat32] = @"nn_tensor_gather_rows_q4_k_to_f32",
+			[NNMetalTensorGatherRowsQ6_KToFloat32] = @"nn_tensor_gather_rows_q6_k_to_f32",
 			[NNMetalTensorCopyU32] = @"nn_tensor_copy_u32",
 			[NNMetalTensorCopyU16] = @"nn_tensor_copy_u16",
 			[NNMetalTensorCopyU8] = @"nn_tensor_copy_u8",
@@ -2628,7 +2644,8 @@ int nn_metal_scope_encode_gather_rows_mixed(
 		columns == 0 || columns > UINT32_MAX || count == 0 ||
 		(sourceDType != NNMetalWeightFloat16 && sourceDType != NNMetalWeightBFloat16 &&
 		 sourceDType != NNMetalWeightQ8_0 && sourceDType != NNMetalWeightQ4_0 &&
-		 sourceDType != NNMetalWeightQ4_1)) {
+		 sourceDType != NNMetalWeightQ4_1 && sourceDType != NNMetalWeightQ4_K &&
+		 sourceDType != NNMetalWeightQ6_K)) {
 		nn_metal_set_error("metal: encode mixed gather rows: invalid state, dtype, or dimensions");
 		return NNMetalStatusError;
 	}
@@ -2666,6 +2683,22 @@ int nn_metal_scope_encode_gather_rows_mixed(
 		}
 		srcRowBytes = (columns / 32) * 20;
 		pipelineIndex = NNMetalTensorGatherRowsQ4_1ToFloat32;
+		break;
+	case NNMetalWeightQ4_K:
+		if (columns % 256 != 0) {
+			nn_metal_set_error("metal: encode mixed gather rows: Q4_K columns must be a multiple of 256");
+			return NNMetalStatusError;
+		}
+		srcRowBytes = (columns / 256) * 144;
+		pipelineIndex = NNMetalTensorGatherRowsQ4_KToFloat32;
+		break;
+	case NNMetalWeightQ6_K:
+		if (columns % 256 != 0) {
+			nn_metal_set_error("metal: encode mixed gather rows: Q6_K columns must be a multiple of 256");
+			return NNMetalStatusError;
+		}
+		srcRowBytes = (columns / 256) * 210;
+		pipelineIndex = NNMetalTensorGatherRowsQ6_KToFloat32;
 		break;
 	default:
 		nn_metal_set_error("metal: encode mixed gather rows: unsupported dtype");
@@ -7876,8 +7909,10 @@ int nn_metal_scope_encode_matmul_quant(
 	uint64_t leftBytes = 0;
 	uint64_t rightBytes = 0;
 	uint64_t resultBytes = 0;
+	uint64_t blockSize = 32;
 	uint64_t blockBytes = 0;
 	int useRowRT = 0;
+	int useSmallM = 0;
 	int useTiled = 0;
 	NSUInteger pipelineIndex = 0;
 
@@ -7891,16 +7926,22 @@ int nn_metal_scope_encode_matmul_quant(
 		blockBytes = 18;
 	} else if (weightDType == NNMetalWeightQ4_1) {
 		blockBytes = 20;
+	} else if (weightDType == NNMetalWeightQ4_K) {
+		blockSize = 256;
+		blockBytes = 144;
+	} else if (weightDType == NNMetalWeightQ6_K) {
+		blockSize = 256;
+		blockBytes = 210;
 	} else {
 		nn_metal_set_error("metal: encode quantized matrix multiplication: unsupported weight dtype");
 		return NNMetalStatusError;
 	}
-	if (dimensions.leftCols == 0 || (dimensions.leftCols % 32) != 0 || dimensions.rightCols != dimensions.leftCols) {
-		nn_metal_set_error("metal: encode quantized matrix multiplication: inner dimension must be a positive multiple of 32");
+	if (dimensions.leftCols == 0 || (dimensions.leftCols % blockSize) != 0 || dimensions.rightCols != dimensions.leftCols) {
+		nn_metal_set_error("metal: encode quantized matrix multiplication: inner dimension must be a positive multiple of block size");
 		return NNMetalStatusError;
 	}
 	leftBytes = (uint64_t)dimensions.leftRows * dimensions.leftCols * sizeof(float);
-	rightBytes = (uint64_t)dimensions.rightRows * ((uint64_t)dimensions.rightCols / 32) * blockBytes;
+	rightBytes = (uint64_t)dimensions.rightRows * ((uint64_t)dimensions.rightCols / blockSize) * blockBytes;
 	resultBytes = (uint64_t)dimensions.resultRows * dimensions.resultCols * sizeof(float);
 	if (scopeRecord->committed ||
 		dimensions.variant != 2 ||
@@ -7912,7 +7953,12 @@ int nn_metal_scope_encode_matmul_quant(
 
 	pthread_once(&nnMetalTensorMatMulQuantOnce, nn_metal_initialize_tensor_matmul_quant);
 	useRowRT = (dimensions.resultRows == 1);
-	useTiled = (!useRowRT && dimensions.resultRows >= 8 && dimensions.resultCols >= 8);
+	if (weightDType == NNMetalWeightQ4_K || weightDType == NNMetalWeightQ6_K) {
+		useSmallM = (!useRowRT && dimensions.resultRows < 8);
+		useTiled = (dimensions.resultRows >= 8);
+	} else {
+		useTiled = (!useRowRT && dimensions.resultRows >= 8 && dimensions.resultCols >= 8);
+	}
 	if (weightDType == NNMetalWeightQ8_0) {
 		if (useRowRT) {
 			pipelineIndex = NNMetalMatMulQuantQ8_0RowRT;
@@ -7929,13 +7975,29 @@ int nn_metal_scope_encode_matmul_quant(
 		} else {
 			pipelineIndex = NNMetalMatMulQuantQ4_0;
 		}
-	} else {
+	} else if (weightDType == NNMetalWeightQ4_1) {
 		if (useRowRT) {
 			pipelineIndex = NNMetalMatMulQuantQ4_1RowRT;
 		} else if (useTiled) {
 			pipelineIndex = NNMetalMatMulQuantQ4_1Tiled;
 		} else {
 			pipelineIndex = NNMetalMatMulQuantQ4_1;
+		}
+	} else if (weightDType == NNMetalWeightQ4_K) {
+		if (useRowRT) {
+			pipelineIndex = NNMetalMatMulQuantQ4_KRowRT;
+		} else if (useSmallM) {
+			pipelineIndex = NNMetalMatMulQuantQ4_KSmallM;
+		} else {
+			pipelineIndex = NNMetalMatMulQuantQ4_KTiled;
+		}
+	} else {
+		if (useRowRT) {
+			pipelineIndex = NNMetalMatMulQuantQ6_KRowRT;
+		} else if (useSmallM) {
+			pipelineIndex = NNMetalMatMulQuantQ6_KSmallM;
+		} else {
+			pipelineIndex = NNMetalMatMulQuantQ6_KTiled;
 		}
 	}
 	pipeline = nnMetalTensorMatMulQuantPipelines[pipelineIndex];
@@ -7957,6 +8019,31 @@ int nn_metal_scope_encode_matmul_quant(
 				return NNMetalStatusError;
 			}
 			NSUInteger groups = ((NSUInteger)dimensions.resultCols + 7) / 8;
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:leftRecord->value offset:0 atIndex:0];
+			[encoder setBuffer:rightRecord->value offset:0 atIndex:1];
+			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
+			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
+			[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+		}
+		return NNMetalStatusSuccess;
+	}
+
+	if (useSmallM) {
+		NSUInteger threads = 128;
+		if (threads > limits.width || threads > [pipeline maxTotalThreadsPerThreadgroup]) {
+			nn_metal_set_error("metal: encode quantized small-M matmul: threadgroup size exceeds Metal limits");
+			return NNMetalStatusError;
+		}
+		@autoreleasepool {
+			encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode quantized small-M matmul");
+			if (encoder == nil) {
+				return NNMetalStatusError;
+			}
+			NSUInteger groups = ((NSUInteger)dimensions.resultCols + 3) / 4;
 			[encoder setComputePipelineState:pipeline];
 			[encoder setBuffer:leftRecord->value offset:0 atIndex:0];
 			[encoder setBuffer:rightRecord->value offset:0 atIndex:1];

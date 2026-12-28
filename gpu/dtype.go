@@ -28,16 +28,24 @@ const (
 	// Int32 is contiguous 32-bit signed integer storage (4 bytes per element,
 	// little-endian on host byte transfers).
 	Int32
+	// Q4_K is GGUF K-quant 4-bit superblock storage (144 bytes per 256 elements:
+	// 2-byte FP16 d, 2-byte FP16 dmin, 12-byte packed 6-bit scales/mins, and
+	// 128-byte 4-bit quantized values).
+	Q4_K
+	// Q6_K is GGUF K-quant 6-bit superblock storage (210 bytes per 256 elements:
+	// 128-byte lower 4-bit quants, 64-byte upper 2-bit quants, 16-byte signed
+	// int8 scales, and 2-byte FP16 d).
+	Q6_K
 )
 
 // Valid reports whether d is a supported tensor element type.
 func (d DType) Valid() (ok bool) {
-	return d == Float32 || d == Float16 || d == BFloat16 || d == Q8_0 || d == Q4_0 || d == Q4_1 || d == Int32
+	return d == Float32 || d == Float16 || d == BFloat16 || d == Q8_0 || d == Q4_0 || d == Q4_1 || d == Int32 || d == Q4_K || d == Q6_K
 }
 
 // IsQuantized reports whether d is a block-quantized storage format.
 func (d DType) IsQuantized() (ok bool) {
-	return d == Q8_0 || d == Q4_0 || d == Q4_1
+	return d == Q8_0 || d == Q4_0 || d == Q4_1 || d == Q4_K || d == Q6_K
 }
 
 // Bytes returns the storage width in bytes of one element of d, or zero if d is
@@ -54,13 +62,16 @@ func (d DType) Bytes() (size uint64) {
 }
 
 // BlockSize returns the number of logical elements per storage block (1 for
-// scalar dtypes, 32 for Q8_0, Q4_0, and Q4_1), or zero if d is invalid.
+// scalar dtypes, 32 for Q8_0, Q4_0, and Q4_1, 256 for Q4_K and Q6_K), or zero
+// if d is invalid.
 func (d DType) BlockSize() (size uint64) {
 	switch d {
 	case Float32, Float16, BFloat16, Int32:
 		return 1
 	case Q8_0, Q4_0, Q4_1:
 		return QuantBlockSize
+	case Q4_K, Q6_K:
+		return QuantBlockSizeK
 	default:
 		return 0
 	}
@@ -79,6 +90,10 @@ func (d DType) BlockBytes() (size uint64) {
 		return QuantBlockBytesQ4_0
 	case Q4_1:
 		return QuantBlockBytesQ4_1
+	case Q4_K:
+		return QuantBlockBytesQ4_K
+	case Q6_K:
+		return QuantBlockBytesQ6_K
 	default:
 		return 0
 	}
@@ -101,6 +116,10 @@ func (d DType) String() (name string) {
 		return "q4_1"
 	case Int32:
 		return "int32"
+	case Q4_K:
+		return "q4_k"
+	case Q6_K:
+		return "q6_k"
 	default:
 		return "invalid"
 	}

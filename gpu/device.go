@@ -152,8 +152,9 @@ func tensorLayout(shape []int64, dtype DType, maxBufferLength uint64) (count, by
 		if shape[0] <= 0 || shape[1] <= 0 {
 			return 0, 0, fmt.Errorf("%w: %s tensor dimensions must be positive", ErrInvalid, dtype)
 		}
-		if shape[1]%QuantBlockSize != 0 {
-			return 0, 0, fmt.Errorf("%w: %s inner dimension %d must be a multiple of %d", ErrInvalid, dtype, shape[1], QuantBlockSize)
+		var blockSize = dtype.BlockSize()
+		if shape[1]%int64(blockSize) != 0 {
+			return 0, 0, fmt.Errorf("%w: %s inner dimension %d must be a multiple of %d", ErrInvalid, dtype, shape[1], blockSize)
 		}
 		var (
 			rows       = uint64(shape[0])
@@ -165,7 +166,7 @@ func tensorLayout(shape []int64, dtype DType, maxBufferLength uint64) (count, by
 		if rows > math.MaxUint64/cols {
 			return 0, 0, fmt.Errorf("%w: %s tensor element count overflows", ErrInvalid, dtype)
 		}
-		var blocksPerRow = cols / QuantBlockSize
+		var blocksPerRow = cols / blockSize
 		if rows > blockLimit/blocksPerRow {
 			return 0, 0, fmt.Errorf("%w: %s tensor exceeds the host or device buffer length limit", ErrInvalid, dtype)
 		}

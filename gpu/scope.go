@@ -212,9 +212,10 @@ func (s *Scope) Cast(input, destination *Tensor) (err error) {
 
 // GatherRows records a full copy from source[R,C] into destination[len(rows),C].
 // Supported DType combinations are matching dtypes (Float32→Float32,
-// Float16→Float16, BFloat16→BFloat16, Q8_0→Q8_0, Q4_0→Q4_0, Q4_1→Q4_1) and
-// dequantizing gathers into Float32 (Float16→Float32, BFloat16→Float32,
-// Q8_0→Float32, Q4_0→Float32, Q4_1→Float32). Each row index is zero-based, and
+// Float16→Float16, BFloat16→BFloat16, Q8_0→Q8_0, Q4_0→Q4_0, Q4_1→Q4_1,
+// Q4_K→Q4_K, Q6_K→Q6_K) and dequantizing gathers into Float32
+// (Float16→Float32, BFloat16→Float32, Q8_0→Float32, Q4_0→Float32,
+// Q4_1→Float32, Q4_K→Float32, Q6_K→Float32). Each row index is zero-based, and
 // repeated indices are allowed. The indices are consumed during recording.
 // Source must be initialized or written earlier in this scope. Destination must
 // be distinct (including through Tensor.View) and on the same device.
@@ -247,8 +248,8 @@ func (s *Scope) GatherRows(source *Tensor, rows []int64, destination *Tensor) (e
 	if len(rows) == 0 || destination.state.shape[0] != int64(len(rows)) || destination.state.shape[1] != columns {
 		return state.reject("gather rows", fmt.Errorf("%w: destination must match the index count and source width", ErrInvalid))
 	}
-	if srcDType.IsQuantized() && columns%QuantBlockSize != 0 {
-		return state.reject("gather rows", fmt.Errorf("%w: %s column count %d must be a multiple of %d", ErrInvalid, srcDType, columns, QuantBlockSize))
+	if srcDType.IsQuantized() && columns%int64(srcDType.BlockSize()) != 0 {
+		return state.reject("gather rows", fmt.Errorf("%w: %s column count %d must be a multiple of %d", ErrInvalid, srcDType, columns, srcDType.BlockSize()))
 	}
 	if (srcDType != dstDType || srcDType.IsQuantized()) && uint64(columns) > math.MaxUint32 {
 		return state.reject("gather rows", fmt.Errorf("%w: column count exceeds the Metal mixed gather index range", ErrInvalid))
@@ -1625,8 +1626,9 @@ func (s *Scope) MatMul(left, right, destination *Tensor) (err error) {
 // MatMulRightTranspose records destination[M,N] = left[M,K] × right[N,K]ᵀ
 // without moving or transposing the stored right operand. It uses the same
 // row-major output, ownership, shape limits, and FP32 accumulation semantics as
-// MatMul, and supports Float32, Float16, BFloat16, Q8_0, Q4_0, and Q4_1 right
-// weights (with K % 32 == 0 required for Q8_0, Q4_0, and Q4_1).
+// MatMul, and supports Float32, Float16, BFloat16, Q8_0, Q4_0, Q4_1, Q4_K, and
+// Q6_K right weights (with K % 32 == 0 required for Q8_0, Q4_0, and Q4_1, and
+// K % 256 == 0 required for Q4_K and Q6_K).
 func (s *Scope) MatMulRightTranspose(left, right, destination *Tensor) (err error) {
 	return s.matMul(left, right, destination, true)
 }
@@ -1683,8 +1685,8 @@ func (s *Scope) matMul(left, right, destination *Tensor, rightTransposed bool) (
 		return state.reject("matmul", fmt.Errorf("%w: incompatible left %v, right %v and destination %v shapes (right transposed: %t)",
 			ErrInvalid, left.state.shape, right.state.shape, destination.state.shape, rightTransposed))
 	}
-	if rightStorage.dtype.IsQuantized() && k%QuantBlockSize != 0 {
-		return state.reject("matmul", fmt.Errorf("%w: %s inner dimension %d must be a multiple of %d", ErrInvalid, rightStorage.dtype, k, QuantBlockSize))
+	if rightStorage.dtype.IsQuantized() && k%int64(rightStorage.dtype.BlockSize()) != 0 {
+		return state.reject("matmul", fmt.Errorf("%w: %s inner dimension %d must be a multiple of %d", ErrInvalid, rightStorage.dtype, k, rightStorage.dtype.BlockSize()))
 	}
 	if err = state.acquire(destination, left, right); err != nil {
 		return state.reject("matmul", err)

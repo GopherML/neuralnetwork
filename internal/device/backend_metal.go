@@ -2644,6 +2644,12 @@ func (m *metalBackend) encodeMatMul(
 	case OperationTensorMatMulRightTransposeQ4_1:
 		weightDType = C.NNMetalWeightQ4_1
 		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
+	case OperationTensorMatMulRightTransposeQ4_K:
+		weightDType = C.NNMetalWeightQ4_K
+		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
+	case OperationTensorMatMulRightTransposeQ6_K:
+		weightDType = C.NNMetalWeightQ6_K
+		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
 	case OperationTensorMatMulActFloat16:
 		metalDimensions.variant = C.uint32_t(OperationMatMul)
 	case OperationTensorMatMulActFloat16RightTranspose:
@@ -2674,7 +2680,9 @@ func (m *metalBackend) encodeMatMul(
 			metalDimensions,
 			outFloat32,
 		)
-	} else if weightDType == C.NNMetalWeightQ8_0 || weightDType == C.NNMetalWeightQ4_0 || weightDType == C.NNMetalWeightQ4_1 {
+	} else if weightDType == C.NNMetalWeightQ8_0 || weightDType == C.NNMetalWeightQ4_0 ||
+		weightDType == C.NNMetalWeightQ4_1 || weightDType == C.NNMetalWeightQ4_K ||
+		weightDType == C.NNMetalWeightQ6_K {
 		status = C.nn_metal_scope_encode_matmul_quant(
 			scopeHandle,
 			leftHandle,

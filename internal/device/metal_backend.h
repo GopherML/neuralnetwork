@@ -692,6 +692,8 @@ enum {
 	NNMetalWeightQ8_0 = 3,
 	NNMetalWeightQ4_0 = 4,
 	NNMetalWeightQ4_1 = 5,
+	NNMetalWeightQ4_K = 6,
+	NNMetalWeightQ6_K = 7,
 };
 
 int nn_metal_scope_encode_matmul(
