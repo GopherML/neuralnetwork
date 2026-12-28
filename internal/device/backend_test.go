@@ -778,6 +778,14 @@ func (b *testBackend) encodeTensorLayerNormChannelFirst(_, _, _, _, _ any, _, _,
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorAddRMSNorm(_, _, _, _, _, _ any, _, _ uint32, _ float32, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorArgMax(_, _, _ any, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorLayerNorm(_, _, _, _, _ any, _, _ uint32, _ float32, _, _ uint32) (err error) {
 	return b.encodeErr
 }

@@ -1,6 +1,7 @@
 package gpu
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -37,6 +38,8 @@ type fakeBackend struct {
 	wheres              atomic.Int32
 	softmaxes           atomic.Int32
 	layerNorms          atomic.Int32
+	addRMSNorms         atomic.Int32
+	argMaxes            atomic.Int32
 	batchNorms          atomic.Int32
 	pool2Ds             atomic.Int32
 	conv2Ds             atomic.Int32
@@ -374,6 +377,154 @@ func (c *fakeCommandBuffer) encodeLayerNorm(_, _, _, _ allocation, _, _ uint32, 
 
 func (c *fakeCommandBuffer) encodeLayerNormChannelFirst(_, _, _, _ allocation, _, _, _ uint32, _ float32, _, _, _ DType) (err error) {
 	c.backend.layerNorms.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeAddRMSNorm(residualOut, normOut, residual, x, weight allocation, rows, width uint32, epsilon float32, ioDType, weightDType DType) (err error) {
+	c.backend.addRMSNorms.Add(1)
+	var (
+		resOutBuf  = residualOut.(*fakeAllocation)
+		normOutBuf = normOut.(*fakeAllocation)
+		resBuf     = residual.(*fakeAllocation)
+		xBuf       = x.(*fakeAllocation)
+		wBuf       = weight.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		var (
+			rCount = int(rows)
+			cols   = int(width)
+		)
+		loadIO := func(buf *fakeAllocation, idx int) float32 {
+			if ioDType == Float16 {
+				return Float16ToFloat32(buf.bits16[idx])
+			}
+			return buf.values[idx]
+		}
+		storeIO := func(buf *fakeAllocation, idx int, v float32) {
+			if ioDType == Float16 {
+				buf.bits16[idx] = Float32ToFloat16(v)
+				return
+			}
+			buf.values[idx] = v
+		}
+		loadWeight := func(idx int) float32 {
+			switch weightDType {
+			case Float16:
+				return Float16ToFloat32(wBuf.bits16[idx])
+			case BFloat16:
+				return BFloat16ToFloat32(wBuf.bits16[idx])
+			default:
+				return wBuf.values[idx]
+			}
+		}
+		if ioDType == Float16 {
+			if len(resBuf.bits16) == 0 || len(xBuf.bits16) == 0 || len(resOutBuf.bits16) == 0 || len(normOutBuf.bits16) == 0 {
+				return
+			}
+		} else {
+			if len(resBuf.values) == 0 || len(xBuf.values) == 0 || len(resOutBuf.values) == 0 || len(normOutBuf.values) == 0 {
+				return
+			}
+		}
+		if (weightDType == Float32 && len(wBuf.values) == 0) || (weightDType != Float32 && len(wBuf.bits16) == 0) {
+			return
+		}
+		for r := range rCount {
+			var (
+				base   = r * cols
+				sumSq  float64
+				maxAbs float64
+				vals   = make([]float32, cols)
+			)
+			for col := range cols {
+				var s = loadIO(resBuf, base+col) + loadIO(xBuf, base+col)
+				if ioDType == Float16 {
+					var h = Float32ToFloat16(s)
+					resOutBuf.bits16[base+col] = h
+					s = Float16ToFloat32(h)
+				} else {
+					resOutBuf.values[base+col] = s
+				}
+				vals[col] = s
+				var a = math.Abs(float64(s))
+				if a > maxAbs {
+					maxAbs = a
+				}
+				sumSq += float64(s) * float64(s)
+			}
+			var scale = math.Max(math.Sqrt(float64(epsilon)), maxAbs)
+			var invRms float64
+			if math.IsInf(sumSq, 0) || (sumSq == 0 && epsilon < 1e-30) {
+				var scaledSum float64
+				for col := range cols {
+					var v = float64(vals[col]) / scale
+					scaledSum += v * v
+				}
+				var scaledEps = math.Sqrt(float64(epsilon)) / scale
+				invRms = 1.0 / math.Sqrt(scaledSum/float64(cols)+scaledEps*scaledEps)
+				for col := range cols {
+					var out = float32(((float64(vals[col]) / scale) * invRms) * float64(loadWeight(col)))
+					storeIO(normOutBuf, base+col, out)
+				}
+			} else {
+				invRms = 1.0 / math.Sqrt(sumSq/float64(cols)+float64(epsilon))
+				for col := range cols {
+					var out = float32(float64(vals[col]) * invRms * float64(loadWeight(col)))
+					storeIO(normOutBuf, base+col, out)
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) (err error) {
+	c.backend.argMaxes.Add(1)
+	var (
+		src = input.(*fakeAllocation)
+		dst = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		if len(dst.raw) == 0 {
+			return
+		}
+		if inputDType == Float16 && len(src.bits16) == 0 {
+			return
+		}
+		if inputDType == Float32 && len(src.values) == 0 {
+			return
+		}
+		var (
+			rCount = int(rows)
+			cCount = int(cols)
+		)
+		for r := range rCount {
+			var (
+				base    = r * cCount
+				bestVal = float32(math.Inf(-1))
+				bestIdx = -1
+			)
+			for col := range cCount {
+				var v float32
+				if inputDType == Float16 {
+					v = Float16ToFloat32(src.bits16[base+col])
+				} else {
+					v = src.values[base+col]
+				}
+				if math.IsNaN(float64(v)) {
+					continue
+				}
+				if bestIdx < 0 || v > bestVal {
+					bestVal = v
+					bestIdx = col
+				}
+			}
+			if bestIdx < 0 {
+				bestIdx = 0
+			}
+			binary.LittleEndian.PutUint32(dst.raw[r*4:], uint32(int32(bestIdx)))
+		}
+	})
 	return c.encodeErr
 }
 

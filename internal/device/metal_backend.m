@@ -1,6 +1,8 @@
 //go:build darwin && cgo && metal && !purego
 
 #include "metal_backend.h"
+#include "add_rmsnorm_metal_source.h"
+#include "argmax_metal_source.h"
 #include "attention_metal_source.h"
 #include "batched_matmul_metal_source.h"
 #include "batchnorm_metal_source.h"
@@ -462,6 +464,12 @@ typedef enum {
 	NNMetalMatMulF16ActRowRTF32,
 	NNMetalMatMulF16ActTiledNNF32,
 	NNMetalMatMulF16ActTiledNTF32,
+	NNMetalMatMulF16ActSmallMNT,
+	NNMetalMatMulF16ActSmallMNTF32,
+	NNMetalMatMulF16ActSmallMTiledNN,
+	NNMetalMatMulF16ActSmallMTiledNNF32,
+	NNMetalMatMulF16ActSmallMTiledNT,
+	NNMetalMatMulF16ActSmallMTiledNTF32,
 	NNMetalMatMulMixedCount,
 } NNMetalMatMulMixedPipeline;
 static pthread_once_t nnMetalTensorMatMulMixedOnce = PTHREAD_ONCE_INIT;
@@ -620,6 +628,25 @@ typedef enum {
 static pthread_once_t nnMetalTensorConcatOnce = PTHREAD_ONCE_INIT;
 static id<MTLComputePipelineState> nnMetalTensorConcatPipelines[NNMetalTensorConcatCount];
 static char nnMetalTensorConcatError[1024];
+typedef enum {
+	NNMetalTensorAddRMSNormF32,
+	NNMetalTensorAddRMSNormF16,
+	NNMetalTensorAddRMSNormCount,
+} NNMetalTensorAddRMSNormPipeline;
+static pthread_once_t nnMetalTensorAddRMSNormOnce = PTHREAD_ONCE_INIT;
+static id<MTLComputePipelineState> nnMetalTensorAddRMSNormPipelines[NNMetalTensorAddRMSNormCount];
+static char nnMetalTensorAddRMSNormError[1024];
+typedef enum {
+	NNMetalTensorArgMaxF32,
+	NNMetalTensorArgMaxF16,
+	NNMetalTensorArgMaxStage1F32,
+	NNMetalTensorArgMaxStage1F16,
+	NNMetalTensorArgMaxStage2,
+	NNMetalTensorArgMaxCount,
+} NNMetalTensorArgMaxPipeline;
+static pthread_once_t nnMetalTensorArgMaxOnce = PTHREAD_ONCE_INIT;
+static id<MTLComputePipelineState> nnMetalTensorArgMaxPipelines[NNMetalTensorArgMaxCount];
+static char nnMetalTensorArgMaxError[1024];
 typedef enum {
 	NNMetalTensorReduceSumLastAxis,
 	NNMetalTensorReduceSumLastAxisF16,
@@ -891,6 +918,12 @@ static void nn_metal_initialize_tensor_matmul_mixed(void) {
 			[NNMetalMatMulF16ActRowRTF32] = @"nn_matmul_f16_act_row_nt_f32",
 			[NNMetalMatMulF16ActTiledNNF32] = @"nn_matmul_f16_act_tiled_nn_f32",
 			[NNMetalMatMulF16ActTiledNTF32] = @"nn_matmul_f16_act_tiled_nt_f32",
+			[NNMetalMatMulF16ActSmallMNT] = @"nn_matmul_f16_act_small_m_nt",
+			[NNMetalMatMulF16ActSmallMNTF32] = @"nn_matmul_f16_act_small_m_nt_f32",
+			[NNMetalMatMulF16ActSmallMTiledNN] = @"nn_matmul_f16_act_small_m_tiled_nn",
+			[NNMetalMatMulF16ActSmallMTiledNNF32] = @"nn_matmul_f16_act_small_m_tiled_nn_f32",
+			[NNMetalMatMulF16ActSmallMTiledNT] = @"nn_matmul_f16_act_small_m_tiled_nt",
+			[NNMetalMatMulF16ActSmallMTiledNTF32] = @"nn_matmul_f16_act_small_m_tiled_nt_f32",
 		};
 		for (NSUInteger i = 0; i < NNMetalMatMulMixedCount; i++) {
 			nnMetalTensorMatMulMixedPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1282,6 +1315,75 @@ static void nn_metal_initialize_tensor_layernorm(void) {
 				nnMetalTensorLayerNormChFirstPipeline = nil;
 				[nnMetalTensorLayerNormChFirstF16Pipeline release];
 				nnMetalTensorLayerNormChFirstF16Pipeline = nil;
+			}
+		}
+		[library release];
+	}
+}
+
+// Tensor AddRMSNorm pipelines compile lazily with fastMathEnabled = NO.
+static void nn_metal_initialize_tensor_add_rmsnorm(void) {
+	@autoreleasepool {
+		NSError *error = nil;
+		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorAddRMSNormSource];
+		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+		[options setFastMathEnabled:NO];
+		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
+		[options release];
+		if (library == nil) {
+			nn_metal_set_error_ns([NSString stringWithFormat:@"metal: compile tensor AddRMSNorm library: %@", [error localizedDescription]]);
+			strlcpy(nnMetalTensorAddRMSNormError, nnMetalLastError, sizeof(nnMetalTensorAddRMSNormError));
+			return;
+		}
+		NSString *names[NNMetalTensorAddRMSNormCount] = {
+			[NNMetalTensorAddRMSNormF32] = @"nn_tensor_add_rms_norm",
+			[NNMetalTensorAddRMSNormF16] = @"nn_tensor_add_rms_norm_f16",
+		};
+		for (NSUInteger i = 0; i < NNMetalTensorAddRMSNormCount; i++) {
+			nnMetalTensorAddRMSNormPipelines[i] = nn_metal_new_pipeline(library, names[i]);
+			if (nnMetalTensorAddRMSNormPipelines[i] == nil) {
+				strlcpy(nnMetalTensorAddRMSNormError, nnMetalLastError, sizeof(nnMetalTensorAddRMSNormError));
+				for (NSUInteger j = 0; j < i; j++) {
+					[nnMetalTensorAddRMSNormPipelines[j] release];
+					nnMetalTensorAddRMSNormPipelines[j] = nil;
+				}
+				break;
+			}
+		}
+		[library release];
+	}
+}
+
+// Tensor ArgMax pipelines compile lazily with fastMathEnabled = NO.
+static void nn_metal_initialize_tensor_argmax(void) {
+	@autoreleasepool {
+		NSError *error = nil;
+		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorArgMaxSource];
+		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+		[options setFastMathEnabled:NO];
+		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
+		[options release];
+		if (library == nil) {
+			nn_metal_set_error_ns([NSString stringWithFormat:@"metal: compile tensor ArgMax library: %@", [error localizedDescription]]);
+			strlcpy(nnMetalTensorArgMaxError, nnMetalLastError, sizeof(nnMetalTensorArgMaxError));
+			return;
+		}
+		NSString *names[NNMetalTensorArgMaxCount] = {
+			[NNMetalTensorArgMaxF32] = @"nn_tensor_argmax_f32",
+			[NNMetalTensorArgMaxF16] = @"nn_tensor_argmax_f16",
+			[NNMetalTensorArgMaxStage1F32] = @"nn_tensor_argmax_stage1_f32",
+			[NNMetalTensorArgMaxStage1F16] = @"nn_tensor_argmax_stage1_f16",
+			[NNMetalTensorArgMaxStage2] = @"nn_tensor_argmax_stage2",
+		};
+		for (NSUInteger i = 0; i < NNMetalTensorArgMaxCount; i++) {
+			nnMetalTensorArgMaxPipelines[i] = nn_metal_new_pipeline(library, names[i]);
+			if (nnMetalTensorArgMaxPipelines[i] == nil) {
+				strlcpy(nnMetalTensorArgMaxError, nnMetalLastError, sizeof(nnMetalTensorArgMaxError));
+				for (NSUInteger j = 0; j < i; j++) {
+					[nnMetalTensorArgMaxPipelines[j] release];
+					nnMetalTensorArgMaxPipelines[j] = nil;
+				}
+				break;
 			}
 		}
 		[library release];
@@ -3758,8 +3860,20 @@ static int nn_metal_scope_encode_tensor_resize_2d_common(
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
-		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
-		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		if (!isBicubic && isFloat16) {
+			MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
+			uint32_t gridX = (params.outW + 3u) / 4u;
+			NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+			NSUInteger targetX = (params.outH > 1u) ? (NSUInteger)32 : maxTG;
+			NSUInteger tgX = MIN((NSUInteger)gridX, MIN(targetX, MIN(maxTG, limits.width)));
+			NSUInteger tgY = MIN((NSUInteger)params.outH, MIN(maxTG / tgX, limits.height));
+			NSUInteger tgZ = MIN((NSUInteger)params.outer, MIN(maxTG / (tgX * tgY), limits.depth));
+			[encoder dispatchThreads:MTLSizeMake(gridX, params.outH, params.outer)
+				threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
+		} else {
+			NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+			[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		}
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
@@ -4729,6 +4843,241 @@ int nn_metal_scope_encode_tensor_layernorm_channel_first(
 		if (biasRecord != NULL) {
 			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
 		}
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_tensor_add_rmsnorm(
+	NNMetalScope scope,
+	NNMetalBuffer residualOut,
+	NNMetalBuffer normOut,
+	NNMetalBuffer residual,
+	NNMetalBuffer x,
+	NNMetalBuffer weight,
+	uint32_t rows,
+	uint32_t width,
+	float epsilon,
+	uint32_t weightDType,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *resOutRecord = nn_metal_buffer_record(residualOut);
+	NNMetalBufferRecord *normOutRecord = nn_metal_buffer_record(normOut);
+	NNMetalBufferRecord *resRecord = nn_metal_buffer_record(residual);
+	NNMetalBufferRecord *xRecord = nn_metal_buffer_record(x);
+	NNMetalBufferRecord *weightRecord = nn_metal_buffer_record(weight);
+
+	if (scopeRecord == NULL || resOutRecord == NULL || normOutRecord == NULL ||
+		resRecord == NULL || xRecord == NULL || weightRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor AddRMSNorm: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || rows == 0u || width == 0u ||
+		!(epsilon > 0.0f && epsilon <= FLT_MAX) ||
+		weightDType > 2u || isFloat16 > 1u ||
+		resOutRecord == normOutRecord ||
+		normOutRecord == resRecord || normOutRecord == xRecord || normOutRecord == weightRecord ||
+		resOutRecord == xRecord || resOutRecord == weightRecord) {
+		nn_metal_set_error("metal: encode tensor AddRMSNorm: invalid state, alias, dimensions, epsilon or dtype");
+		return NNMetalStatusError;
+	}
+	uint64_t total = (uint64_t)rows * (uint64_t)width;
+	if (total > UINT32_MAX) {
+		nn_metal_set_error("metal: encode tensor AddRMSNorm: element count exceeds uint32");
+		return NNMetalStatusError;
+	}
+	uint64_t elemBytes = isFloat16 ? sizeof(uint16_t) : sizeof(float);
+	uint64_t bytes = total * elemBytes;
+	if (bytes != resRecord->bytes || bytes != xRecord->bytes ||
+		bytes != resOutRecord->bytes || bytes != normOutRecord->bytes) {
+		nn_metal_set_error("metal: encode tensor AddRMSNorm: buffer length mismatch");
+		return NNMetalStatusError;
+	}
+	uint64_t weightElemBytes = (weightDType == 0u) ? sizeof(float) : sizeof(uint16_t);
+	if ((uint64_t)width * weightElemBytes != weightRecord->bytes) {
+		nn_metal_set_error("metal: encode tensor AddRMSNorm: weight buffer length mismatch");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalTensorAddRMSNormOnce, nn_metal_initialize_tensor_add_rmsnorm);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorAddRMSNormPipelines[isFloat16 ? NNMetalTensorAddRMSNormF16 : NNMetalTensorAddRMSNormF32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorAddRMSNormError[0] != '\0' ? nnMetalTensorAddRMSNormError : "metal: AddRMSNorm pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor AddRMSNorm");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		uint32_t epsilonBits = 0;
+		memcpy(&epsilonBits, &epsilon, sizeof(epsilonBits));
+		uint32_t params[3] = { width, epsilonBits, weightDType };
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:resRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:xRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:weightRecord->value offset:0 atIndex:2];
+		[encoder setBuffer:resOutRecord->value offset:0 atIndex:3];
+		[encoder setBuffer:normOutRecord->value offset:0 atIndex:4];
+		[encoder setBytes:params length:sizeof(params) atIndex:5];
+		NSUInteger tgSize = 256;
+		if (width <= 32u) {
+			tgSize = 32;
+		} else if (width <= 64u) {
+			tgSize = 64;
+		} else if (width <= 128u) {
+			tgSize = 128;
+		}
+		tgSize = MIN(tgSize, [pipeline maxTotalThreadsPerThreadgroup]);
+		[encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, resRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, xRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resOutRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, normOutRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_tensor_argmax(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t cols,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+
+	if (scopeRecord == NULL || inputRecord == NULL || resultRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor ArgMax: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || inputRecord == resultRecord ||
+		rows == 0u || cols == 0u || cols > (uint32_t)INT32_MAX || isFloat16 > 1u) {
+		nn_metal_set_error("metal: encode tensor ArgMax: invalid state, alias, dimensions or dtype");
+		return NNMetalStatusError;
+	}
+	uint64_t total = (uint64_t)rows * (uint64_t)cols;
+	if (total > UINT32_MAX) {
+		nn_metal_set_error("metal: encode tensor ArgMax: element count exceeds uint32");
+		return NNMetalStatusError;
+	}
+	uint64_t elemBytes = isFloat16 ? sizeof(uint16_t) : sizeof(float);
+	if (inputRecord->bytes != total * elemBytes || resultRecord->bytes != (uint64_t)rows * sizeof(int32_t)) {
+		nn_metal_set_error("metal: encode tensor ArgMax: buffer length mismatch");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalTensorArgMaxOnce, nn_metal_initialize_tensor_argmax);
+	typedef struct {
+		uint32_t rows;
+		uint32_t cols;
+		uint32_t numGroups;
+	} NNArgMaxParams;
+
+	int useTwoStage = (cols >= 8192u && rows <= 8u);
+	if (!useTwoStage) {
+		id<MTLComputePipelineState> pipeline = nnMetalTensorArgMaxPipelines[isFloat16 ? NNMetalTensorArgMaxF16 : NNMetalTensorArgMaxF32];
+		if (pipeline == nil) {
+			nn_metal_set_error(nnMetalTensorArgMaxError[0] != '\0' ? nnMetalTensorArgMaxError : "metal: ArgMax pipeline is unavailable");
+			return NNMetalStatusError;
+		}
+		@autoreleasepool {
+			id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor ArgMax");
+			if (encoder == nil) {
+				return NNMetalStatusError;
+			}
+			NNArgMaxParams params = { rows, cols, 1u };
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+			[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
+			[encoder setBytes:&params length:sizeof(params) atIndex:2];
+			NSUInteger tgSize = 256;
+			if (cols <= 32u) {
+				tgSize = 32;
+			} else if (cols <= 64u) {
+				tgSize = 64;
+			} else if (cols <= 128u) {
+				tgSize = 128;
+			}
+			tgSize = MIN(tgSize, [pipeline maxTotalThreadsPerThreadgroup]);
+			[encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+			nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+		}
+		return NNMetalStatusSuccess;
+	}
+
+	id<MTLComputePipelineState> stage1 = nnMetalTensorArgMaxPipelines[isFloat16 ? NNMetalTensorArgMaxStage1F16 : NNMetalTensorArgMaxStage1F32];
+	id<MTLComputePipelineState> stage2 = nnMetalTensorArgMaxPipelines[NNMetalTensorArgMaxStage2];
+	if (stage1 == nil || stage2 == nil) {
+		nn_metal_set_error(nnMetalTensorArgMaxError[0] != '\0' ? nnMetalTensorArgMaxError : "metal: ArgMax pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+
+	uint32_t workItems = ((cols & 3u) == 0u) ? (cols >> 2) : cols;
+	uint32_t numGroups = (workItems + 511u) / 512u;
+	if (numGroups < 2u) {
+		numGroups = 2u;
+	}
+	if (numGroups > 64u) {
+		numGroups = 64u;
+	}
+	uint64_t neededScratch = (uint64_t)rows * (uint64_t)numGroups * 8ull;
+	const uint64_t defaultScratch = 1025ull * sizeof(float) * 2ull;
+	if (neededScratch < defaultScratch) {
+		neededScratch = defaultScratch;
+	}
+
+	@autoreleasepool {
+		if (scopeRecord->scratchBuffer == nil || scopeRecord->scratchBytes < neededScratch) {
+			id<MTLBuffer> scratch = [nnMetalDevice newBufferWithLength:(NSUInteger)neededScratch options:MTLResourceStorageModePrivate];
+			if (scratch == nil) {
+				nn_metal_set_error("metal: encode tensor ArgMax: allocate scratch buffer failed");
+				return NNMetalStatusError;
+			}
+			if (scopeRecord->retainedScratch == nil) {
+				scopeRecord->retainedScratch = [[NSMutableArray alloc] init];
+			}
+			[scopeRecord->retainedScratch addObject:scratch];
+			scopeRecord->scratchBuffer = scratch;
+			scopeRecord->scratchBytes = neededScratch;
+			[scratch release];
+		}
+
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor ArgMax");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		NNArgMaxParams params = { rows, cols, numGroups };
+
+		NSUInteger tg1 = MIN((NSUInteger)256, [stage1 maxTotalThreadsPerThreadgroup]);
+		[encoder setComputePipelineState:stage1];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:1];
+		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		[encoder dispatchThreadgroups:MTLSizeMake(numGroups, rows, 1) threadsPerThreadgroup:MTLSizeMake(tg1, 1, 1)];
+
+		NSUInteger tg2 = ((NSUInteger)numGroups + 31u) & ~(NSUInteger)31u;
+		if (tg2 < 32u) {
+			tg2 = 32u;
+		}
+		if (tg2 > 256u) {
+			tg2 = 256u;
+		}
+		tg2 = MIN(tg2, [stage2 maxTotalThreadsPerThreadgroup]);
+		[encoder setComputePipelineState:stage2];
+		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:0];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		[encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg2, 1, 1)];
+
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
 	return NNMetalStatusSuccess;
@@ -7318,6 +7667,8 @@ int nn_metal_scope_encode_matmul_f16_act(
 	uint64_t rightBytes = 0;
 	uint64_t resultBytes = 0;
 	int useRowRT = 0;
+	int useSmallMNT = 0;
+	int useSmallMTiled = 0;
 	int useTiled = 0;
 	NSUInteger pipelineIndex = 0;
 
@@ -7338,12 +7689,30 @@ int nn_metal_scope_encode_matmul_f16_act(
 
 	pthread_once(&nnMetalTensorMatMulMixedOnce, nn_metal_initialize_tensor_matmul_mixed);
 	useRowRT = (dimensions.resultRows == 1 && dimensions.variant == 2);
-	useTiled = (!useRowRT &&
+	useSmallMNT = (!useRowRT &&
+		dimensions.variant == 2 &&
+		dimensions.resultRows >= 2 &&
+		dimensions.resultRows <= 8 &&
+		dimensions.leftCols >= 8);
+	useSmallMTiled = (!useRowRT && !useSmallMNT &&
+		dimensions.resultRows >= 2 &&
+		dimensions.resultRows <= 16 &&
+		dimensions.resultCols >= 8 &&
+		dimensions.leftCols >= 8);
+	useTiled = (!useRowRT && !useSmallMNT && !useSmallMTiled &&
 		dimensions.resultCols >= 8 &&
 		dimensions.leftCols >= 8 &&
-		(dimensions.variant == 0 ? dimensions.resultRows >= 4 : dimensions.resultRows >= 8));
+		dimensions.resultRows > 16);
 	if (useRowRT) {
 		pipelineIndex = (outFloat32 != 0u) ? NNMetalMatMulF16ActRowRTF32 : NNMetalMatMulF16ActRowRT;
+	} else if (useSmallMNT) {
+		pipelineIndex = (outFloat32 != 0u) ? NNMetalMatMulF16ActSmallMNTF32 : NNMetalMatMulF16ActSmallMNT;
+	} else if (useSmallMTiled) {
+		if (outFloat32 != 0u) {
+			pipelineIndex = (dimensions.variant == 2) ? NNMetalMatMulF16ActSmallMTiledNTF32 : NNMetalMatMulF16ActSmallMTiledNNF32;
+		} else {
+			pipelineIndex = (dimensions.variant == 2) ? NNMetalMatMulF16ActSmallMTiledNT : NNMetalMatMulF16ActSmallMTiledNN;
+		}
 	} else if (useTiled) {
 		if (outFloat32 != 0u) {
 			pipelineIndex = (dimensions.variant == 2) ? NNMetalMatMulF16ActTiledNTF32 : NNMetalMatMulF16ActTiledNNF32;
@@ -7378,6 +7747,57 @@ int nn_metal_scope_encode_matmul_f16_act(
 			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
 			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
 			[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+		}
+		return NNMetalStatusSuccess;
+	}
+
+	if (useSmallMNT) {
+		NSUInteger threads = 128;
+		if (threads > limits.width || threads > [pipeline maxTotalThreadsPerThreadgroup]) {
+			nn_metal_set_error("metal: encode f16 act small-M NT matmul: threadgroup size exceeds Metal limits");
+			return NNMetalStatusError;
+		}
+		@autoreleasepool {
+			encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode f16 act small-M NT matmul");
+			if (encoder == nil) {
+				return NNMetalStatusError;
+			}
+			NSUInteger groupWidth = ((NSUInteger)dimensions.resultCols + 3) / 4;
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:leftRecord->value offset:0 atIndex:0];
+			[encoder setBuffer:rightRecord->value offset:0 atIndex:1];
+			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
+			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
+			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+		}
+		return NNMetalStatusSuccess;
+	}
+
+	if (useSmallMTiled) {
+		NSUInteger threads = 64;
+		if (threads > limits.width || threads > [pipeline maxTotalThreadsPerThreadgroup]) {
+			nn_metal_set_error("metal: encode f16 act small-M tiled matmul: threadgroup size exceeds Metal limits");
+			return NNMetalStatusError;
+		}
+		@autoreleasepool {
+			encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode f16 act small-M tiled matmul");
+			if (encoder == nil) {
+				return NNMetalStatusError;
+			}
+			NSUInteger groupWidth = ((NSUInteger)dimensions.resultCols + 15) / 16;
+			NSUInteger groupHeight = ((NSUInteger)dimensions.resultRows + 15) / 16;
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:leftRecord->value offset:0 atIndex:0];
+			[encoder setBuffer:rightRecord->value offset:0 atIndex:1];
+			[encoder setBuffer:resultRecord->value offset:0 atIndex:2];
+			[encoder setBytes:&dimensions length:sizeof(dimensions) atIndex:3];
+			[encoder dispatchThreadgroups:MTLSizeMake(groupWidth, groupHeight, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 			nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
 			nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
 			nn_metal_scope_retain_buffer(scopeRecord, resultRecord);

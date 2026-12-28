@@ -41,6 +41,8 @@ type commandBuffer interface {
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeLayerNormChannelFirst(input, weight, bias, destination allocation, batch, channels, spatial uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
+	encodeAddRMSNorm(residualOut, normOut, residual, x, weight allocation, rows, width uint32, epsilon float32, ioDType, weightDType DType) (err error)
+	encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) (err error)
 	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error)
 	encodePool2D(input, destination allocation, spec device.Pool2DSpec) (err error)
 	encodeConv2D(input, weights, bias, destination allocation, spec device.Conv2DSpec) (err error)
@@ -269,6 +271,31 @@ func (m metalCommandBuffer) encodeLayerNormChannelFirst(input, weight, bias, des
 		layerNormDTypeTag(weightDType),
 		layerNormDTypeTag(biasDType),
 		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeAddRMSNorm(residualOut, normOut, residual, x, weight allocation, rows, width uint32, epsilon float32, ioDType, weightDType DType) (err error) {
+	return m.EncodeTensorAddRMSNorm(
+		residualOut.(*device.Buffer),
+		normOut.(*device.Buffer),
+		residual.(*device.Buffer),
+		x.(*device.Buffer),
+		weight.(*device.Buffer),
+		rows,
+		width,
+		epsilon,
+		layerNormDTypeTag(weightDType),
+		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) (err error) {
+	return m.EncodeTensorArgMax(
+		input.(*device.Buffer),
+		destination.(*device.Buffer),
+		rows,
+		cols,
+		inputDType == Float16,
 	)
 }
 

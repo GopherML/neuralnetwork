@@ -25,11 +25,14 @@ const (
 	// 2-byte IEEE-754 binary16 scale, 2-byte IEEE-754 binary16 minimum, and 16
 	// packed uint8 unsigned nibble pairs in GGUF split-half order).
 	Q4_1
+	// Int32 is contiguous 32-bit signed integer storage (4 bytes per element,
+	// little-endian on host byte transfers).
+	Int32
 )
 
 // Valid reports whether d is a supported tensor element type.
 func (d DType) Valid() (ok bool) {
-	return d == Float32 || d == Float16 || d == BFloat16 || d == Q8_0 || d == Q4_0 || d == Q4_1
+	return d == Float32 || d == Float16 || d == BFloat16 || d == Q8_0 || d == Q4_0 || d == Q4_1 || d == Int32
 }
 
 // IsQuantized reports whether d is a block-quantized storage format.
@@ -41,7 +44,7 @@ func (d DType) IsQuantized() (ok bool) {
 // invalid or block-quantized (use BlockSize and BlockBytes for quantized types).
 func (d DType) Bytes() (size uint64) {
 	switch d {
-	case Float32:
+	case Float32, Int32:
 		return 4
 	case Float16, BFloat16:
 		return 2
@@ -51,11 +54,10 @@ func (d DType) Bytes() (size uint64) {
 }
 
 // BlockSize returns the number of logical elements per storage block (1 for
-// scalar floating-point dtypes, 32 for Q8_0, Q4_0, and Q4_1), or zero if d is
-// invalid.
+// scalar dtypes, 32 for Q8_0, Q4_0, and Q4_1), or zero if d is invalid.
 func (d DType) BlockSize() (size uint64) {
 	switch d {
-	case Float32, Float16, BFloat16:
+	case Float32, Float16, BFloat16, Int32:
 		return 1
 	case Q8_0, Q4_0, Q4_1:
 		return QuantBlockSize
@@ -67,7 +69,7 @@ func (d DType) BlockSize() (size uint64) {
 // BlockBytes returns the byte size of one storage block of d, or zero if d is invalid.
 func (d DType) BlockBytes() (size uint64) {
 	switch d {
-	case Float32:
+	case Float32, Int32:
 		return 4
 	case Float16, BFloat16:
 		return 2
@@ -97,6 +99,8 @@ func (d DType) String() (name string) {
 		return "q4_0"
 	case Q4_1:
 		return "q4_1"
+	case Int32:
+		return "int32"
 	default:
 		return "invalid"
 	}
@@ -104,6 +108,10 @@ func (d DType) String() (name string) {
 
 func (d DType) is16Bit() (ok bool) {
 	return d == Float16 || d == BFloat16
+}
+
+func (d DType) isFloating() (ok bool) {
+	return d == Float32 || d == Float16 || d == BFloat16
 }
 
 // Float32ToFloat16 converts an IEEE-754 binary32 value to IEEE-754 binary16
