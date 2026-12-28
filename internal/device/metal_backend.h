@@ -214,6 +214,24 @@ int nn_metal_scope_encode_tensor_slice_axis(
 typedef struct {
 	uint32_t rank;
 	uint32_t count;
+	uint32_t mode;
+	float constantValue;
+	uint32_t inDims[6];
+	uint32_t outDims[6];
+	uint32_t inStrides[6];
+	uint32_t outStrides[6];
+	int32_t padBegin[6];
+} NNMetalPadParams;
+int nn_metal_scope_encode_tensor_pad(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	NNMetalPadParams params,
+	uint32_t isFloat16
+);
+typedef struct {
+	uint32_t rank;
+	uint32_t count;
 	uint32_t dims[6];
 	uint32_t outStrides[6];
 	uint32_t condStrides[6];

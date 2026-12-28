@@ -916,6 +916,54 @@ func (s *Scope) EncodeTensorReduceSum(input, result *Buffer, outer, axisSize, in
 	return err
 }
 
+// EncodeTensorPad appends an N-D tensor padding operation (constant, reflect,
+// or edge mode, up to 6D) into a disjoint destination buffer.
+func (s *Scope) EncodeTensorPad(input, result *Buffer, spec PadSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "pad input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "pad destination"); err != nil {
+		return err
+	}
+	if input == result || spec.Rank == 0 || spec.Rank > PadMaxRank || spec.Count == 0 ||
+		spec.Mode > PadModeEdge {
+		return errors.New("device: invalid pad destination, rank, count or mode")
+	}
+	var elemBytes uint64 = 4
+	if spec.Float16 {
+		elemBytes = 2
+	}
+	var (
+		inTotal  uint64 = 1
+		outTotal uint64 = 1
+	)
+	for d := range spec.Rank {
+		if spec.InDims[d] == 0 || spec.OutDims[d] == 0 {
+			return errors.New("device: pad dimensions must be positive")
+		}
+		inTotal *= uint64(spec.InDims[d])
+		outTotal *= uint64(spec.OutDims[d])
+		if inTotal > math.MaxUint32 || outTotal > math.MaxUint32 {
+			return errors.New("device: pad element count exceeds uint32")
+		}
+	}
+	if outTotal != uint64(spec.Count) ||
+		input.bytes != inTotal*elemBytes ||
+		result.bytes != outTotal*elemBytes {
+		return errors.New("device: pad buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorPad(s.handle, input.handle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor pad: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorSliceAxis appends a strided axis slice of a non-quantized tensor
 // into a disjoint destination buffer.
 func (s *Scope) EncodeTensorSliceAxis(input, result *Buffer, spec SliceAxisSpec) (err error) {

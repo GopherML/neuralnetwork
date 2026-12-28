@@ -102,6 +102,9 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		{name: "encodeTensorSliceAxis", fn: func() error {
 			return runtimeBackend.encodeTensorSliceAxis(nil, nil, nil, SliceAxisSpec{})
 		}},
+		{name: "encodeTensorPad", fn: func() error {
+			return runtimeBackend.encodeTensorPad(nil, nil, nil, PadSpec{})
+		}},
 		{name: "encodeTensorWhere", fn: func() error {
 			return runtimeBackend.encodeTensorWhere(nil, nil, nil, nil, nil, WhereSpec{})
 		}},

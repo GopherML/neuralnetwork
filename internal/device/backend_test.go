@@ -758,6 +758,10 @@ func (b *testBackend) encodeTensorSliceAxis(_, _, _ any, _ SliceAxisSpec) (err e
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorPad(_, _, _ any, _ PadSpec) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorWhere(_, _, _, _, _ any, _ WhereSpec) (err error) {
 	return b.encodeErr
 }

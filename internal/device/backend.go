@@ -36,6 +36,7 @@ type backend interface {
 	encodeTensorBroadcast(scope, left, right, result any, operation BroadcastOperation, spec BroadcastSpec) (err error)
 	encodeTensorReduceSum(scope, input, result any, outer, axisSize, inner uint32, float16 bool) (err error)
 	encodeTensorSliceAxis(scope, input, result any, spec SliceAxisSpec) (err error)
+	encodeTensorPad(scope, input, result any, spec PadSpec) (err error)
 	encodeTensorWhere(scope, condition, x, y, result any, spec WhereSpec) (err error)
 	encodeTensorSoftmax(scope, input, result any, outer, axisSize, inner uint32) (err error)
 	encodeTensorSoftmaxFloat16(scope, input, result any, outer, axisSize, inner uint32) (err error)

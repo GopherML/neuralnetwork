@@ -1110,6 +1110,54 @@ func (m *metalBackend) encodeTensorReduceSum(scope, input, result any, outer, ax
 	return nil
 }
 
+func (m *metalBackend) encodeTensorPad(scope, input, result any, spec PadSpec) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalPadParams
+		isFloat16    C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.rank = C.uint32_t(spec.Rank)
+	params.count = C.uint32_t(spec.Count)
+	params.mode = C.uint32_t(spec.Mode)
+	params.constantValue = C.float(spec.ConstantValue)
+	for i := range PadMaxRank {
+		params.inDims[i] = C.uint32_t(spec.InDims[i])
+		params.outDims[i] = C.uint32_t(spec.OutDims[i])
+		params.inStrides[i] = C.uint32_t(spec.InStrides[i])
+		params.outStrides[i] = C.uint32_t(spec.OutStrides[i])
+		params.padBegin[i] = C.int32_t(spec.PadBegin[i])
+	}
+	if spec.Float16 {
+		isFloat16 = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_pad(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		params,
+		isFloat16,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor pad")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorSliceAxis(scope, input, result any, spec SliceAxisSpec) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope

@@ -1464,6 +1464,101 @@ func matchesReducedShape(srcShape, dstShape []int64, axis int) (ok bool) {
 	return false
 }
 
+// PadMode selects how out-of-bounds coordinates are resolved by Scope.Pad.
+type PadMode uint32
+
+const (
+	// PadModeConstant fills out-of-bounds positions with constantValue.
+	PadModeConstant PadMode = iota
+	// PadModeReflect mirrors input values without repeating edge elements.
+	PadModeReflect
+	// PadModeEdge clamps out-of-bounds coordinates to the nearest edge element.
+	PadModeEdge
+)
+
+// Pad records an N-D tensor padding operation (up to 6D) from src into dst
+// using ONNX-layout pads [begin_0..begin_{r-1}, end_0..end_{r-1}]. Both src
+// and dst must be disjoint, initialized (for src), and have matching Float32 or
+// Float16 dtype. Negative pad values (cropping) are supported.
+func (s *Scope) Pad(dst, src *Tensor, pads []int64, mode PadMode, constantValue float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if src == nil || src.state == nil || dst == nil || dst.state == nil {
+		return state.reject("pad", fmt.Errorf("%w: missing source or destination", ErrInvalid))
+	}
+	if mode > PadModeEdge {
+		return state.reject("pad", fmt.Errorf("%w: unsupported pad mode %d", ErrInvalid, mode))
+	}
+	var (
+		srcStorage = src.state.storage
+		dstStorage = dst.state.storage
+	)
+	if srcStorage.dtype != dstStorage.dtype || (srcStorage.dtype != Float32 && srcStorage.dtype != Float16) {
+		return state.reject("pad", fmt.Errorf("%w: pad requires matching float32 or float16 tensors", ErrInvalid))
+	}
+	if srcStorage == dstStorage {
+		return state.reject("pad", fmt.Errorf("%w: pad destination must not alias source", ErrInvalid))
+	}
+	var (
+		srcShape = src.state.shape
+		dstShape = dst.state.shape
+		rank     = len(srcShape)
+	)
+	if rank == 0 || rank > device.PadMaxRank || len(dstShape) != rank {
+		return state.reject("pad", fmt.Errorf("%w: pad requires matching rank in [1, %d], got %d and %d", ErrInvalid, device.PadMaxRank, rank, len(dstShape)))
+	}
+	if len(pads) != 2*rank {
+		return state.reject("pad", fmt.Errorf("%w: pad requires %d pad entries for rank %d, got %d", ErrInvalid, 2*rank, rank, len(pads)))
+	}
+	var spec = device.PadSpec{
+		Rank:          uint32(rank),
+		Mode:          device.PadMode(mode),
+		ConstantValue: constantValue,
+		Float16:       srcStorage.dtype == Float16,
+	}
+	var outTotal uint64 = 1
+	for d := range rank {
+		var (
+			inDim    = srcShape[d]
+			padBegin = pads[d]
+			padEnd   = pads[rank+d]
+			wantOut  = inDim + padBegin + padEnd
+		)
+		if inDim <= 0 || inDim > math.MaxUint32 || dstShape[d] <= 0 || dstShape[d] > math.MaxUint32 {
+			return state.reject("pad", fmt.Errorf("%w: pad dimension out of uint32 range", ErrInvalid))
+		}
+		if padBegin < math.MinInt32 || padBegin > math.MaxInt32 || wantOut != dstShape[d] {
+			return state.reject("pad", fmt.Errorf("%w: pad axis %d output dim %d != expected %d", ErrInvalid, d, dstShape[d], wantOut))
+		}
+		spec.InDims[d] = uint32(inDim)
+		spec.OutDims[d] = uint32(dstShape[d])
+		spec.PadBegin[d] = int32(padBegin)
+		outTotal *= uint64(dstShape[d])
+		if outTotal > math.MaxUint32 {
+			return state.reject("pad", fmt.Errorf("%w: pad output element count exceeds uint32", ErrInvalid))
+		}
+	}
+	spec.Count = uint32(outTotal)
+	spec.InStrides[rank-1] = 1
+	spec.OutStrides[rank-1] = 1
+	for d := rank - 2; d >= 0; d-- {
+		spec.InStrides[d] = spec.InStrides[d+1] * spec.InDims[d+1]
+		spec.OutStrides[d] = spec.OutStrides[d+1] * spec.OutDims[d+1]
+	}
+	if err = state.acquire(dst, src); err != nil {
+		return state.reject("pad", err)
+	}
+	if err = state.commands.encodePad(srcStorage.buffer, dstStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode pad: %w", err)
+	}
+	return nil
+}
+
 // SliceAxis copies destination.Shape()[axis] elements along axis from input
 // starting at start with stride step into destination. Negative axes normalize
 // as axis + len(input.Shape()). Non-quantized tensors (Float32, Float16,

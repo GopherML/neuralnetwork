@@ -17,6 +17,7 @@
 #include "matmul_f32_metal_source.h"
 #include "matmul_mixed_metal_source.h"
 #include "matmul_quant_metal_source.h"
+#include "pad_metal_source.h"
 #include "pool2d_metal_source.h"
 #include "reduce_sum_metal_source.h"
 #include "resize_metal_source.h"
@@ -514,6 +515,14 @@ static id<MTLComputePipelineState> nnMetalTensorLayerNormPipeline = nil;
 static id<MTLComputePipelineState> nnMetalTensorLayerNormF16Pipeline = nil;
 static id<MTLComputePipelineState> nnMetalTensorLayerNormChFirstPipeline = nil;
 static id<MTLComputePipelineState> nnMetalTensorLayerNormChFirstF16Pipeline = nil;
+typedef enum {
+	NNMetalTensorPadF32,
+	NNMetalTensorPadF16,
+	NNMetalTensorPadCount,
+} NNMetalTensorPadPipeline;
+static pthread_once_t nnMetalTensorPadOnce = PTHREAD_ONCE_INIT;
+static id<MTLComputePipelineState> nnMetalTensorPadPipelines[NNMetalTensorPadCount];
+static char nnMetalTensorPadError[1024];
 static char nnMetalTensorLayerNormError[1024];
 typedef enum {
 	NNMetalTensorBatchNorm,
@@ -1224,6 +1233,39 @@ static void nn_metal_initialize_tensor_slice_axis(void) {
 	}
 }
 
+// Tensor pad pipelines compile lazily with fastMathEnabled = NO.
+static void nn_metal_initialize_tensor_pad(void) {
+	@autoreleasepool {
+		NSError *error = nil;
+		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorPadSource];
+		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+		[options setFastMathEnabled:NO];
+		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
+		[options release];
+		if (library == nil) {
+			nn_metal_set_error_ns([NSString stringWithFormat:@"metal: compile tensor pad library: %@", [error localizedDescription]]);
+			strlcpy(nnMetalTensorPadError, nnMetalLastError, sizeof(nnMetalTensorPadError));
+			return;
+		}
+		NSString *names[NNMetalTensorPadCount] = {
+			[NNMetalTensorPadF32] = @"nn_tensor_pad_f32",
+			[NNMetalTensorPadF16] = @"nn_tensor_pad_f16",
+		};
+		for (NSUInteger i = 0; i < NNMetalTensorPadCount; i++) {
+			nnMetalTensorPadPipelines[i] = nn_metal_new_pipeline(library, names[i]);
+			if (nnMetalTensorPadPipelines[i] == nil) {
+				strlcpy(nnMetalTensorPadError, nnMetalLastError, sizeof(nnMetalTensorPadError));
+				for (NSUInteger j = 0; j < i; j++) {
+					[nnMetalTensorPadPipelines[j] release];
+					nnMetalTensorPadPipelines[j] = nil;
+				}
+				break;
+			}
+		}
+		[library release];
+	}
+}
+
 // Tensor where pipelines compile lazily with fastMathEnabled = NO.
 static void nn_metal_initialize_tensor_where(void) {
 	@autoreleasepool {
@@ -1328,6 +1370,7 @@ static void nn_metal_initialize_tensor_layernorm(void) {
 				[nnMetalTensorLayerNormChFirstPipeline release];
 				nnMetalTensorLayerNormChFirstPipeline = nil;
 				[nnMetalTensorLayerNormChFirstF16Pipeline release];
+				nnMetalTensorLayerNormChFirstF16Pipeline = nil;
 				nnMetalTensorLayerNormChFirstF16Pipeline = nil;
 			}
 		}
@@ -3536,7 +3579,7 @@ int nn_metal_scope_encode_tensor_dynamic_quantize(
 		uint32_t numGroups;
 	} NNDynamicQuantizeParams;
 
-	uint32_t numGroups = (uint32_t)(((uint64_t)count + 1023ull) / 1024ull);
+	uint32_t numGroups = (uint32_t)(((uint64_t)count + 4095ull) / 4096ull);
 	if (numGroups == 0u) {
 		numGroups = 1u;
 	}
@@ -3574,27 +3617,32 @@ int nn_metal_scope_encode_tensor_dynamic_quantize(
 		params.count = count;
 		params.numGroups = numGroups;
 
-		// Stage 1: parallel block reduction of min(0, x) and max(0, x).
+		// Stage 1: parallel block reduction of min(0, x) and max(0, x) with float4 loads.
+		// When numGroups == 1, stage1 writes (scale, zp) directly and stage2 is skipped.
 		[encoder setComputePipelineState:stage1];
 		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
 		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:1];
 		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		[encoder setBuffer:scaleRecord->value offset:0 atIndex:3];
 		[encoder dispatchThreadgroups:MTLSizeMake(numGroups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-		// Stage 2: final reduction + compute scale and zero-point.
-		[encoder setComputePipelineState:stage2];
-		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:0];
-		[encoder setBuffer:scaleRecord->value offset:0 atIndex:1];
-		[encoder setBytes:&params length:sizeof(params) atIndex:2];
-		[encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+		if (numGroups > 1u) {
+			// Stage 2: final reduction + compute scale and zero-point.
+			[encoder setComputePipelineState:stage2];
+			[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:0];
+			[encoder setBuffer:scaleRecord->value offset:0 atIndex:1];
+			[encoder setBytes:&params length:sizeof(params) atIndex:2];
+			[encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+		}
 
-		// Stage 3: quantize and shift into shiftedDst.
+		// Stage 3: vectorized quantize and shift into shiftedDst (4 elements/thread).
+		uint32_t applyThreads = (count + 3u) / 4u;
 		NSUInteger tgWidth = [apply maxTotalThreadsPerThreadgroup];
 		if (tgWidth > 256) {
 			tgWidth = 256;
 		}
-		if (tgWidth > count) {
-			tgWidth = count;
+		if (tgWidth > applyThreads) {
+			tgWidth = applyThreads;
 		}
 		if (tgWidth == 0) {
 			tgWidth = 1;
@@ -3604,7 +3652,7 @@ int nn_metal_scope_encode_tensor_dynamic_quantize(
 		[encoder setBuffer:scopeRecord->scratchBuffer offset:0 atIndex:1];
 		[encoder setBuffer:shiftedRecord->value offset:0 atIndex:2];
 		[encoder setBytes:&params length:sizeof(params) atIndex:3];
-		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
+		[encoder dispatchThreads:MTLSizeMake(applyThreads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgWidth, 1, 1)];
 
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, shiftedRecord);
@@ -4250,6 +4298,58 @@ int nn_metal_scope_encode_tensor_reduce_sum(
 			[encoder dispatchThreads:MTLSizeMake((NSUInteger)totalOut, 1, 1)
 				threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		}
+		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_tensor_pad(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	NNMetalPadParams params,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+	if (scopeRecord == NULL || inputRecord == NULL || resultRecord == NULL ||
+		scopeRecord->committed || inputRecord == resultRecord ||
+		params.rank == 0u || params.rank > 6u || params.count == 0u || params.mode > 2u) {
+		nn_metal_set_error("metal: encode tensor pad: invalid handles, rank, count or mode");
+		return NNMetalStatusError;
+	}
+	uint64_t elemBytes = (isFloat16 != 0u) ? sizeof(uint16_t) : sizeof(float);
+	if (resultRecord->bytes != (uint64_t)params.count * elemBytes) {
+		nn_metal_set_error("metal: encode tensor pad: destination buffer length mismatch");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalTensorPadOnce, nn_metal_initialize_tensor_pad);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorPadPipelines[isFloat16 != 0u ? NNMetalTensorPadF16 : NNMetalTensorPadF32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorPadError);
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor pad");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&params length:sizeof(params) atIndex:2];
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		if (threadWidth > (NSUInteger)params.count) {
+			threadWidth = (NSUInteger)params.count;
+		}
+		if (threadWidth == 0) {
+			threadWidth = 1;
+		}
+		[encoder dispatchThreads:MTLSizeMake(params.count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, inputRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
 	}
