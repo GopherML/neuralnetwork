@@ -141,11 +141,11 @@ func (s *Scope) Cast(input, destination *Tensor) (err error) {
 		srcDType   = srcStorage.dtype
 		dstDType   = dstStorage.dtype
 	)
-	if !srcDType.Valid() || srcDType.IsQuantized() {
-		return state.reject("cast", fmt.Errorf("%w: cast requires non-quantized input tensor, got %s", ErrInvalid, srcDType))
+	if !srcDType.isFloating() {
+		return state.reject("cast", fmt.Errorf("%w: cast requires floating-point input tensor, got %s", ErrInvalid, srcDType))
 	}
-	if !dstDType.Valid() || dstDType.IsQuantized() {
-		return state.reject("cast", fmt.Errorf("%w: cast requires non-quantized destination tensor, got %s", ErrInvalid, dstDType))
+	if !dstDType.isFloating() {
+		return state.reject("cast", fmt.Errorf("%w: cast requires floating-point destination tensor, got %s", ErrInvalid, dstDType))
 	}
 	if !slices.Equal(input.state.shape, destination.state.shape) {
 		return state.reject("cast", fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
@@ -1619,7 +1619,7 @@ func (s *Scope) matMul(left, right, destination *Tensor, rightTransposed bool) (
 			return state.reject("matmul", fmt.Errorf("%w: float16 matmul requires float16 right and float16 or float32 destination, got right=%s dst=%s", ErrInvalid, rightStorage.dtype, dstStorage.dtype))
 		}
 	} else {
-		if !rightStorage.dtype.Valid() {
+		if !rightStorage.dtype.Valid() || rightStorage.dtype == Int32 {
 			return state.reject("matmul", fmt.Errorf("%w: matmul right operand has unsupported dtype %s", ErrInvalid, rightStorage.dtype))
 		}
 		if rightStorage.dtype.IsQuantized() && !rightTransposed {
@@ -2304,6 +2304,133 @@ func (s *Scope) RMSNorm(input, weight, destination *Tensor, epsilon float32) (er
 	var rootEpsilon = float32(math.Sqrt(float64(epsilon)))
 	var params = [6]uint32{uint32(width), math.Float32bits(rootEpsilon)}
 	return state.encodeAttentionMath("RMSNorm", operation, input, weight, destination, nil, params, uint32(input.state.storage.count/uint64(width)))
+}
+
+// AddRMSNorm records fused residual addition and last-axis RMSNorm in one
+// dispatch:
+//
+//	residualOut = residual + x
+//	normOut     = residualOut / sqrt(mean(residualOut²) + epsilon) * weight
+//
+// residual, x, residualOut, and normOut must share the same shape (rank >= 1,
+// at most 2³²−1 elements) and DType (Float32 or Float16). weight must be a
+// rank-one Float32, Float16, or BFloat16 vector matching the last axis.
+// Sum-of-squares accumulates in FP32. epsilon must be finite and positive.
+// normOut must not alias residualOut, residual, x, or weight (including via
+// Tensor.View). residualOut may alias residual for an in-place residual update
+// when residual is initialized or written earlier in this scope, but must not
+// alias normOut, x, or weight.
+func (s *Scope) AddRMSNorm(residualOut, normOut, residual, x, weight *Tensor, epsilon float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if residualOut == nil || residualOut.state == nil ||
+		normOut == nil || normOut.state == nil ||
+		residual == nil || residual.state == nil ||
+		x == nil || x.state == nil ||
+		weight == nil || weight.state == nil {
+		return state.reject("AddRMSNorm", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	var shape = residual.state.shape
+	if residual.state.storage.count > math.MaxUint32 ||
+		!hasShape(x, shape...) || !hasShape(residualOut, shape...) || !hasShape(normOut, shape...) {
+		return state.reject("AddRMSNorm", fmt.Errorf("%w: invalid operand shape or index range", ErrInvalid))
+	}
+	var width = shape[len(shape)-1]
+	if !hasShape(weight, width) || !(epsilon > 0 && epsilon <= math.MaxFloat32) {
+		return state.reject("AddRMSNorm", fmt.Errorf("%w: expected a matching last-axis weight and finite positive epsilon", ErrInvalid))
+	}
+	var ioDType = residual.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) ||
+		x.state.storage.dtype != ioDType ||
+		residualOut.state.storage.dtype != ioDType ||
+		normOut.state.storage.dtype != ioDType {
+		return state.reject("AddRMSNorm", fmt.Errorf("%w: AddRMSNorm requires matching float32 or float16 activations", ErrInvalid))
+	}
+	var weightDType = weight.state.storage.dtype
+	if weightDType != Float32 && weightDType != Float16 && weightDType != BFloat16 {
+		return state.reject("AddRMSNorm", fmt.Errorf("%w: AddRMSNorm weight has unsupported dtype %s", ErrInvalid, weightDType))
+	}
+	if err = state.acquireAddRMSNorm(residualOut, normOut, residual, x, weight); err != nil {
+		return state.reject("AddRMSNorm", err)
+	}
+	var rows = uint32(residual.state.storage.count / uint64(width))
+	if err = state.commands.encodeAddRMSNorm(
+		residualOut.state.storage.buffer,
+		normOut.state.storage.buffer,
+		residual.state.storage.buffer,
+		x.state.storage.buffer,
+		weight.state.storage.buffer,
+		rows,
+		uint32(width),
+		epsilon,
+		ioDType,
+		weightDType,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode AddRMSNorm: %w", err)
+	}
+	return nil
+}
+
+// ArgMax records an index-of-maximum reduction along the last axis of input
+// into an Int32 destination tensor. Input must be a Float32 or Float16 tensor
+// of rank >= 1 with at most 2³²−1 elements and a last dimension of at most
+// math.MaxInt32. Destination must be an Int32 tensor on the same device, must
+// not alias input (including through Tensor.View), and must have either the
+// keepdims shape (input shape with the last dimension equal to 1) or, for
+// rank > 1, the squeezed shape (input shape with the last axis removed).
+// Ties are broken deterministically in favor of the lowest index along the
+// last axis. NaN elements are ignored when non-NaN elements are present; a row
+// of all NaN values yields index 0.
+func (s *Scope) ArgMax(input, destination *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject("ArgMax", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+		srcShape   = input.state.shape
+		dstShape   = destination.state.shape
+		lastAxis   = len(srcShape) - 1
+	)
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return state.reject("ArgMax", fmt.Errorf("%w: ArgMax requires float32 or float16 input, got %s", ErrInvalid, srcStorage.dtype))
+	}
+	if dstStorage.dtype != Int32 {
+		return state.reject("ArgMax", fmt.Errorf("%w: ArgMax requires int32 destination, got %s", ErrInvalid, dstStorage.dtype))
+	}
+	if srcStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("ArgMax", fmt.Errorf("%w: tensor element count exceeds the Metal ArgMax index range", ErrInvalid))
+	}
+	var cols = srcShape[lastAxis]
+	if cols <= 0 || cols > math.MaxInt32 {
+		return state.reject("ArgMax", fmt.Errorf("%w: ArgMax last axis length %d exceeds int32 range", ErrInvalid, cols))
+	}
+	if !matchesReducedShape(srcShape, dstShape, lastAxis) {
+		return state.reject("ArgMax", fmt.Errorf("%w: destination shape %v must match reduced input shape %v along last axis", ErrInvalid, dstShape, srcShape))
+	}
+	var rows = srcStorage.count / uint64(cols)
+	if rows == 0 || rows > math.MaxUint32 || dstStorage.count != rows {
+		return state.reject("ArgMax", fmt.Errorf("%w: invalid ArgMax row count %d", ErrInvalid, rows))
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject("ArgMax", err)
+	}
+	if err = state.commands.encodeArgMax(srcStorage.buffer, dstStorage.buffer, uint32(rows), uint32(cols), srcStorage.dtype); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode ArgMax: %w", err)
+	}
+	return nil
 }
 
 // LayerNorm records ONNX opset-17 LayerNormalization along the last axis of
@@ -3410,6 +3537,55 @@ func (s *scopeState) acquireDestinations(destinations []*Tensor, sources ...*Ten
 		if s.leases[sourceStorage] == 0 {
 			sourceStorage.readers++
 			s.leases[sourceStorage] = readAccess
+		}
+	}
+	return nil
+}
+
+func (s *scopeState) acquireAddRMSNorm(residualOut, normOut, residual, x, weight *Tensor) (err error) {
+	s.device.mutex.Lock()
+	defer s.device.mutex.Unlock()
+
+	var (
+		resOutStorage  = residualOut.state.storage
+		normOutStorage = normOut.state.storage
+		resStorage     = residual.state.storage
+		xStorage       = x.state.storage
+		weightStorage  = weight.state.storage
+	)
+	if resOutStorage == normOutStorage {
+		return fmt.Errorf("%w: destinations alias each other", ErrInvalid)
+	}
+	if normOutStorage == resStorage || normOutStorage == xStorage || normOutStorage == weightStorage ||
+		resOutStorage == xStorage || resOutStorage == weightStorage {
+		return fmt.Errorf("%w: destination aliases a source", ErrInvalid)
+	}
+	if err = s.validateAccess(residualOut.state, writeAccess); err != nil {
+		return err
+	}
+	if err = s.validateAccess(normOut.state, writeAccess); err != nil {
+		return err
+	}
+	if err = s.validateAccess(residual.state, readAccess); err != nil {
+		return err
+	}
+	if err = s.validateAccess(x.state, readAccess); err != nil {
+		return err
+	}
+	if err = s.validateAccess(weight.state, readAccess); err != nil {
+		return err
+	}
+	for _, dstStorage := range [2]*tensorStorage{resOutStorage, normOutStorage} {
+		if s.leases[dstStorage] == readAccess {
+			dstStorage.readers--
+		}
+		dstStorage.writer = s
+		s.leases[dstStorage] = writeAccess
+	}
+	for _, srcStorage := range [3]*tensorStorage{resStorage, xStorage, weightStorage} {
+		if s.leases[srcStorage] == 0 {
+			srcStorage.readers++
+			s.leases[srcStorage] = readAccess
 		}
 	}
 	return nil

@@ -1352,6 +1352,97 @@ func (m *metalBackend) encodeTensorLayerNormChannelFirst(scope, input, weight, b
 	return nil
 }
 
+func (m *metalBackend) encodeTensorAddRMSNorm(scope, residualOut, normOut, residual, x, weight any, rows, width uint32, epsilon float32, weightDType uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle   C.NNMetalScope
+		resOutHandle  C.NNMetalBuffer
+		normOutHandle C.NNMetalBuffer
+		resHandle     C.NNMetalBuffer
+		xHandle       C.NNMetalBuffer
+		weightHandle  C.NNMetalBuffer
+		f16Flag       C.uint32_t
+		status        C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if resOutHandle, err = m.bufferHandle(residualOut); err != nil {
+		return err
+	}
+	if normOutHandle, err = m.bufferHandle(normOut); err != nil {
+		return err
+	}
+	if resHandle, err = m.bufferHandle(residual); err != nil {
+		return err
+	}
+	if xHandle, err = m.bufferHandle(x); err != nil {
+		return err
+	}
+	if weightHandle, err = m.bufferHandle(weight); err != nil {
+		return err
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_add_rmsnorm(
+		scopeHandle,
+		resOutHandle,
+		normOutHandle,
+		resHandle,
+		xHandle,
+		weightHandle,
+		C.uint32_t(rows),
+		C.uint32_t(width),
+		C.float(epsilon),
+		C.uint32_t(weightDType),
+		f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor AddRMSNorm")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorArgMax(scope, input, result any, rows, cols uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		f16Flag      C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_argmax(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(rows),
+		C.uint32_t(cols),
+		f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor ArgMax")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorBatchNorm(scope, input, scale, bias, mean, variance, result any, batch, channels, spatial uint32, epsilon float32) (err error) {
 	var (
 		scopeHandle    C.NNMetalScope

@@ -58,6 +58,12 @@ func (d *Device) NewFloat32(shape []int64) (out *Tensor, err error) {
 	return d.NewTensorWithDType(shape, Float32)
 }
 
+// NewInt32 allocates an uninitialized contiguous row-major Int32 tensor.
+// Its shape is copied and must contain at least one positive dimension.
+func (d *Device) NewInt32(shape []int64) (out *Tensor, err error) {
+	return d.NewTensorWithDType(shape, Int32)
+}
+
 // NewTensorWithDType allocates an uninitialized contiguous row-major tensor
 // with the requested element storage DType. Its shape is copied and must
 // contain at least one positive dimension.

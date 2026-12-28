@@ -586,6 +586,11 @@ func Test_ScopeTensorOperationsValidationAndErrors(t *testing.T) {
 		{"kvF16", func(sc *Scope) error { return sc.EncodeKVAppendFloat16(f4, f4B, b16, 4, 0) }},
 		{"swigluSplit", func(sc *Scope) error { return sc.EncodeTensorSwiGLUSplit(f8, f4, 1, 4, false) }},
 		{"swigluSplitF16", func(sc *Scope) error { return sc.EncodeTensorSwiGLUSplit(b16, b8, 1, 4, true) }},
+		{"addRMSNorm", func(sc *Scope) error { return sc.EncodeTensorAddRMSNorm(f4C, f4B, f4, f4, f4, 1, 4, 1e-5, 0, false) }},
+		{"addRMSNormInPlace", func(sc *Scope) error { return sc.EncodeTensorAddRMSNorm(f4, f4C, f4, f4B, f4B, 1, 4, 1e-5, 0, false) }},
+		{"addRMSNormF16", func(sc *Scope) error { return sc.EncodeTensorAddRMSNorm(b8C, b8B, b8, b8, b8, 1, 4, 1e-5, 1, true) }},
+		{"argMax", func(sc *Scope) error { return sc.EncodeTensorArgMax(f4, f1, 1, 4, false) }},
+		{"argMaxF16", func(sc *Scope) error { return sc.EncodeTensorArgMax(b8, f1, 1, 4, true) }},
 		{"qkvRoPEAppendKV", func(sc *Scope) error {
 			return sc.EncodeQKVRoPEAppendKV(f8, f1, f1, f4, f4B, QKVRoPEAppendKVSpec{
 				Rows: 1, QHeads: 2, KVHeads: 1, HeadWidth: 2, Plane: 2,

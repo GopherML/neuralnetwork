@@ -171,6 +171,14 @@ func (unavailableBackend) encodeTensorLayerNormChannelFirst(any, any, any, any, 
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorAddRMSNorm(any, any, any, any, any, any, uint32, uint32, float32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorArgMax(any, any, any, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorBatchNorm(any, any, any, any, any, any, any, uint32, uint32, uint32, float32) (err error) {
 	return ErrUnavailable
 }

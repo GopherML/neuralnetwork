@@ -267,6 +267,27 @@ int nn_metal_scope_encode_tensor_layernorm_channel_first(
 	uint32_t biasDType,
 	uint32_t isFloat16
 );
+int nn_metal_scope_encode_tensor_add_rmsnorm(
+	NNMetalScope scope,
+	NNMetalBuffer residualOut,
+	NNMetalBuffer normOut,
+	NNMetalBuffer residual,
+	NNMetalBuffer x,
+	NNMetalBuffer weight,
+	uint32_t rows,
+	uint32_t width,
+	float epsilon,
+	uint32_t weightDType,
+	uint32_t isFloat16
+);
+int nn_metal_scope_encode_tensor_argmax(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t cols,
+	uint32_t isFloat16
+);
 int nn_metal_scope_encode_tensor_batchnorm(
 	NNMetalScope scope,
 	NNMetalBuffer input,

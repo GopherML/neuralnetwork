@@ -1,6 +1,7 @@
 package gpu
 
 import (
+	"encoding/binary"
 	"fmt"
 	"slices"
 )
@@ -216,13 +217,73 @@ func (t *Tensor) DownloadBytesInto(destination []byte) (err error) {
 	return nil
 }
 
+// UploadInt32 copies a full set of Int32 values into an Int32 tensor before
+// returning. It returns ErrInvalid for non-Int32 tensors or length mismatches.
+func (t *Tensor) UploadInt32(values []int32) (err error) {
+	var storage *tensorStorage
+	if storage, err = t.beginTransfer(len(values), true, func(dtype DType) bool { return dtype == Int32 }); err != nil {
+		return err
+	}
+
+	var (
+		stack [64]byte
+		raw   []byte
+	)
+	if len(values)*4 <= len(stack) {
+		raw = stack[:len(values)*4]
+	} else {
+		raw = make([]byte, len(values)*4)
+	}
+	for i, value := range values {
+		binary.LittleEndian.PutUint32(raw[i*4:], uint32(value))
+	}
+	err = storage.buffer.UploadBytes(raw)
+	storage.endTransfer(true, err == nil)
+	if err != nil {
+		return fmt.Errorf("gpu: upload int32 tensor: %w", err)
+	}
+	return nil
+}
+
+// DownloadInt32Into copies all completed Int32 values into destination. The
+// caller owns destination, which must have the exact element count. For small
+// tensors (up to 16 elements, including 1-element ArgMax outputs), this transfer
+// performs zero heap allocations.
+func (t *Tensor) DownloadInt32Into(destination []int32) (err error) {
+	var storage *tensorStorage
+	if storage, err = t.beginTransfer(len(destination), false, func(dtype DType) bool { return dtype == Int32 }); err != nil {
+		return err
+	}
+
+	var (
+		stack [64]byte
+		raw   []byte
+	)
+	if len(destination)*4 <= len(stack) {
+		raw = stack[:len(destination)*4]
+	} else {
+		raw = make([]byte, len(destination)*4)
+	}
+	err = storage.buffer.DownloadBytes(raw)
+	if err == nil {
+		for i := range destination {
+			destination[i] = int32(binary.LittleEndian.Uint32(raw[i*4:]))
+		}
+	}
+	storage.endTransfer(false, err == nil)
+	if err != nil {
+		return fmt.Errorf("gpu: download int32 tensor: %w", err)
+	}
+	return nil
+}
+
 // UploadFloat32As converts FP32 values on the host to the tensor's DType
 // (using IEEE-754 round-to-nearest-even for Float16/BFloat16 and block
 // quantization for Q8_0/Q4_0/Q4_1) and copies the full set into the tensor. For
 // Float32 tensors, values are uploaded directly without conversion.
 func (t *Tensor) UploadFloat32As(values []float32) (err error) {
 	var storage *tensorStorage
-	if storage, err = t.beginTransfer(len(values), true, DType.Valid); err != nil {
+	if storage, err = t.beginTransfer(len(values), true, func(dtype DType) bool { return dtype.Valid() && dtype != Int32 }); err != nil {
 		return err
 	}
 
@@ -268,7 +329,7 @@ func (t *Tensor) UploadFloat32As(values []float32) (err error) {
 // them to FP32 into destination. For Float32 tensors, values are downloaded directly.
 func (t *Tensor) DownloadFloat32Into(destination []float32) (err error) {
 	var storage *tensorStorage
-	if storage, err = t.beginTransfer(len(destination), false, DType.Valid); err != nil {
+	if storage, err = t.beginTransfer(len(destination), false, func(dtype DType) bool { return dtype.Valid() && dtype != Int32 }); err != nil {
 		return err
 	}
 

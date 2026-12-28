@@ -42,6 +42,8 @@ type backend interface {
 	encodeTensorLayerNorm(scope, input, weight, bias, result any, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error)
 	encodeTensorLayerNormFloat16(scope, input, weight, bias, result any, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error)
 	encodeTensorLayerNormChannelFirst(scope, input, weight, bias, result any, batch, channels, spatial uint32, epsilon float32, weightDType, biasDType uint32, isFloat16 bool) (err error)
+	encodeTensorAddRMSNorm(scope, residualOut, normOut, residual, x, weight any, rows, width uint32, epsilon float32, weightDType uint32, isFloat16 bool) (err error)
+	encodeTensorArgMax(scope, input, result any, rows, cols uint32, isFloat16 bool) (err error)
 	encodeTensorBatchNorm(scope, input, scale, bias, mean, variance, result any, batch, channels, spatial uint32, epsilon float32) (err error)
 	encodeTensorBatchNormFloat16(scope, input, scale, bias, mean, variance, result any, batch, channels, spatial uint32, epsilon float32) (err error)
 	encodeTensorPool2D(scope, input, result any, spec Pool2DSpec) (err error)

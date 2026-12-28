@@ -1203,6 +1203,113 @@ func (s *Scope) EncodeTensorLayerNormChannelFirst(input, weight, bias, result *B
 	return err
 }
 
+// EncodeTensorAddRMSNorm appends a fused residual addition and last-axis
+// RMSNorm into residualOut and normOut in one dispatch for Float32 or Float16
+// activations and Float32/Float16/BFloat16 weights (weightDType: 0=F32, 1=F16,
+// 2=BF16). residualOut may alias residual for an in-place update; normOut must
+// be distinct from all other buffers and residualOut must not alias normOut, x,
+// or weight.
+func (s *Scope) EncodeTensorAddRMSNorm(residualOut, normOut, residual, x, weight *Buffer, rows, width uint32, epsilon float32, weightDType uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(residualOut, "AddRMSNorm residualOut"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(normOut, "AddRMSNorm normOut"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(residual, "AddRMSNorm residual"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(x, "AddRMSNorm x"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(weight, "AddRMSNorm weight"); err != nil {
+		return err
+	}
+	if residualOut == normOut ||
+		normOut == residual || normOut == x || normOut == weight ||
+		residualOut == x || residualOut == weight ||
+		rows == 0 || width == 0 || !(epsilon > 0 && epsilon <= math.MaxFloat32) || weightDType > 2 {
+		return errors.New("device: invalid AddRMSNorm alias, dimensions, epsilon or weight dtype")
+	}
+	var total = uint64(rows) * uint64(width)
+	if total > math.MaxUint32 {
+		return errors.New("device: AddRMSNorm element count exceeds uint32")
+	}
+	var elemBytes uint64 = 4
+	if isFloat16 {
+		elemBytes = 2
+	}
+	var bytes = total * elemBytes
+	if residual.bytes != bytes || x.bytes != bytes || residualOut.bytes != bytes || normOut.bytes != bytes {
+		return errors.New("device: AddRMSNorm buffer length mismatch")
+	}
+	var weightElemBytes uint64 = 4
+	if weightDType != 0 {
+		weightElemBytes = 2
+	}
+	if weight.bytes != uint64(width)*weightElemBytes {
+		return errors.New("device: AddRMSNorm weight buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorAddRMSNorm(
+		s.handle,
+		residualOut.handle,
+		normOut.handle,
+		residual.handle,
+		x.handle,
+		weight.handle,
+		rows,
+		width,
+		epsilon,
+		weightDType,
+		isFloat16,
+	); err != nil {
+		err = fmt.Errorf("device: encode tensor AddRMSNorm: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorArgMax appends a last-axis argmax reduction over [rows, cols]
+// Float32 or Float16 logits into a disjoint [rows] int32 (4 bytes/element)
+// destination buffer with lowest-index tie-breaking.
+func (s *Scope) EncodeTensorArgMax(input, result *Buffer, rows, cols uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "ArgMax input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "ArgMax destination"); err != nil {
+		return err
+	}
+	if input == result || rows == 0 || cols == 0 || cols > math.MaxInt32 {
+		return errors.New("device: invalid ArgMax destination or dimensions")
+	}
+	var total = uint64(rows) * uint64(cols)
+	if total > math.MaxUint32 {
+		return errors.New("device: ArgMax element count exceeds uint32")
+	}
+	var elemBytes uint64 = 4
+	if isFloat16 {
+		elemBytes = 2
+	}
+	if input.bytes != total*elemBytes || result.bytes != uint64(rows)*4 {
+		return errors.New("device: ArgMax buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorArgMax(s.handle, input.handle, result.handle, rows, cols, isFloat16); err != nil {
+		err = fmt.Errorf("device: encode tensor ArgMax: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorBatchNorm appends stored-statistics FP32 batch normalization
 // over [batch, channels, spatial] into a disjoint destination buffer.
 func (s *Scope) EncodeTensorBatchNorm(input, scale, bias, mean, variance, result *Buffer, batch, channels, spatial uint32, epsilon float32) (err error) {
