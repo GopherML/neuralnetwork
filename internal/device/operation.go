@@ -28,6 +28,10 @@ const (
 	OperationTensorMatMulRightTransposeQ4_0
 	// OperationTensorMatMulRightTransposeQ4_1 multiplies FP32 left by transposed Q4_1 right with FP32 accumulation.
 	OperationTensorMatMulRightTransposeQ4_1
+	// OperationTensorMatMulRightTransposeQ4_K multiplies FP32 left by transposed Q4_K right with FP32 accumulation.
+	OperationTensorMatMulRightTransposeQ4_K
+	// OperationTensorMatMulRightTransposeQ6_K multiplies FP32 left by transposed Q6_K right with FP32 accumulation.
+	OperationTensorMatMulRightTransposeQ6_K
 	// OperationTensorMatMulActFloat16 multiplies Float16 left by Float16 right into Float16 with FP32 accumulation.
 	OperationTensorMatMulActFloat16
 	// OperationTensorMatMulActFloat16RightTranspose multiplies Float16 left by transposed Float16 right into Float16 with FP32 accumulation.

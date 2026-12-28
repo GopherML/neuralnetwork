@@ -582,9 +582,12 @@ int nn_metal_scope_encode_qkv_rope_append_kv(
 	NNMetalQKVRoPEAppendKVParams params,
 	uint32_t cacheFloat16
 );
+typedef struct {
+	uint32_t values[6];
+} NNMetalAttentionMathParams;
 int nn_metal_scope_encode_attention_math(
 	NNMetalScope scope, uint32_t operation, NNMetalBuffer first, NNMetalBuffer second,
-	NNMetalBuffer target, NNMetalBuffer extra, const uint32_t params[6], uint32_t threads
+	NNMetalBuffer target, NNMetalBuffer extra, NNMetalAttentionMathParams params, uint32_t threads
 );
 typedef struct {
 	uint32_t batch;
@@ -689,6 +692,8 @@ enum {
 	NNMetalWeightQ8_0 = 3,
 	NNMetalWeightQ4_0 = 4,
 	NNMetalWeightQ4_1 = 5,
+	NNMetalWeightQ4_K = 6,
+	NNMetalWeightQ6_K = 7,
 };
 
 int nn_metal_scope_encode_matmul(

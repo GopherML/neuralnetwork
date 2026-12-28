@@ -2122,10 +2122,15 @@ func (m *metalBackend) encodeAttentionMath(scope any, operation AttentionMathOpe
 		}
 	}
 
+	var cParams C.NNMetalAttentionMathParams
+	for index, value := range params {
+		cParams.values[index] = C.uint32_t(value)
+	}
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var status = C.nn_metal_scope_encode_attention_math(scopeHandle, C.uint32_t(operation), handles[0], handles[1], handles[2], handles[3],
-		(*C.uint32_t)(unsafe.Pointer(&params[0])), C.uint32_t(threads))
+		cParams, C.uint32_t(threads))
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal attention math")
 	}
@@ -2639,6 +2644,12 @@ func (m *metalBackend) encodeMatMul(
 	case OperationTensorMatMulRightTransposeQ4_1:
 		weightDType = C.NNMetalWeightQ4_1
 		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
+	case OperationTensorMatMulRightTransposeQ4_K:
+		weightDType = C.NNMetalWeightQ4_K
+		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
+	case OperationTensorMatMulRightTransposeQ6_K:
+		weightDType = C.NNMetalWeightQ6_K
+		metalDimensions.variant = C.uint32_t(OperationMatMulRightTranspose)
 	case OperationTensorMatMulActFloat16:
 		metalDimensions.variant = C.uint32_t(OperationMatMul)
 	case OperationTensorMatMulActFloat16RightTranspose:
@@ -2669,7 +2680,9 @@ func (m *metalBackend) encodeMatMul(
 			metalDimensions,
 			outFloat32,
 		)
-	} else if weightDType == C.NNMetalWeightQ8_0 || weightDType == C.NNMetalWeightQ4_0 || weightDType == C.NNMetalWeightQ4_1 {
+	} else if weightDType == C.NNMetalWeightQ8_0 || weightDType == C.NNMetalWeightQ4_0 ||
+		weightDType == C.NNMetalWeightQ4_1 || weightDType == C.NNMetalWeightQ4_K ||
+		weightDType == C.NNMetalWeightQ6_K {
 		status = C.nn_metal_scope_encode_matmul_quant(
 			scopeHandle,
 			leftHandle,

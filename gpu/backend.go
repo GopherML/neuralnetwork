@@ -117,6 +117,10 @@ func (m metalCommandBuffer) encodeGatherRows(source, destination allocation, col
 		nativeDType = 4
 	case Q4_1:
 		nativeDType = 5
+	case Q4_K:
+		nativeDType = 6
+	case Q6_K:
+		nativeDType = 7
 	}
 	return m.EncodeGatherRowsMixed(source.(*device.Buffer), destination.(*device.Buffer), columns, rows, nativeDType)
 }
@@ -440,6 +444,10 @@ func (m metalCommandBuffer) encodeMatMul(left, right, destination allocation, ro
 				operation = device.OperationTensorMatMulRightTransposeQ4_0
 			case Q4_1:
 				operation = device.OperationTensorMatMulRightTransposeQ4_1
+			case Q4_K:
+				operation = device.OperationTensorMatMulRightTransposeQ4_K
+			case Q6_K:
+				operation = device.OperationTensorMatMulRightTransposeQ6_K
 			default:
 				operation = device.OperationTensorMatMulRightTranspose
 			}

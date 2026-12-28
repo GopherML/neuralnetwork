@@ -199,7 +199,7 @@ func (c *fakeCommandBuffer) encodeGatherRows(source, destination allocation, col
 			case sourceDType == Float32 && destinationDType == Float32:
 				copy(output.values[i*width:(i+1)*width], input.values[start:start+width])
 			case sourceDType == destinationDType && sourceDType.IsQuantized():
-				var rowBytes = int((columns / QuantBlockSize) * sourceDType.BlockBytes())
+				var rowBytes = int((columns / sourceDType.BlockSize()) * sourceDType.BlockBytes())
 				copy(output.raw[i*rowBytes:(i+1)*rowBytes], input.raw[int(row)*rowBytes:(int(row)+1)*rowBytes])
 			case sourceDType == destinationDType:
 				copy(output.bits16[i*width:(i+1)*width], input.bits16[start:start+width])
@@ -220,14 +220,37 @@ func (c *fakeCommandBuffer) encodeGatherRows(source, destination allocation, col
 			case sourceDType == Q4_1 && destinationDType == Float32:
 				var rowBytes = int((columns / QuantBlockSize) * QuantBlockBytesQ4_1)
 				dequantizeQ4_1Into(input.raw[int(row)*rowBytes:(int(row)+1)*rowBytes], output.values[i*width:(i+1)*width])
+			case sourceDType == Q4_K && destinationDType == Float32:
+				var rowBytes = int((columns / QuantBlockSizeK) * QuantBlockBytesQ4_K)
+				dequantizeQ4_KInto(input.raw[int(row)*rowBytes:(int(row)+1)*rowBytes], output.values[i*width:(i+1)*width])
+			case sourceDType == Q6_K && destinationDType == Float32:
+				var rowBytes = int((columns / QuantBlockSizeK) * QuantBlockBytesQ6_K)
+				dequantizeQ6_KInto(input.raw[int(row)*rowBytes:(int(row)+1)*rowBytes], output.values[i*width:(i+1)*width])
 			}
 		}
 	})
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeMatMul(_, _, _ allocation, _, _, _ uint32, _ bool, _, _, _ DType) (err error) {
+func (c *fakeCommandBuffer) encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType) (err error) {
 	c.backend.matmuls.Add(1)
+	if rightTransposed && actDType == Float32 && dstDType == Float32 && (rightDType == Q4_K || rightDType == Q6_K) {
+		var (
+			leftBuf  = left.(*fakeAllocation)
+			rightBuf = right.(*fakeAllocation)
+			dstBuf   = destination.(*fakeAllocation)
+		)
+		c.commands = append(c.commands, func() {
+			if len(leftBuf.values) == 0 || len(rightBuf.raw) == 0 || len(dstBuf.values) == 0 {
+				return
+			}
+			if rightDType == Q4_K {
+				matMulRightTransposeQ4_KCPU(leftBuf.values, rightBuf.raw, dstBuf.values, int(m), int(n), int(k))
+			} else {
+				matMulRightTransposeQ6_KCPU(leftBuf.values, rightBuf.raw, dstBuf.values, int(m), int(n), int(k))
+			}
+		})
+	}
 	return c.encodeErr
 }
 

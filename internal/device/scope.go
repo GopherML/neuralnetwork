@@ -65,7 +65,7 @@ func (s *Scope) EncodeCopy(source, destination *Buffer) (err error) {
 }
 
 // EncodeGatherRows copies each indexed row of elemBytes-wide elements or blocks
-// (2, 4, 18, 20, or 34 bytes) into a disjoint destination.
+// (2, 4, 18, 20, 34, 144, or 210 bytes) into a disjoint destination.
 func (s *Scope) EncodeGatherRows(source, destination *Buffer, columns, elemBytes uint64, rows []int64) (err error) {
 	if err = s.lockForEncoding(); err != nil {
 		return err
@@ -78,7 +78,7 @@ func (s *Scope) EncodeGatherRows(source, destination *Buffer, columns, elemBytes
 	if err = s.validateBuffer(destination, "gather destination"); err != nil {
 		return err
 	}
-	if elemBytes != 2 && elemBytes != 4 && elemBytes != 18 && elemBytes != 20 && elemBytes != 34 {
+	if elemBytes != 2 && elemBytes != 4 && elemBytes != 18 && elemBytes != 20 && elemBytes != 34 && elemBytes != 144 && elemBytes != 210 {
 		return errors.New("device: invalid gather element width")
 	}
 	if source == destination || columns == 0 || len(rows) == 0 || columns > math.MaxUint64/elemBytes {
@@ -102,8 +102,8 @@ func (s *Scope) EncodeGatherRows(source, destination *Buffer, columns, elemBytes
 }
 
 // EncodeGatherRowsMixed gathers indexed reduced-precision or block-quantized
-// rows (sourceDType: 1=Float16, 2=BFloat16, 3=Q8_0, 4=Q4_0, 5=Q4_1) and
-// converts them into a disjoint FP32 destination.
+// rows (sourceDType: 1=Float16, 2=BFloat16, 3=Q8_0, 4=Q4_0, 5=Q4_1, 6=Q4_K,
+// 7=Q6_K) and converts them into a disjoint FP32 destination.
 func (s *Scope) EncodeGatherRowsMixed(source, destination *Buffer, columns uint64, rows []int64, sourceDType uint32) (err error) {
 	if err = s.lockForEncoding(); err != nil {
 		return err
@@ -121,7 +121,7 @@ func (s *Scope) EncodeGatherRowsMixed(source, destination *Buffer, columns uint6
 		return err
 	}
 	if source == destination || columns == 0 || columns > math.MaxUint32 || len(rows) == 0 ||
-		sourceDType < 1 || sourceDType > 5 || source.count != 0 || destination.count == 0 {
+		sourceDType < 1 || sourceDType > 7 || source.count != 0 || destination.count == 0 {
 		return errors.New("device: invalid mixed gather buffers, dtype, or row size")
 	}
 	var srcRowBytes uint64
@@ -143,6 +143,16 @@ func (s *Scope) EncodeGatherRowsMixed(source, destination *Buffer, columns uint6
 			return errors.New("device: Q4_1 mixed gather columns must be a multiple of 32")
 		}
 		srcRowBytes = (columns / 32) * 20
+	case 6:
+		if columns%256 != 0 {
+			return errors.New("device: Q4_K mixed gather columns must be a multiple of 256")
+		}
+		srcRowBytes = (columns / 256) * 144
+	case 7:
+		if columns%256 != 0 {
+			return errors.New("device: Q6_K mixed gather columns must be a multiple of 256")
+		}
+		srcRowBytes = (columns / 256) * 210
 	}
 	var dstRowCount = destination.count / columns
 	if srcRowBytes > source.bytes || source.bytes%srcRowBytes != 0 ||
@@ -2903,6 +2913,8 @@ func (s *Scope) validateMixedMatMulBuffers(
 		operation == OperationTensorMatMulRightTransposeQ8_0 ||
 		operation == OperationTensorMatMulRightTransposeQ4_0 ||
 		operation == OperationTensorMatMulRightTransposeQ4_1 ||
+		operation == OperationTensorMatMulRightTransposeQ4_K ||
+		operation == OperationTensorMatMulRightTransposeQ6_K ||
 		operation == OperationTensorMatMulActFloat16RightTranspose ||
 		operation == OperationTensorMatMulActFloat16RightTransposeFloat32 {
 		inner, cols = cols, inner
@@ -2929,6 +2941,16 @@ func (s *Scope) validateMixedMatMulBuffers(
 			return errors.New("device: Q4_1 tensor matmul inner dimension must be a multiple of 32")
 		}
 		expectedRightBytes = (rightCount / 32) * 20
+	case OperationTensorMatMulRightTransposeQ4_K:
+		if inner%256 != 0 {
+			return errors.New("device: Q4_K tensor matmul inner dimension must be a multiple of 256")
+		}
+		expectedRightBytes = (rightCount / 256) * 144
+	case OperationTensorMatMulRightTransposeQ6_K:
+		if inner%256 != 0 {
+			return errors.New("device: Q6_K tensor matmul inner dimension must be a multiple of 256")
+		}
+		expectedRightBytes = (rightCount / 256) * 210
 	default:
 		expectedRightBytes = rightCount * 2
 	}
