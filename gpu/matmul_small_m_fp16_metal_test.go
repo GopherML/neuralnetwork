@@ -42,8 +42,8 @@ func TestMetalMatMulF16ActSmallMParity(t *testing.T) {
 	)
 
 	type shapeCase struct {
-		name      string
-		m, k, n   int64
+		name    string
+		m, k, n int64
 	}
 	// Covers M=1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 32, 64
 	// with aligned and non-aligned K/N tails plus MiniLM M=8 shapes.
