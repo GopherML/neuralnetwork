@@ -151,7 +151,7 @@ func Test_Metal_Pad_Parity(t *testing.T) {
 				}
 				var data = make([]float32, inTotal)
 				for i := range data {
-					data[i] = float32(i%37) * 0.25 - 4.0
+					data[i] = float32(i%37)*0.25 - 4.0
 				}
 				for _, mode := range tc.modes {
 					t.Run(tc.name+"/"+modeName(mode), func(t *testing.T) {

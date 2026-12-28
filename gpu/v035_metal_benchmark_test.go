@@ -217,8 +217,8 @@ func Benchmark_V035_PadMetal(b *testing.B) {
 		for _, dtype := range []DType{Float32, Float16} {
 			b.Run(fmt.Sprintf("%s/%s", tc.name, dtype.String()), func(b *testing.B) {
 				var (
-					dev     = requireMetalDevice(b)
-					ctx     = context.Background()
+					dev           = requireMetalDevice(b)
+					ctx           = context.Background()
 					inCount int64 = 1
 				)
 				for _, d := range tc.inShape {
