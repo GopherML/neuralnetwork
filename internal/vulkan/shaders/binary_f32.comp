@@ -1,0 +1,49 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LeftBuf {
+    float left[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer RightBuf {
+    float right[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    float dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+float nn_sigmoid(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    float e = exp(-abs(x));
+    return (x < 0.0 ? e : 1.0) / (1.0 + e);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    float a = left[idx];
+    float b = right[idx];
+#if defined(OP_ADD)
+    dst[idx] = a + b;
+#elif defined(OP_SUB)
+    dst[idx] = a - b;
+#elif defined(OP_MUL)
+    dst[idx] = a * b;
+#elif defined(OP_DIV)
+    dst[idx] = a / b;
+#elif defined(OP_SWIGLU)
+    dst[idx] = (a * nn_sigmoid(a)) * b;
+#else
+#error "binary_f32.comp requires one of OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_SWIGLU"
+#endif
+}

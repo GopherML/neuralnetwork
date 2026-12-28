@@ -3,32 +3,15 @@ package gpu
 import (
 	"fmt"
 	"math"
-	"runtime"
 	"sync"
-
-	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
-// OpenDefault opens a logical handle to the system's default Metal device.
-// It returns ErrUnavailable if this build or machine cannot use Metal.
+// OpenDefault opens a logical handle to the system's default GPU device
+// (Metal when built with -tags=metal on darwin/arm64, or Vulkan when built
+// with -tags=vulkan without -tags=metal).
+// It returns ErrUnavailable if this build or machine cannot open a default device.
 func OpenDefault() (out *Device, err error) {
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		return nil, ErrUnavailable
-	}
-
-	var (
-		native    *device.Runtime
-		available bool
-	)
-
-	if native, available, err = device.ExperimentalRuntime(); err != nil {
-		return nil, fmt.Errorf("gpu: open default device: %w", err)
-	}
-	if !available {
-		return nil, ErrUnavailable
-	}
-
-	return newDevice(metalBackend{runtime: native}, native.MaxBufferLength()), nil
+	return openDefaultBackend()
 }
 
 func newDevice(runtimeBackend backend, maxBufferLength uint64) (out *Device) {

@@ -99,6 +99,21 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		{name: "encodeTensorReduceSum", fn: func() error {
 			return runtimeBackend.encodeTensorReduceSum(nil, nil, nil, 0, 0, 0, false)
 		}},
+		{name: "encodeTensorReduceMinMax", fn: func() error {
+			return runtimeBackend.encodeTensorReduceMinMax(nil, nil, nil, 0, 0, 0, false, false)
+		}},
+		{name: "encodeTensorGridSample2D", fn: func() error {
+			return runtimeBackend.encodeTensorGridSample2D(nil, nil, nil, nil, GridSample2DSpec{})
+		}},
+		{name: "encodeTensorTopK", fn: func() error {
+			return runtimeBackend.encodeTensorTopK(nil, nil, nil, nil, TopKSpec{})
+		}},
+		{name: "encodeTensorGatherElements", fn: func() error {
+			return runtimeBackend.encodeTensorGatherElements(nil, nil, nil, nil, GatherElementsSpec{})
+		}},
+		{name: "encodeTensorTile", fn: func() error {
+			return runtimeBackend.encodeTensorTile(nil, nil, nil, TileSpec{})
+		}},
 		{name: "encodeTensorSliceAxis", fn: func() error {
 			return runtimeBackend.encodeTensorSliceAxis(nil, nil, nil, SliceAxisSpec{})
 		}},

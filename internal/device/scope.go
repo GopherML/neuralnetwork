@@ -224,7 +224,7 @@ func (s *Scope) EncodeElementwise(left, right, result *Buffer, operation Element
 	defer s.mutex.Unlock()
 
 	var unary = operation.isUnary()
-	if operation > ElementwiseErf || (unary && right != nil) {
+	if operation > ElementwiseCos || (unary && right != nil) {
 		return errors.New("device: unsupported elementwise operation or input count")
 	}
 	if err = s.validateBuffer(left, "elementwise input"); err != nil {
@@ -265,7 +265,7 @@ func (s *Scope) EncodeElementwiseFloat16(left, right, result *Buffer, operation 
 	}
 	defer s.mutex.Unlock()
 
-	if operation > ElementwiseErf {
+	if operation > ElementwiseCos {
 		return errors.New("device: unsupported float16 elementwise operation")
 	}
 	var unary = operation.isUnary()
@@ -911,6 +911,229 @@ func (s *Scope) EncodeTensorReduceSum(input, result *Buffer, outer, axisSize, in
 	}
 	if err = s.runtime.backend.encodeTensorReduceSum(s.handle, input.handle, result.handle, outer, axisSize, inner, float16); err != nil {
 		err = fmt.Errorf("device: encode tensor reduce sum: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorReduceMinMax appends a max (isMin=false) or min (isMin=true)
+// reduction along a single axis into a disjoint destination buffer.
+func (s *Scope) EncodeTensorReduceMinMax(input, result *Buffer, outer, axisSize, inner uint32, isMin, float16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "reduce minmax input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "reduce minmax destination"); err != nil {
+		return err
+	}
+	if input == result || outer == 0 || axisSize == 0 || inner == 0 {
+		return errors.New("device: invalid reduce minmax destination or dimensions")
+	}
+	var (
+		totalIn   = uint64(outer) * uint64(axisSize)
+		totalOut  = uint64(outer) * uint64(inner)
+		elemBytes = uint64(4)
+	)
+	if float16 {
+		elemBytes = 2
+	}
+	if totalIn > math.MaxUint32 || totalOut > math.MaxUint32 {
+		return errors.New("device: reduce minmax element count exceeds uint32")
+	}
+	totalIn *= uint64(inner)
+	if totalIn > math.MaxUint32 {
+		return errors.New("device: reduce minmax input element count exceeds uint32")
+	}
+	if input.bytes != totalIn*elemBytes || result.bytes != totalOut*elemBytes {
+		return errors.New("device: reduce minmax buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorReduceMinMax(s.handle, input.handle, result.handle, outer, axisSize, inner, isMin, float16); err != nil {
+		err = fmt.Errorf("device: encode tensor reduce minmax: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorGridSample2D appends a 4D NCHW grid_sample operation into a
+// disjoint destination buffer.
+func (s *Scope) EncodeTensorGridSample2D(input, grid, result *Buffer, spec GridSample2DSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "grid sample 2d input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(grid, "grid sample 2d grid"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "grid sample 2d destination"); err != nil {
+		return err
+	}
+	if input == result || grid == result ||
+		spec.Batch == 0 || spec.Channels == 0 || spec.InH == 0 || spec.InW == 0 ||
+		spec.OutH == 0 || spec.OutW == 0 ||
+		spec.Mode > GridSampleNearest || spec.PaddingMode > GridSamplePadReflection {
+		return errors.New("device: invalid grid sample 2d destination, dimensions or mode")
+	}
+	var (
+		inCount   = uint64(spec.Batch) * uint64(spec.Channels) * uint64(spec.InH) * uint64(spec.InW)
+		outHW     = uint64(spec.OutH) * uint64(spec.OutW)
+		gridCount = uint64(spec.Batch) * outHW * 2
+		outCount  = uint64(spec.Batch) * uint64(spec.Channels) * outHW
+		elemBytes = uint64(4)
+	)
+	if spec.Float16 {
+		elemBytes = 2
+	}
+	if inCount > math.MaxUint32 || gridCount > math.MaxUint32 || outCount > math.MaxUint32 {
+		return errors.New("device: grid sample 2d element count exceeds uint32")
+	}
+	if input.bytes != inCount*elemBytes || grid.bytes != gridCount*elemBytes || result.bytes != outCount*elemBytes {
+		return errors.New("device: grid sample 2d buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorGridSample2D(s.handle, input.handle, grid.handle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor grid sample 2d: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorTopK appends a TopK selection along a single axis writing values
+// and Int32 indices into disjoint destination buffers.
+func (s *Scope) EncodeTensorTopK(input, valuesOut, indicesOut *Buffer, spec TopKSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "topk input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(valuesOut, "topk values destination"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(indicesOut, "topk indices destination"); err != nil {
+		return err
+	}
+	if input == valuesOut || input == indicesOut || valuesOut == indicesOut ||
+		spec.Outer == 0 || spec.AxisSize == 0 || spec.Inner == 0 ||
+		spec.K == 0 || spec.K > spec.AxisSize || spec.AxisSize > math.MaxInt32 {
+		return errors.New("device: invalid topk destination, dimensions or k")
+	}
+	var (
+		numSlices = uint64(spec.Outer) * uint64(spec.Inner)
+		totalIn   = numSlices * uint64(spec.AxisSize)
+		totalOut  = numSlices * uint64(spec.K)
+		elemBytes = uint64(4)
+	)
+	if spec.Float16 {
+		elemBytes = 2
+	}
+	if numSlices > math.MaxUint32 || totalIn > math.MaxUint32 || totalOut > math.MaxUint32 {
+		return errors.New("device: topk element count exceeds uint32")
+	}
+	if input.bytes != totalIn*elemBytes || valuesOut.bytes != totalOut*elemBytes || indicesOut.bytes != totalOut*4 {
+		return errors.New("device: topk buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorTopK(s.handle, input.handle, valuesOut.handle, indicesOut.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor topk: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorGatherElements appends an ONNX GatherElements operation into a
+// disjoint destination buffer using Int32 indices.
+func (s *Scope) EncodeTensorGatherElements(data, indices, result *Buffer, spec GatherElementsSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(data, "gather elements data"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(indices, "gather elements indices"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "gather elements destination"); err != nil {
+		return err
+	}
+	if data == result || indices == result ||
+		spec.Rank == 0 || spec.Rank > GatherElementsMaxRank || spec.Axis >= spec.Rank ||
+		spec.Count == 0 || spec.DataAxisDim == 0 ||
+		(spec.ElemBytes != 4 && spec.ElemBytes != 2) {
+		return errors.New("device: invalid gather elements destination, rank, axis or element width")
+	}
+	var (
+		dataTotal uint64 = 1
+		outTotal  uint64 = 1
+	)
+	for d := range spec.Rank {
+		if spec.DataDims[d] == 0 || spec.OutDims[d] == 0 {
+			return errors.New("device: gather elements dimensions must be positive")
+		}
+		if d != spec.Axis && spec.OutDims[d] > spec.DataDims[d] {
+			return errors.New("device: gather elements non-axis output dimension exceeds data dimension")
+		}
+		dataTotal *= uint64(spec.DataDims[d])
+		outTotal *= uint64(spec.OutDims[d])
+		if dataTotal > math.MaxUint32 || outTotal > math.MaxUint32 {
+			return errors.New("device: gather elements count exceeds uint32")
+		}
+	}
+	if outTotal != uint64(spec.Count) ||
+		data.bytes != dataTotal*uint64(spec.ElemBytes) ||
+		indices.bytes != outTotal*4 ||
+		result.bytes != outTotal*uint64(spec.ElemBytes) {
+		return errors.New("device: gather elements buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorGatherElements(s.handle, data.handle, indices.handle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor gather elements: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorTile appends an N-D tensor tiling operation (up to 6D) into a
+// disjoint destination buffer.
+func (s *Scope) EncodeTensorTile(input, result *Buffer, spec TileSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "tile input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "tile destination"); err != nil {
+		return err
+	}
+	if input == result || spec.Rank == 0 || spec.Rank > TileMaxRank || spec.Count == 0 ||
+		(spec.ElemBytes != 4 && spec.ElemBytes != 2) {
+		return errors.New("device: invalid tile destination, rank, count or element width")
+	}
+	var inTotal uint64 = 1
+	for d := range spec.Rank {
+		if spec.InDims[d] == 0 {
+			return errors.New("device: tile input dimensions must be positive")
+		}
+		inTotal *= uint64(spec.InDims[d])
+		if inTotal > math.MaxUint32 {
+			return errors.New("device: tile input element count exceeds uint32")
+		}
+	}
+	if input.bytes != inTotal*uint64(spec.ElemBytes) || result.bytes != uint64(spec.Count)*uint64(spec.ElemBytes) {
+		return errors.New("device: tile buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorTile(s.handle, input.handle, result.handle, spec); err != nil {
+		err = fmt.Errorf("device: encode tensor tile: %w", err)
 		s.fail(err)
 	}
 	return err

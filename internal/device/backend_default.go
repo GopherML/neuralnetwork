@@ -143,6 +143,26 @@ func (unavailableBackend) encodeTensorReduceSum(any, any, any, uint32, uint32, u
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorReduceMinMax(any, any, any, uint32, uint32, uint32, bool, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorGridSample2D(any, any, any, any, GridSample2DSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorTopK(any, any, any, any, TopKSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorGatherElements(any, any, any, any, GatherElementsSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorTile(any, any, any, TileSpec) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorSliceAxis(any, any, any, SliceAxisSpec) (err error) {
 	return ErrUnavailable
 }

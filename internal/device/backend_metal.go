@@ -1110,6 +1110,245 @@ func (m *metalBackend) encodeTensorReduceSum(scope, input, result any, outer, ax
 	return nil
 }
 
+func (m *metalBackend) encodeTensorReduceMinMax(scope, input, result any, outer, axisSize, inner uint32, isMin, float16 bool) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		minFlag      C.uint32_t
+		isFloat16    C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if isMin {
+		minFlag = 1
+	}
+	if float16 {
+		isFloat16 = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_reduce_minmax(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(outer),
+		C.uint32_t(axisSize),
+		C.uint32_t(inner),
+		minFlag,
+		isFloat16,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor reduce minmax")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorGridSample2D(scope, input, grid, result any, spec GridSample2DSpec) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		gridHandle   C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalGridSample2DParams
+		isFloat16    C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if gridHandle, err = m.bufferHandle(grid); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.batch = C.uint32_t(spec.Batch)
+	params.channels = C.uint32_t(spec.Channels)
+	params.inH = C.uint32_t(spec.InH)
+	params.inW = C.uint32_t(spec.InW)
+	params.outH = C.uint32_t(spec.OutH)
+	params.outW = C.uint32_t(spec.OutW)
+	params.mode = C.uint32_t(spec.Mode)
+	params.paddingMode = C.uint32_t(spec.PaddingMode)
+	if spec.AlignCorners {
+		params.alignCorners = 1
+	}
+	if spec.Float16 {
+		isFloat16 = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_grid_sample_2d(
+		scopeHandle,
+		inputHandle,
+		gridHandle,
+		resultHandle,
+		params,
+		isFloat16,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor grid sample 2d")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorTopK(scope, input, valuesOut, indicesOut any, spec TopKSpec) (err error) {
+	var (
+		scopeHandle   C.NNMetalScope
+		inputHandle   C.NNMetalBuffer
+		valuesHandle  C.NNMetalBuffer
+		indicesHandle C.NNMetalBuffer
+		largestFlag   C.uint32_t
+		isFloat16     C.uint32_t
+		status        C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if valuesHandle, err = m.bufferHandle(valuesOut); err != nil {
+		return err
+	}
+	if indicesHandle, err = m.bufferHandle(indicesOut); err != nil {
+		return err
+	}
+	if spec.Largest {
+		largestFlag = 1
+	}
+	if spec.Float16 {
+		isFloat16 = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_topk(
+		scopeHandle,
+		inputHandle,
+		valuesHandle,
+		indicesHandle,
+		C.uint32_t(spec.Outer),
+		C.uint32_t(spec.AxisSize),
+		C.uint32_t(spec.Inner),
+		C.uint32_t(spec.K),
+		largestFlag,
+		isFloat16,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor topk")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorGatherElements(scope, data, indices, result any, spec GatherElementsSpec) (err error) {
+	var (
+		scopeHandle   C.NNMetalScope
+		dataHandle    C.NNMetalBuffer
+		indicesHandle C.NNMetalBuffer
+		resultHandle  C.NNMetalBuffer
+		params        C.NNMetalGatherElementsParams
+		matchingFlag  C.uint32_t
+		status        C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if dataHandle, err = m.bufferHandle(data); err != nil {
+		return err
+	}
+	if indicesHandle, err = m.bufferHandle(indices); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.rank = C.uint32_t(spec.Rank)
+	params.axis = C.uint32_t(spec.Axis)
+	params.count = C.uint32_t(spec.Count)
+	params.dataAxisDim = C.uint32_t(spec.DataAxisDim)
+	for i := range GatherElementsMaxRank {
+		params.dataStrides[i] = C.uint32_t(spec.DataStrides[i])
+		params.outStrides[i] = C.uint32_t(spec.OutStrides[i])
+	}
+	params.outer = C.uint32_t(spec.Outer)
+	params.outAxisDim = C.uint32_t(spec.OutAxisDim)
+	params.inner = C.uint32_t(spec.Inner)
+	if spec.MatchingNonAxisDims {
+		matchingFlag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_gather_elements(
+		scopeHandle,
+		dataHandle,
+		indicesHandle,
+		resultHandle,
+		params,
+		matchingFlag,
+		C.uint32_t(spec.ElemBytes),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor gather elements")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorTile(scope, input, result any, spec TileSpec) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalTileParams
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.rank = C.uint32_t(spec.Rank)
+	params.count = C.uint32_t(spec.Count)
+	for i := range TileMaxRank {
+		params.inDims[i] = C.uint32_t(spec.InDims[i])
+		params.inStrides[i] = C.uint32_t(spec.InStrides[i])
+		params.outStrides[i] = C.uint32_t(spec.OutStrides[i])
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_tile(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		params,
+		C.uint32_t(spec.ElemBytes),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor tile")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorPad(scope, input, result any, spec PadSpec) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope

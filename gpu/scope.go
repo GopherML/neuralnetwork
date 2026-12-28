@@ -423,6 +423,20 @@ func (s *Scope) Erf(input, destination *Tensor) (err error) {
 	return s.elementwise("erf", device.ElementwiseErf, destination, input)
 }
 
+// Sin records elementwise sine into destination. It uses the shape,
+// Float32/Float16 dtype, and ownership rules of Add. Float16 inputs are
+// evaluated in FP32 and rounded to Float16 on store.
+func (s *Scope) Sin(input, destination *Tensor) (err error) {
+	return s.elementwise("sin", device.ElementwiseSin, destination, input)
+}
+
+// Cos records elementwise cosine into destination. It uses the shape,
+// Float32/Float16 dtype, and ownership rules of Add. Float16 inputs are
+// evaluated in FP32 and rounded to Float16 on store.
+func (s *Scope) Cos(input, destination *Tensor) (err error) {
+	return s.elementwise("cos", device.ElementwiseCos, destination, input)
+}
+
 // ResizeNearest2D records a 4D NCHW FP32 nearest-neighbor spatial resize
 // ([N, C, inH, inW] -> [N, C, outH, outW]) using asymmetric floor coordinate
 // mapping (inY = min((outY*inH)/outH, inH-1), inX = min((outX*inW)/outW, inW-1)).
@@ -1430,6 +1444,444 @@ func (s *Scope) ReduceSum(input, destination *Tensor, axis int) (err error) {
 	if err = state.commands.encodeReduceSum(srcStorage.buffer, dstStorage.buffer, uint32(outer), uint32(axisSize), uint32(inner), srcStorage.dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode reduce sum: %w", err)
+	}
+	return nil
+}
+
+// ReduceMax records a maximum reduction of input along axis into destination.
+// Negative axes normalize as axis + len(input.Shape()). Both Float32 and
+// Float16 tensors are supported with NaN propagation. Destination must share
+// input's dtype and device, not alias input (including through Tensor.View),
+// and have either the keepdims shape or, for rank > 1, the squeezed shape.
+func (s *Scope) ReduceMax(input, destination *Tensor, axis int) (err error) {
+	return s.reduceMinMax("reduce max", input, destination, axis, false)
+}
+
+// ReduceMin records a minimum reduction of input along axis into destination.
+// It follows the axis normalization, shape, dtype, NaN propagation, and
+// ownership rules of ReduceMax.
+func (s *Scope) ReduceMin(input, destination *Tensor, axis int) (err error) {
+	return s.reduceMinMax("reduce min", input, destination, axis, true)
+}
+
+func (s *Scope) reduceMinMax(name string, input, destination *Tensor, axis int, isMin bool) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject(name, fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+		srcShape   = input.state.shape
+		dstShape   = destination.state.shape
+		rank       = len(srcShape)
+	)
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 tensors, got %s", ErrInvalid, name, srcStorage.dtype))
+	}
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject(name, fmt.Errorf("%w: %s requires matching %s tensors, got %s", ErrInvalid, name, srcStorage.dtype, dstStorage.dtype))
+	}
+	if srcStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal %s index range", ErrInvalid, name))
+	}
+	if axis < 0 {
+		axis += rank
+	}
+	if axis < 0 || axis >= rank {
+		return state.reject(name, fmt.Errorf("%w: %s axis %d out of range for rank %d", ErrInvalid, name, axis, rank))
+	}
+	if !matchesReducedShape(srcShape, dstShape, axis) {
+		return state.reject(name, fmt.Errorf("%w: destination shape %v must match reduced input shape %v along axis %d", ErrInvalid, dstShape, srcShape, axis))
+	}
+	var (
+		outer    uint64 = 1
+		axisSize        = uint64(srcShape[axis])
+		inner    uint64 = 1
+	)
+	for i := range axis {
+		outer *= uint64(srcShape[i])
+	}
+	for i := axis + 1; i < rank; i++ {
+		inner *= uint64(srcShape[i])
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject(name, err)
+	}
+	if err = state.commands.encodeReduceMinMax(srcStorage.buffer, dstStorage.buffer, uint32(outer), uint32(axisSize), uint32(inner), isMin, srcStorage.dtype); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode %s: %w", name, err)
+	}
+	return nil
+}
+
+// GridSampleMode selects interpolation for Scope.GridSample2D.
+type GridSampleMode uint32
+
+const (
+	// GridSampleBilinear uses bilinear interpolation over the four surrounding pixels.
+	GridSampleBilinear GridSampleMode = iota
+	// GridSampleNearest selects the nearest pixel using round-to-nearest-even.
+	GridSampleNearest
+)
+
+// GridSamplePaddingMode selects out-of-bounds coordinate handling for Scope.GridSample2D.
+type GridSamplePaddingMode uint32
+
+const (
+	// GridSamplePadZeros treats each out-of-bounds corner independently as zero.
+	GridSamplePadZeros GridSamplePaddingMode = iota
+	// GridSamplePadBorder clamps out-of-bounds coordinates to [0, dim-1].
+	GridSamplePadBorder
+	// GridSamplePadReflection reflects out-of-bounds coordinates.
+	GridSamplePadReflection
+)
+
+// GridSample2D records a 4D NCHW spatial grid sample matching ONNX GridSample
+// and PyTorch grid_sample semantics. input has shape [N, C, H_in, W_in], grid
+// has shape [N, H_out, W_out, 2] with (x, y) normalized coordinates in [-1, 1],
+// and destination has shape [N, C, H_out, W_out]. All three tensors must share
+// Float32 or Float16 dtype, and destination must not alias input or grid.
+// Coordinate unnormalization, reflection, and interpolation weights always
+// execute in FP32 even for Float16 tensors.
+func (s *Scope) GridSample2D(
+	input, grid, destination *Tensor,
+	mode GridSampleMode,
+	paddingMode GridSamplePaddingMode,
+	alignCorners bool,
+) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || grid == nil || grid.state == nil || destination == nil || destination.state == nil {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: missing input, grid, or destination", ErrInvalid))
+	}
+	if mode > GridSampleNearest {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: unsupported grid sample mode %d", ErrInvalid, mode))
+	}
+	if paddingMode > GridSamplePadReflection {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: unsupported grid sample padding mode %d", ErrInvalid, paddingMode))
+	}
+	var (
+		inStorage   = input.state.storage
+		gridStorage = grid.state.storage
+		dstStorage  = destination.state.storage
+		inShape     = input.state.shape
+		gridShape   = grid.state.shape
+		dstShape    = destination.state.shape
+	)
+	if (inStorage.dtype != Float32 && inStorage.dtype != Float16) ||
+		gridStorage.dtype != inStorage.dtype ||
+		dstStorage.dtype != inStorage.dtype {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: grid sample 2d requires matching float32 or float16 tensors", ErrInvalid))
+	}
+	if len(inShape) != 4 || len(gridShape) != 4 || len(dstShape) != 4 {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: grid sample 2d requires rank-4 tensors, got %d, %d, %d", ErrInvalid, len(inShape), len(gridShape), len(dstShape)))
+	}
+	var (
+		batch    = inShape[0]
+		channels = inShape[1]
+		inH      = inShape[2]
+		inW      = inShape[3]
+		outH     = gridShape[1]
+		outW     = gridShape[2]
+	)
+	if gridShape[0] != batch || gridShape[3] != 2 {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: grid shape %v incompatible with input batch %d (want [N, H_out, W_out, 2])", ErrInvalid, gridShape, batch))
+	}
+	if dstShape[0] != batch || dstShape[1] != channels || dstShape[2] != outH || dstShape[3] != outW {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: destination shape %v must match [%d, %d, %d, %d]", ErrInvalid, dstShape, batch, channels, outH, outW))
+	}
+	if inStorage.count > math.MaxUint32 || gridStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("grid sample 2d", fmt.Errorf("%w: tensor element count exceeds uint32", ErrInvalid))
+	}
+	if err = state.acquire(destination, input, grid); err != nil {
+		return state.reject("grid sample 2d", err)
+	}
+	var spec = device.GridSample2DSpec{
+		Batch:        uint32(batch),
+		Channels:     uint32(channels),
+		InH:          uint32(inH),
+		InW:          uint32(inW),
+		OutH:         uint32(outH),
+		OutW:         uint32(outW),
+		Mode:         device.GridSampleMode(mode),
+		PaddingMode:  device.GridSamplePaddingMode(paddingMode),
+		AlignCorners: alignCorners,
+		Float16:      inStorage.dtype == Float16,
+	}
+	if err = state.commands.encodeGridSample2D(inStorage.buffer, gridStorage.buffer, dstStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode grid sample 2d: %w", err)
+	}
+	return nil
+}
+
+// TopK records a top-k selection of input along axis, writing the k extreme
+// values into valuesDst (matching Float32 or Float16 dtype) and their
+// zero-based int32 axis indices into indicesDst (Int32). Negative axes
+// normalize as axis + len(input.Shape()). Ties on equal values are broken
+// deterministically in favor of the smaller original index along axis.
+// valuesDst and indicesDst remain GPU-resident and can feed directly into
+// subsequent operations (such as GatherElements) within the same Scope.
+func (s *Scope) TopK(
+	input, valuesDst, indicesDst *Tensor,
+	axis, k int,
+	largest, sorted bool,
+) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || valuesDst == nil || valuesDst.state == nil || indicesDst == nil || indicesDst.state == nil {
+		return state.reject("topk", fmt.Errorf("%w: missing input, valuesDst, or indicesDst", ErrInvalid))
+	}
+	var (
+		inStorage  = input.state.storage
+		valStorage = valuesDst.state.storage
+		idxStorage = indicesDst.state.storage
+		inShape    = input.state.shape
+		valShape   = valuesDst.state.shape
+		idxShape   = indicesDst.state.shape
+		rank       = len(inShape)
+	)
+	if inStorage.dtype != Float32 && inStorage.dtype != Float16 {
+		return state.reject("topk", fmt.Errorf("%w: topk requires float32 or float16 input, got %s", ErrInvalid, inStorage.dtype))
+	}
+	if valStorage.dtype != inStorage.dtype {
+		return state.reject("topk", fmt.Errorf("%w: topk valuesDst dtype %s must match input dtype %s", ErrInvalid, valStorage.dtype, inStorage.dtype))
+	}
+	if idxStorage.dtype != Int32 {
+		return state.reject("topk", fmt.Errorf("%w: topk indicesDst must be int32, got %s", ErrInvalid, idxStorage.dtype))
+	}
+	if axis < 0 {
+		axis += rank
+	}
+	if axis < 0 || axis >= rank {
+		return state.reject("topk", fmt.Errorf("%w: topk axis %d out of range for rank %d", ErrInvalid, axis, rank))
+	}
+	var axisSize = inShape[axis]
+	if axisSize <= 0 || axisSize > math.MaxInt32 {
+		return state.reject("topk", fmt.Errorf("%w: topk axis size %d exceeds int32 range", ErrInvalid, axisSize))
+	}
+	if k <= 0 || int64(k) > axisSize {
+		return state.reject("topk", fmt.Errorf("%w: topk k=%d out of range [1, %d]", ErrInvalid, k, axisSize))
+	}
+	if len(valShape) != rank || len(idxShape) != rank {
+		return state.reject("topk", fmt.Errorf("%w: topk destination ranks %d, %d must match input rank %d", ErrInvalid, len(valShape), len(idxShape), rank))
+	}
+	for d := range rank {
+		var want = inShape[d]
+		if d == axis {
+			want = int64(k)
+		}
+		if valShape[d] != want || idxShape[d] != want {
+			return state.reject("topk", fmt.Errorf("%w: topk destination shapes %v, %v mismatch expected dim %d on axis %d", ErrInvalid, valShape, idxShape, want, d))
+		}
+	}
+	if inStorage.count > math.MaxUint32 || valStorage.count > math.MaxUint32 {
+		return state.reject("topk", fmt.Errorf("%w: topk element count exceeds uint32", ErrInvalid))
+	}
+	var (
+		outer uint64 = 1
+		inner uint64 = 1
+	)
+	for d := range axis {
+		outer *= uint64(inShape[d])
+	}
+	for d := axis + 1; d < rank; d++ {
+		inner *= uint64(inShape[d])
+	}
+	if err = state.acquireDestinations([]*Tensor{valuesDst, indicesDst}, input); err != nil {
+		return state.reject("topk", err)
+	}
+	var spec = device.TopKSpec{
+		Outer:    uint32(outer),
+		AxisSize: uint32(axisSize),
+		Inner:    uint32(inner),
+		K:        uint32(k),
+		Largest:  largest,
+		Sorted:   sorted,
+		Float16:  inStorage.dtype == Float16,
+	}
+	if err = state.commands.encodeTopK(inStorage.buffer, valStorage.buffer, idxStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode topk: %w", err)
+	}
+	return nil
+}
+
+// GatherElements records an ONNX GatherElements operation gathering elements
+// from data along axis using GPU-resident Int32 indices into destination.
+// data, indices, and destination must share rank in [1, 6], destination.Shape()
+// must equal indices.Shape(), and non-axis dimensions of indices must not
+// exceed data's corresponding dimensions. Negative axes normalize as
+// axis + rank. Negative index values wrap by adding data.Shape()[axis].
+// Non-quantized data dtypes (Float32, Float16, BFloat16, Int32) are supported.
+func (s *Scope) GatherElements(data, indices, destination *Tensor, axis int) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if data == nil || data.state == nil || indices == nil || indices.state == nil || destination == nil || destination.state == nil {
+		return state.reject("gather elements", fmt.Errorf("%w: missing data, indices, or destination", ErrInvalid))
+	}
+	var (
+		dataStorage = data.state.storage
+		idxStorage  = indices.state.storage
+		dstStorage  = destination.state.storage
+		dataShape   = data.state.shape
+		idxShape    = indices.state.shape
+		dstShape    = destination.state.shape
+		rank        = len(dataShape)
+	)
+	if !dataStorage.dtype.Valid() || dataStorage.dtype.IsQuantized() {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements requires non-quantized data tensor, got %s", ErrInvalid, dataStorage.dtype))
+	}
+	if dstStorage.dtype != dataStorage.dtype {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements destination dtype %s must match data dtype %s", ErrInvalid, dstStorage.dtype, dataStorage.dtype))
+	}
+	if idxStorage.dtype != Int32 {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements requires int32 indices, got %s", ErrInvalid, idxStorage.dtype))
+	}
+	if rank == 0 || rank > device.GatherElementsMaxRank || len(idxShape) != rank || len(dstShape) != rank {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements requires matching rank in [1, %d], got %d, %d, %d", ErrInvalid, device.GatherElementsMaxRank, rank, len(idxShape), len(dstShape)))
+	}
+	if axis < 0 {
+		axis += rank
+	}
+	if axis < 0 || axis >= rank {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements axis %d out of range for rank %d", ErrInvalid, axis, rank))
+	}
+	if !slices.Equal(idxShape, dstShape) {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements destination shape %v must match indices shape %v", ErrInvalid, dstShape, idxShape))
+	}
+	if dataShape[axis] <= 0 || dataShape[axis] > math.MaxInt32 {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements axis size %d exceeds int32 range", ErrInvalid, dataShape[axis]))
+	}
+	if dataStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("gather elements", fmt.Errorf("%w: gather elements element count exceeds uint32", ErrInvalid))
+	}
+	var (
+		spec = device.GatherElementsSpec{
+			Rank:                uint32(rank),
+			Axis:                uint32(axis),
+			Count:               uint32(dstStorage.count),
+			DataAxisDim:         uint32(dataShape[axis]),
+			OutAxisDim:          uint32(idxShape[axis]),
+			MatchingNonAxisDims: true,
+			ElemBytes:           uint32(dataStorage.dtype.Bytes()),
+		}
+		outer uint64 = 1
+		inner uint64 = 1
+	)
+	for d := range rank {
+		if d != axis {
+			if idxShape[d] > dataShape[d] {
+				return state.reject("gather elements", fmt.Errorf("%w: gather elements indices dim %d (%d) exceeds data dim (%d)", ErrInvalid, d, idxShape[d], dataShape[d]))
+			}
+			if idxShape[d] != dataShape[d] {
+				spec.MatchingNonAxisDims = false
+			}
+		}
+		spec.DataDims[d] = uint32(dataShape[d])
+		spec.OutDims[d] = uint32(idxShape[d])
+		if d < axis {
+			outer *= uint64(idxShape[d])
+		} else if d > axis {
+			inner *= uint64(idxShape[d])
+		}
+	}
+	spec.Outer = uint32(outer)
+	spec.Inner = uint32(inner)
+	spec.DataStrides[rank-1] = 1
+	spec.OutStrides[rank-1] = 1
+	for d := rank - 2; d >= 0; d-- {
+		spec.DataStrides[d] = spec.DataStrides[d+1] * spec.DataDims[d+1]
+		spec.OutStrides[d] = spec.OutStrides[d+1] * spec.OutDims[d+1]
+	}
+	if err = state.acquire(destination, data, indices); err != nil {
+		return state.reject("gather elements", err)
+	}
+	if err = state.commands.encodeGatherElements(dataStorage.buffer, idxStorage.buffer, dstStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode gather elements: %w", err)
+	}
+	return nil
+}
+
+// Tile repeats input along each axis according to repeats into destination,
+// matching ONNX Tile semantics for ranks 1..6. Both input and destination must
+// share a non-quantized dtype (Float32, Float16, BFloat16, or Int32), have
+// identical rank, not alias each other, and satisfy
+// destination.Shape()[d] == input.Shape()[d] * repeats[d] with repeats[d] >= 1.
+func (s *Scope) Tile(input, destination *Tensor, repeats []int64) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject("tile", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+		srcShape   = input.state.shape
+		dstShape   = destination.state.shape
+		rank       = len(srcShape)
+	)
+	if !srcStorage.dtype.Valid() || srcStorage.dtype.IsQuantized() {
+		return state.reject("tile", fmt.Errorf("%w: tile requires non-quantized tensor, got %s", ErrInvalid, srcStorage.dtype))
+	}
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject("tile", fmt.Errorf("%w: tile requires matching %s tensors, got %s", ErrInvalid, srcStorage.dtype, dstStorage.dtype))
+	}
+	if rank == 0 || rank > device.TileMaxRank || len(dstShape) != rank {
+		return state.reject("tile", fmt.Errorf("%w: tile requires matching rank in [1, %d], got %d and %d", ErrInvalid, device.TileMaxRank, rank, len(dstShape)))
+	}
+	if len(repeats) != rank {
+		return state.reject("tile", fmt.Errorf("%w: tile requires %d repeats for rank %d, got %d", ErrInvalid, rank, rank, len(repeats)))
+	}
+	if srcStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject("tile", fmt.Errorf("%w: tile element count exceeds uint32", ErrInvalid))
+	}
+	var spec = device.TileSpec{
+		Rank:      uint32(rank),
+		Count:     uint32(dstStorage.count),
+		ElemBytes: uint32(srcStorage.dtype.Bytes()),
+	}
+	for d := range rank {
+		if repeats[d] <= 0 || srcShape[d]*repeats[d] != dstShape[d] {
+			return state.reject("tile", fmt.Errorf("%w: tile axis %d output dim %d != %d * %d", ErrInvalid, d, dstShape[d], srcShape[d], repeats[d]))
+		}
+		spec.InDims[d] = uint32(srcShape[d])
+	}
+	spec.InStrides[rank-1] = 1
+	spec.OutStrides[rank-1] = 1
+	for d := rank - 2; d >= 0; d-- {
+		spec.InStrides[d] = spec.InStrides[d+1] * uint32(srcShape[d+1])
+		spec.OutStrides[d] = spec.OutStrides[d+1] * uint32(dstShape[d+1])
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject("tile", err)
+	}
+	if err = state.commands.encodeTile(srcStorage.buffer, dstStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode tile: %w", err)
 	}
 	return nil
 }

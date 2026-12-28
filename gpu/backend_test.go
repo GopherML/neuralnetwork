@@ -34,6 +34,11 @@ type fakeBackend struct {
 	resizeBicubic2Ds    atomic.Int32
 	broadcasts          atomic.Int32
 	reduceSums          atomic.Int32
+	reduceMinMaxes      atomic.Int32
+	gridSample2Ds       atomic.Int32
+	topKs               atomic.Int32
+	gatherElements      atomic.Int32
+	tiles               atomic.Int32
 	sliceAxes           atomic.Int32
 	wheres              atomic.Int32
 	softmaxes           atomic.Int32
@@ -254,8 +259,37 @@ func (c *fakeCommandBuffer) encodeMatMul(left, right, destination allocation, m,
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeElementwise(_, _, _ allocation, _ device.ElementwiseOperation, _ DType) (err error) {
+func (c *fakeCommandBuffer) encodeElementwise(left, _ allocation, destination allocation, operation device.ElementwiseOperation, dtype DType) (err error) {
 	c.backend.elementwise.Add(1)
+	if operation == device.ElementwiseSin || operation == device.ElementwiseCos {
+		var (
+			src = left.(*fakeAllocation)
+			dst = destination.(*fakeAllocation)
+		)
+		c.commands = append(c.commands, func() {
+			apply := func(v float32) float32 {
+				if operation == device.ElementwiseSin {
+					return float32(math.Sin(float64(v)))
+				}
+				return float32(math.Cos(float64(v)))
+			}
+			if dtype == Float16 {
+				if len(src.bits16) == 0 || len(dst.bits16) == 0 {
+					return
+				}
+				for i, bits := range src.bits16 {
+					dst.bits16[i] = Float32ToFloat16(apply(Float16ToFloat32(bits)))
+				}
+				return
+			}
+			if len(src.values) == 0 || len(dst.values) == 0 {
+				return
+			}
+			for i, v := range src.values {
+				dst.values[i] = apply(v)
+			}
+		})
+	}
 	return c.encodeErr
 }
 
@@ -375,6 +409,443 @@ func (c *fakeCommandBuffer) encodeBroadcast(_, _, _ allocation, _ device.Broadca
 
 func (c *fakeCommandBuffer) encodeReduceSum(_, _ allocation, _, _, _ uint32, _ DType) (err error) {
 	c.backend.reduceSums.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeReduceMinMax(input, destination allocation, outer, axisSize, inner uint32, isMin bool, dtype DType) (err error) {
+	c.backend.reduceMinMaxes.Add(1)
+	var (
+		src = input.(*fakeAllocation)
+		dst = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		if dtype == Float16 {
+			if len(src.bits16) == 0 || len(dst.bits16) == 0 {
+				return
+			}
+		} else if len(src.values) == 0 || len(dst.values) == 0 {
+			return
+		}
+		var (
+			oCount = int(outer)
+			aCount = int(axisSize)
+			iCount = int(inner)
+		)
+		for o := range oCount {
+			for in := range iCount {
+				var (
+					acc    float32
+					hasNaN bool
+				)
+				if isMin {
+					acc = float32(math.Inf(1))
+				} else {
+					acc = float32(math.Inf(-1))
+				}
+				for a := range aCount {
+					var (
+						idx = (o*aCount+a)*iCount + in
+						v   float32
+					)
+					if dtype == Float16 {
+						v = Float16ToFloat32(src.bits16[idx])
+					} else {
+						v = src.values[idx]
+					}
+					if math.IsNaN(float64(v)) {
+						hasNaN = true
+					} else if isMin {
+						if v < acc {
+							acc = v
+						}
+					} else {
+						if v > acc {
+							acc = v
+						}
+					}
+				}
+				var out = acc
+				if hasNaN {
+					out = float32(math.NaN())
+				}
+				var outIdx = o*iCount + in
+				if dtype == Float16 {
+					dst.bits16[outIdx] = Float32ToFloat16(out)
+				} else {
+					dst.values[outIdx] = out
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func fakeGridSampleReflect(coord, low, high float32) (out float32) {
+	if low == high || math.IsNaN(float64(coord)) || math.IsInf(float64(coord), 0) {
+		return 0
+	}
+	var (
+		span  = high - low
+		rel   = float32(math.Abs(float64(coord - low)))
+		extra = float32(math.Mod(float64(rel), float64(span)))
+		q     = math.Floor(float64(rel) / float64(span))
+	)
+	if math.Mod(q, 2.0) == 0 {
+		return low + extra
+	}
+	return high - extra
+}
+
+func (c *fakeCommandBuffer) encodeGridSample2D(input, grid, destination allocation, spec device.GridSample2DSpec) (err error) {
+	c.backend.gridSample2Ds.Add(1)
+	var (
+		src  = input.(*fakeAllocation)
+		gBuf = grid.(*fakeAllocation)
+		dst  = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		if spec.Float16 {
+			if len(src.bits16) == 0 || len(gBuf.bits16) == 0 || len(dst.bits16) == 0 {
+				return
+			}
+		} else if len(src.values) == 0 || len(gBuf.values) == 0 || len(dst.values) == 0 {
+			return
+		}
+		load := func(buf *fakeAllocation, idx int) float32 {
+			if spec.Float16 {
+				return Float16ToFloat32(buf.bits16[idx])
+			}
+			return buf.values[idx]
+		}
+		store := func(buf *fakeAllocation, idx int, v float32) {
+			if spec.Float16 {
+				buf.bits16[idx] = Float32ToFloat16(v)
+				return
+			}
+			buf.values[idx] = v
+		}
+		unnorm := func(coord float32, size uint32) float32 {
+			if spec.AlignCorners {
+				return (coord + 1.0) * 0.5 * float32(size-1)
+			}
+			return ((coord+1.0)*float32(size) - 1.0) * 0.5
+		}
+		applyPad := func(coord float32, size uint32) float32 {
+			var maxC = float32(size - 1)
+			switch spec.PaddingMode {
+			case device.GridSamplePadBorder:
+				if coord < 0 {
+					return 0
+				}
+				if coord > maxC {
+					return maxC
+				}
+				return coord
+			case device.GridSamplePadReflection:
+				var (
+					low  = float32(-0.5)
+					high = float32(size) - 0.5
+				)
+				if spec.AlignCorners {
+					low = 0
+					high = maxC
+				}
+				var r = fakeGridSampleReflect(coord, low, high)
+				if r < 0 {
+					return 0
+				}
+				if r > maxC {
+					return maxC
+				}
+				return r
+			default:
+				return coord
+			}
+		}
+		var (
+			batch = int(spec.Batch)
+			chans = int(spec.Channels)
+			inH   = int(spec.InH)
+			inW   = int(spec.InW)
+			outH  = int(spec.OutH)
+			outW  = int(spec.OutW)
+			outHW = outH * outW
+			inHW  = inH * inW
+		)
+		for n := range batch {
+			for hw := range outHW {
+				var (
+					gBase = (n*outHW + hw) * 2
+					ix    = unnorm(load(gBuf, gBase), spec.InW)
+					iy    = unnorm(load(gBuf, gBase+1), spec.InH)
+				)
+				if spec.PaddingMode != device.GridSamplePadZeros {
+					ix = applyPad(ix, spec.InW)
+					iy = applyPad(iy, spec.InH)
+				}
+				for ch := range chans {
+					var (
+						inBase = (n*chans + ch) * inHW
+						outIdx = (n*chans+ch)*outHW + hw
+						val    float32
+					)
+					if spec.Mode == device.GridSampleNearest {
+						if !math.IsNaN(float64(ix)) && !math.IsInf(float64(ix), 0) &&
+							!math.IsNaN(float64(iy)) && !math.IsInf(float64(iy), 0) {
+							var (
+								nx = int(math.RoundToEven(float64(ix)))
+								ny = int(math.RoundToEven(float64(iy)))
+							)
+							if spec.PaddingMode != device.GridSamplePadZeros {
+								if nx < 0 {
+									nx = 0
+								} else if nx >= inW {
+									nx = inW - 1
+								}
+								if ny < 0 {
+									ny = 0
+								} else if ny >= inH {
+									ny = inH - 1
+								}
+							}
+							if nx >= 0 && nx < inW && ny >= 0 && ny < inH {
+								val = load(src, inBase+ny*inW+nx)
+							}
+						}
+					} else if ix > -1.0 && ix < float32(inW) && iy > -1.0 && iy < float32(inH) {
+						var (
+							x0  = int(math.Floor(float64(ix)))
+							y0  = int(math.Floor(float64(iy)))
+							x1  = x0 + 1
+							y1  = y0 + 1
+							wx1 = ix - float32(x0)
+							wy1 = iy - float32(y0)
+							wx0 = 1.0 - wx1
+							wy0 = 1.0 - wy1
+						)
+						if spec.PaddingMode != device.GridSamplePadZeros {
+							if x0 < 0 {
+								x0 = 0
+							} else if x0 >= inW {
+								x0 = inW - 1
+							}
+							if y0 < 0 {
+								y0 = 0
+							} else if y0 >= inH {
+								y0 = inH - 1
+							}
+							if x1 >= inW {
+								x1 = inW - 1
+							}
+							if y1 >= inH {
+								y1 = inH - 1
+							}
+						}
+						if y0 >= 0 && y0 < inH && x0 >= 0 && x0 < inW {
+							val += (wy0 * wx0) * load(src, inBase+y0*inW+x0)
+						}
+						if y0 >= 0 && y0 < inH && x1 >= 0 && x1 < inW {
+							val += (wy0 * wx1) * load(src, inBase+y0*inW+x1)
+						}
+						if y1 >= 0 && y1 < inH && x0 >= 0 && x0 < inW {
+							val += (wy1 * wx0) * load(src, inBase+y1*inW+x0)
+						}
+						if y1 >= 0 && y1 < inH && x1 >= 0 && x1 < inW {
+							val += (wy1 * wx1) * load(src, inBase+y1*inW+x1)
+						}
+					}
+					store(dst, outIdx, val)
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeTopK(input, valuesDst, indicesDst allocation, spec device.TopKSpec) (err error) {
+	c.backend.topKs.Add(1)
+	var (
+		src    = input.(*fakeAllocation)
+		valOut = valuesDst.(*fakeAllocation)
+		idxOut = indicesDst.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		if spec.Float16 {
+			if len(src.bits16) == 0 || len(valOut.bits16) == 0 {
+				return
+			}
+		} else if len(src.values) == 0 || len(valOut.values) == 0 {
+			return
+		}
+		if len(idxOut.raw) == 0 {
+			return
+		}
+		type pair struct {
+			val float32
+			idx int32
+		}
+		var (
+			outer    = int(spec.Outer)
+			axisSize = int(spec.AxisSize)
+			inner    = int(spec.Inner)
+			k        = int(spec.K)
+			buf      = make([]pair, axisSize)
+		)
+		for o := range outer {
+			for in := range inner {
+				for a := range axisSize {
+					var (
+						off = (o*axisSize+a)*inner + in
+						v   float32
+					)
+					if spec.Float16 {
+						v = Float16ToFloat32(src.bits16[off])
+					} else {
+						v = src.values[off]
+					}
+					buf[a] = pair{val: v, idx: int32(a)}
+				}
+				slices.SortFunc(buf, func(a, b pair) int {
+					var (
+						aNaN = math.IsNaN(float64(a.val))
+						bNaN = math.IsNaN(float64(b.val))
+					)
+					if aNaN != bNaN {
+						if !aNaN {
+							return -1
+						}
+						return 1
+					}
+					if !aNaN && a.val != b.val {
+						if spec.Largest {
+							if a.val > b.val {
+								return -1
+							}
+							return 1
+						}
+						if a.val < b.val {
+							return -1
+						}
+						return 1
+					}
+					if a.idx < b.idx {
+						return -1
+					}
+					if a.idx > b.idx {
+						return 1
+					}
+					return 0
+				})
+				for i := range k {
+					var outOff = (o*k+i)*inner + in
+					if spec.Float16 {
+						valOut.bits16[outOff] = Float32ToFloat16(buf[i].val)
+					} else {
+						valOut.values[outOff] = buf[i].val
+					}
+					binary.LittleEndian.PutUint32(idxOut.raw[outOff*4:], uint32(buf[i].idx))
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeGatherElements(data, indices, destination allocation, spec device.GatherElementsSpec) (err error) {
+	c.backend.gatherElements.Add(1)
+	var (
+		src  = data.(*fakeAllocation)
+		iBuf = indices.(*fakeAllocation)
+		dst  = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		if len(iBuf.raw) == 0 {
+			return
+		}
+		var (
+			count   = int(spec.Count)
+			rank    = int(spec.Rank)
+			axis    = int(spec.Axis)
+			axisDim = int(spec.DataAxisDim)
+		)
+		for outIdx := range count {
+			var (
+				rem    = outIdx
+				srcIdx int
+			)
+			for d := range rank {
+				var (
+					stride = int(spec.OutStrides[d])
+					coord  = rem / stride
+				)
+				rem %= stride
+				if d == axis {
+					var idx = int(int32(binary.LittleEndian.Uint32(iBuf.raw[outIdx*4:])))
+					if idx < 0 {
+						idx += axisDim
+					}
+					if idx < 0 {
+						idx = 0
+					} else if idx >= axisDim {
+						idx = axisDim - 1
+					}
+					srcIdx += idx * int(spec.DataStrides[d])
+				} else {
+					srcIdx += coord * int(spec.DataStrides[d])
+				}
+			}
+			if spec.ElemBytes == 2 {
+				if len(src.bits16) == 0 || len(dst.bits16) == 0 {
+					return
+				}
+				dst.bits16[outIdx] = src.bits16[srcIdx]
+			} else if len(src.values) > 0 && len(dst.values) > 0 {
+				dst.values[outIdx] = src.values[srcIdx]
+			} else if len(src.raw) > 0 && len(dst.raw) > 0 {
+				copy(dst.raw[outIdx*4:outIdx*4+4], src.raw[srcIdx*4:srcIdx*4+4])
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeTile(input, destination allocation, spec device.TileSpec) (err error) {
+	c.backend.tiles.Add(1)
+	var (
+		src = input.(*fakeAllocation)
+		dst = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		var (
+			count = int(spec.Count)
+			rank  = int(spec.Rank)
+		)
+		for outIdx := range count {
+			var (
+				rem    = outIdx
+				srcIdx int
+			)
+			for d := range rank {
+				var (
+					stride   = int(spec.OutStrides[d])
+					outCoord = rem / stride
+				)
+				rem %= stride
+				var inCoord = outCoord % int(spec.InDims[d])
+				srcIdx += inCoord * int(spec.InStrides[d])
+			}
+			if spec.ElemBytes == 2 {
+				if len(src.bits16) == 0 || len(dst.bits16) == 0 {
+					return
+				}
+				dst.bits16[outIdx] = src.bits16[srcIdx]
+			} else if len(src.values) > 0 && len(dst.values) > 0 {
+				dst.values[outIdx] = src.values[srcIdx]
+			} else if len(src.raw) > 0 && len(dst.raw) > 0 {
+				copy(dst.raw[outIdx*4:outIdx*4+4], src.raw[srcIdx*4:srcIdx*4+4])
+			}
+		}
+	})
 	return c.encodeErr
 }
 

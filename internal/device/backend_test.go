@@ -754,6 +754,26 @@ func (b *testBackend) encodeTensorReduceSum(_, _, _ any, _, _, _ uint32, _ bool)
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorReduceMinMax(_, _, _ any, _, _, _ uint32, _, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorGridSample2D(_, _, _, _ any, _ GridSample2DSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorTopK(_, _, _, _ any, _ TopKSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorGatherElements(_, _, _, _ any, _ GatherElementsSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorTile(_, _, _ any, _ TileSpec) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorSliceAxis(_, _, _ any, _ SliceAxisSpec) (err error) {
 	return b.encodeErr
 }

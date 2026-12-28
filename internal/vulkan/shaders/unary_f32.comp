@@ -1,0 +1,152 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    float dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+float nn_sigmoid(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    float e = exp(-abs(x));
+    return (x < 0.0 ? e : 1.0) / (1.0 + e);
+}
+
+float nn_silu(float x) {
+    return x * nn_sigmoid(x);
+}
+
+float nn_relu(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    return x > 0.0 ? x : 0.0;
+}
+
+float nn_tanh(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    if (abs(x) >= 10.0) {
+        return x < 0.0 ? -1.0 : 1.0;
+    }
+    return tanh(x);
+}
+
+float nn_erfc_pos(float a) {
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return poly * exp(-a * a);
+}
+
+float nn_erf(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    float a = abs(x);
+    if (a >= 4.0) {
+        return x < 0.0 ? -1.0 : 1.0;
+    }
+    if (a < 0.85) {
+        float u = x * x;
+        float p = -1.089055240e-05;
+        p = p * u + 1.160781321e-04;
+        p = p * u - 8.521718555e-04;
+        p = p * u + 5.223090760e-03;
+        p = p * u - 2.686600946e-02;
+        p = p * u + 1.128379032e-01;
+        p = p * u - 3.761263788e-01;
+        p = p * u + 1.128379226e+00;
+        return x * p;
+    }
+    float s = 1.0 / a;
+    float q = 8.411382325e-03;
+    q = q * s - 5.147128552e-02;
+    q = q * s + 1.178845614e-01;
+    q = q * s - 8.144702017e-02;
+    q = q * s - 1.671798229e-01;
+    q = q * s + 4.643812478e-01;
+    q = q * s - 4.632222354e-01;
+    q = q * s + 4.085610062e-02;
+    q = q * s + 5.590988398e-01;
+    q = q * s + 2.718299802e-04;
+    float erfcVal = q * exp(-a * a);
+    float mag = 1.0 - erfcVal;
+    return x < 0.0 ? -mag : mag;
+}
+
+float nn_gelu(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    if (x >= 10.0) {
+        return x;
+    }
+    if (x <= -10.0) {
+        return 0.0;
+    }
+    float u = x * 0.7071067811865475244;
+    if (x >= 0.0) {
+        return x * (1.0 - 0.5 * nn_erfc_pos(u));
+    }
+    return 0.5 * x * nn_erfc_pos(-u);
+}
+
+float nn_gelu_tanh(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    if (x >= 10.0) {
+        return x;
+    }
+    if (x <= -10.0) {
+        return 0.0;
+    }
+    float inner = 0.7978845608028653559 * (x + 0.044715 * x * x * x);
+    return x * nn_sigmoid(2.0 * inner);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    float x = src[idx];
+#if defined(OP_RELU)
+    dst[idx] = nn_relu(x);
+#elif defined(OP_SIGMOID)
+    dst[idx] = nn_sigmoid(x);
+#elif defined(OP_GELU)
+    dst[idx] = nn_gelu(x);
+#elif defined(OP_GELU_TANH)
+    dst[idx] = nn_gelu_tanh(x);
+#elif defined(OP_ERF)
+    dst[idx] = nn_erf(x);
+#elif defined(OP_EXP)
+    dst[idx] = exp(x);
+#elif defined(OP_SQRT)
+    dst[idx] = sqrt(x);
+#elif defined(OP_SILU)
+    dst[idx] = nn_silu(x);
+#elif defined(OP_TANH)
+    dst[idx] = nn_tanh(x);
+#elif defined(OP_ABS)
+    dst[idx] = abs(x);
+#elif defined(OP_SIN)
+    dst[idx] = sin(x);
+#elif defined(OP_COS)
+    dst[idx] = cos(x);
+#else
+#error "unary_f32.comp requires a valid OP_* macro"
+#endif
+}

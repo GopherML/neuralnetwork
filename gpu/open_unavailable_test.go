@@ -1,4 +1,4 @@
-//go:build !darwin || !arm64 || !cgo || !metal || purego
+//go:build (!darwin || !arm64 || !cgo || !metal || purego) && (!cgo || !vulkan || purego || (!linux && !darwin))
 
 package gpu
 

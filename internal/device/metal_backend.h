@@ -196,6 +196,81 @@ int nn_metal_scope_encode_tensor_reduce_sum(
 	uint32_t inner,
 	uint32_t isFloat16
 );
+int nn_metal_scope_encode_tensor_reduce_minmax(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t outer,
+	uint32_t axisSize,
+	uint32_t inner,
+	uint32_t isMin,
+	uint32_t isFloat16
+);
+typedef struct {
+	uint32_t batch;
+	uint32_t channels;
+	uint32_t inH;
+	uint32_t inW;
+	uint32_t outH;
+	uint32_t outW;
+	uint32_t mode;
+	uint32_t paddingMode;
+	uint32_t alignCorners;
+} NNMetalGridSample2DParams;
+int nn_metal_scope_encode_tensor_grid_sample_2d(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer grid,
+	NNMetalBuffer result,
+	NNMetalGridSample2DParams params,
+	uint32_t isFloat16
+);
+int nn_metal_scope_encode_tensor_topk(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer valuesOut,
+	NNMetalBuffer indicesOut,
+	uint32_t outer,
+	uint32_t axisSize,
+	uint32_t inner,
+	uint32_t k,
+	uint32_t largest,
+	uint32_t isFloat16
+);
+typedef struct {
+	uint32_t rank;
+	uint32_t axis;
+	uint32_t count;
+	uint32_t dataAxisDim;
+	uint32_t dataStrides[6];
+	uint32_t outStrides[6];
+	uint32_t outer;
+	uint32_t outAxisDim;
+	uint32_t inner;
+} NNMetalGatherElementsParams;
+int nn_metal_scope_encode_tensor_gather_elements(
+	NNMetalScope scope,
+	NNMetalBuffer data,
+	NNMetalBuffer indices,
+	NNMetalBuffer result,
+	NNMetalGatherElementsParams params,
+	uint32_t matchingNonAxisDims,
+	uint32_t elemBytes
+);
+typedef struct {
+	uint32_t rank;
+	uint32_t count;
+	uint32_t inDims[6];
+	uint32_t inStrides[6];
+	uint32_t outStrides[6];
+} NNMetalTileParams;
+int nn_metal_scope_encode_tensor_tile(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	NNMetalTileParams params,
+	uint32_t elemBytes
+);
 typedef struct {
 	uint32_t outer;
 	uint32_t inAxis;
