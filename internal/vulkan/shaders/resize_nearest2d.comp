@@ -1,0 +1,49 @@
+#version 450
+
+#ifdef USE_U16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define ELEM_T uint16_t
+#define LOAD_RAW(v) uint(v)
+#define STORE_RAW(v) uint16_t(v)
+#else
+#define ELEM_T uint
+#define LOAD_RAW(v) (v)
+#define STORE_RAW(v) (v)
+#endif
+
+// NCHW 2D nearest-neighbor spatial resize (asymmetric floor indexing matching Metal).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    ELEM_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    ELEM_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint outer;
+    uint inH;
+    uint inW;
+    uint outH;
+    uint outW;
+    uint count;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    uint outX = idx % pc.outW;
+    uint tmp = idx / pc.outW;
+    uint outY = tmp % pc.outH;
+    uint oc = tmp / pc.outH;
+
+    uint inY = min((outY * pc.inH) / pc.outH, pc.inH - 1u);
+    uint inX = min((outX * pc.inW) / pc.outW, pc.inW - 1u);
+    uint srcIdx = (oc * pc.inH + inY) * pc.inW + inX;
+    outData[idx] = STORE_RAW(LOAD_RAW(inData[srcIdx]));
+}

@@ -1,0 +1,451 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+uint nn_f32_to_f16_bits(float x) {
+    uint raw = floatBitsToUint(x);
+    if ((raw & 0x7fffffffu) > 0x7f800000u) {
+        return ((raw >> 16u) & 0x8000u) | 0x7e00u | ((raw >> 13u) & 0x03ffu);
+    }
+    return packHalf2x16(vec2(x, 0.0)) & 0xffffu;
+}
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(nn_f32_to_f16_bits(v))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// Parallel bitonic TopK shaders for Float32 and Float16 inputs producing
+// matching-dtype values and GPU-resident Int32 indices with deterministic
+// smaller-original-index-first tie-breaking.
+// Max workgroup shared memory: 2048 * (4 + 4) + 4 = 16,388 bytes (< 24 KB).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+bool topkBetter(float aVal, uint aIdx, float bVal, uint bIdx, uint largest) {
+    if (aIdx == 0xFFFFFFFFu) {
+        return false;
+    }
+    if (bIdx == 0xFFFFFFFFu) {
+        return true;
+    }
+    bool aNaN = isnan(aVal);
+    bool bNaN = isnan(bVal);
+    if (aNaN != bNaN) {
+        return !aNaN;
+    }
+    if (!aNaN && aVal != bVal) {
+        return (largest != 0u) ? (aVal > bVal) : (aVal < bVal);
+    }
+    return aIdx < bIdx;
+}
+
+#if defined(MODE_STREAM) || defined(MODE_FULL)
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer ValOutBuf {
+    IO_T valOut[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer IdxOutBuf {
+    int idxOut[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint outer;
+    uint axisSize;
+    uint inner;
+    uint k;
+    uint largest;
+    uint chunkSize;
+    uint totalSlices;
+    uint gridX;
+} pc;
+
+shared float sVal[2048];
+shared uint sIdx[2048];
+#if defined(MODE_STREAM)
+shared uint sAny;
+#endif
+
+void bitonicSortShared(uint base, uint len, uint largest, uint tid) {
+    uint halfLen = len >> 1u;
+    for (uint size = 2u; size <= len; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            uint mask = stride - 1u;
+            for (uint pair = tid; pair < halfLen; pair += 256u) {
+                uint pos = ((pair & ~mask) << 1u) | (pair & mask);
+                uint ixj = pos + stride;
+                bool wantFirst = ((pos & size) == 0u);
+                float vA = sVal[base + pos];
+                uint iA = sIdx[base + pos];
+                float vB = sVal[base + ixj];
+                uint iB = sIdx[base + ixj];
+                bool aBetter = topkBetter(vA, iA, vB, iB, largest);
+                if (wantFirst ? (!aBetter) : aBetter) {
+                    sVal[base + pos] = vB;
+                    sIdx[base + pos] = iB;
+                    sVal[base + ixj] = vA;
+                    sIdx[base + ixj] = iA;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+#if defined(MODE_STREAM)
+void bitonicMergeShared(uint len, uint largest, uint tid) {
+    uint halfLen = len >> 1u;
+    for (uint stride = halfLen; stride > 0u; stride >>= 1u) {
+        uint mask = stride - 1u;
+        for (uint pair = tid; pair < halfLen; pair += 256u) {
+            uint pos = ((pair & ~mask) << 1u) | (pair & mask);
+            uint ixj = pos + stride;
+            float vA = sVal[pos];
+            uint iA = sIdx[pos];
+            float vB = sVal[ixj];
+            uint iB = sIdx[ixj];
+            if (!topkBetter(vA, iA, vB, iB, largest)) {
+                sVal[pos] = vB;
+                sIdx[pos] = iB;
+                sVal[ixj] = vA;
+                sIdx[ixj] = iA;
+            }
+        }
+        barrier();
+    }
+}
+#endif
+
+void main() {
+    uint slice = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    if (slice >= pc.totalSlices) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint o = slice / pc.inner;
+    uint inIdx = slice % pc.inner;
+    uint inBase = o * pc.axisSize * pc.inner + inIdx;
+    uint stride = pc.inner;
+    uint P = pc.chunkSize;
+
+    for (uint i = tid; i < P; i += 256u) {
+        if (i < pc.axisSize) {
+            sVal[i] = LOAD_IO(inData[inBase + i * stride]);
+            sIdx[i] = i;
+        } else {
+            sVal[i] = 0.0;
+            sIdx[i] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+    bitonicSortShared(0u, P, pc.largest, tid);
+
+#if defined(MODE_STREAM)
+    for (uint offset = P; offset < pc.axisSize; offset += P) {
+        float threshVal = sVal[pc.k - 1u];
+        uint threshIdx = sIdx[pc.k - 1u];
+        if (tid == 0u) {
+            sAny = 0u;
+        }
+        barrier();
+
+        bool localEnter = false;
+        for (uint i = tid; i < P; i += 256u) {
+            uint origIdx = offset + i;
+            if (origIdx < pc.axisSize) {
+                float v = LOAD_IO(inData[inBase + origIdx * stride]);
+                sVal[P + i] = v;
+                sIdx[P + i] = origIdx;
+                if (topkBetter(v, origIdx, threshVal, threshIdx, pc.largest)) {
+                    localEnter = true;
+                }
+            } else {
+                sVal[P + i] = 0.0;
+                sIdx[P + i] = 0xFFFFFFFFu;
+            }
+        }
+        if (localEnter) {
+            atomicOr(sAny, 1u);
+        }
+        barrier();
+        uint anyEnter = sAny;
+        barrier();
+        if (anyEnter == 0u) {
+            continue;
+        }
+
+        bitonicSortShared(P, P, pc.largest, tid);
+        for (uint i = tid; i < P; i += 256u) {
+            uint opp = 2u * P - 1u - i;
+            float vA = sVal[i];
+            uint iA = sIdx[i];
+            float vB = sVal[opp];
+            uint iB = sIdx[opp];
+            if (!topkBetter(vA, iA, vB, iB, pc.largest)) {
+                sVal[i] = vB;
+                sIdx[i] = iB;
+            }
+        }
+        barrier();
+        bitonicMergeShared(P, pc.largest, tid);
+    }
+#endif
+
+    uint outBase = o * pc.k * pc.inner + inIdx;
+    for (uint i = tid; i < pc.k; i += 256u) {
+        uint outOff = outBase + i * stride;
+        valOut[outOff] = STORE_IO(sVal[i]);
+        idxOut[outOff] = int(sIdx[i]);
+    }
+}
+
+#elif defined(MODE_GLOBAL_INIT)
+
+struct TopKPair {
+    float val;
+    uint idx;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer PairBuf {
+    TopKPair pairs[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint axisSize;
+    uint inner;
+    uint largest;
+    uint padSize;
+    uint numBlocks;
+    uint totalWorkgroups;
+    uint gridX;
+} pc;
+
+shared float sVal[2048];
+shared uint sIdx[2048];
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    if (wg >= pc.totalWorkgroups) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint blk = wg % pc.numBlocks;
+    uint slice = wg / pc.numBlocks;
+    uint o = slice / pc.inner;
+    uint inIdx = slice % pc.inner;
+    uint inBase = o * pc.axisSize * pc.inner + inIdx;
+    uint stride = pc.inner;
+    uint baseIdx = blk * 2048u;
+
+    for (uint i = tid; i < 2048u; i += 256u) {
+        uint pos = baseIdx + i;
+        if (pos < pc.axisSize) {
+            sVal[i] = LOAD_IO(inData[inBase + pos * stride]);
+            sIdx[i] = pos;
+        } else {
+            sVal[i] = 0.0;
+            sIdx[i] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+
+    bool blockAsc = ((blk & 1u) == 0u);
+    for (uint size = 2u; size <= 2048u; size <<= 1u) {
+        for (uint st = size >> 1u; st > 0u; st >>= 1u) {
+            uint mask = st - 1u;
+            for (uint pair = tid; pair < 1024u; pair += 256u) {
+                uint pos = ((pair & ~mask) << 1u) | (pair & mask);
+                uint ixj = pos + st;
+                bool wantFirst = (size == 2048u) ? blockAsc : ((pos & size) == 0u);
+                float vA = sVal[pos];
+                uint iA = sIdx[pos];
+                float vB = sVal[ixj];
+                uint iB = sIdx[ixj];
+                bool aBetter = topkBetter(vA, iA, vB, iB, pc.largest);
+                if (wantFirst ? (!aBetter) : aBetter) {
+                    sVal[pos] = vB;
+                    sIdx[pos] = iB;
+                    sVal[ixj] = vA;
+                    sIdx[ixj] = iA;
+                }
+            }
+            barrier();
+        }
+    }
+
+    uint pBase = slice * pc.padSize + baseIdx;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        pairs[pBase + i].val = sVal[i];
+        pairs[pBase + i].idx = sIdx[i];
+    }
+}
+
+#elif defined(MODE_GLOBAL_STEP)
+
+struct TopKPair {
+    float val;
+    uint idx;
+};
+
+layout(std430, set = 0, binding = 0) buffer PairBuf {
+    TopKPair pairs[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint totalPairs;
+    uint padSize;
+    uint largest;
+    uint stepSize;
+    uint stepStride;
+    uint gridX;
+} pc;
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint gid = wg * 256u + gl_LocalInvocationID.x;
+    if (gid >= pc.totalPairs) {
+        return;
+    }
+    uint halfPad = pc.padSize >> 1u;
+    uint slice = gid / halfPad;
+    uint pair = gid % halfPad;
+    uint mask = pc.stepStride - 1u;
+    uint pos = ((pair & ~mask) << 1u) | (pair & mask);
+    uint ixj = pos + pc.stepStride;
+    bool wantFirst = ((pos & pc.stepSize) == 0u);
+    uint base = slice * pc.padSize;
+    TopKPair a = pairs[base + pos];
+    TopKPair b = pairs[base + ixj];
+    bool aBetter = topkBetter(a.val, a.idx, b.val, b.idx, pc.largest);
+    if (wantFirst ? (!aBetter) : aBetter) {
+        pairs[base + pos] = b;
+        pairs[base + ixj] = a;
+    }
+}
+
+#elif defined(MODE_GLOBAL_MERGE)
+
+struct TopKPair {
+    float val;
+    uint idx;
+};
+
+layout(std430, set = 0, binding = 0) buffer PairBuf {
+    TopKPair pairs[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint padSize;
+    uint largest;
+    uint stepSize;
+    uint numBlocks;
+    uint totalWorkgroups;
+    uint gridX;
+} pc;
+
+shared float sVal[2048];
+shared uint sIdx[2048];
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    if (wg >= pc.totalWorkgroups) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint blk = wg % pc.numBlocks;
+    uint slice = wg / pc.numBlocks;
+    uint baseIdx = blk * 2048u;
+    uint pBase = slice * pc.padSize + baseIdx;
+
+    for (uint i = tid; i < 2048u; i += 256u) {
+        TopKPair p = pairs[pBase + i];
+        sVal[i] = p.val;
+        sIdx[i] = p.idx;
+    }
+    barrier();
+
+    bool wantFirst = ((baseIdx & pc.stepSize) == 0u);
+    for (uint st = 1024u; st > 0u; st >>= 1u) {
+        uint mask = st - 1u;
+        for (uint pair = tid; pair < 1024u; pair += 256u) {
+            uint pos = ((pair & ~mask) << 1u) | (pair & mask);
+            uint ixj = pos + st;
+            float vA = sVal[pos];
+            uint iA = sIdx[pos];
+            float vB = sVal[ixj];
+            uint iB = sIdx[ixj];
+            bool aBetter = topkBetter(vA, iA, vB, iB, pc.largest);
+            if (wantFirst ? (!aBetter) : aBetter) {
+                sVal[pos] = vB;
+                sIdx[pos] = iB;
+                sVal[ixj] = vA;
+                sIdx[ixj] = iA;
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = tid; i < 2048u; i += 256u) {
+        pairs[pBase + i].val = sVal[i];
+        pairs[pBase + i].idx = sIdx[i];
+    }
+}
+
+#elif defined(MODE_GLOBAL_EXTRACT)
+
+struct TopKPair {
+    float val;
+    uint idx;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer PairBuf {
+    TopKPair pairs[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer ValOutBuf {
+    IO_T valOut[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer IdxOutBuf {
+    int idxOut[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint inner;
+    uint k;
+    uint padSize;
+    uint totalOut;
+    uint gridX;
+} pc;
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint gid = wg * 256u + gl_LocalInvocationID.x;
+    if (gid >= pc.totalOut) {
+        return;
+    }
+    uint slice = gid / pc.k;
+    uint i = gid % pc.k;
+    uint o = slice / pc.inner;
+    uint inIdx = slice % pc.inner;
+    uint outOff = (o * pc.k + i) * pc.inner + inIdx;
+    TopKPair p = pairs[slice * pc.padSize + i];
+    valOut[outOff] = STORE_IO(p.val);
+    idxOut[outOff] = int(p.idx);
+}
+
+#else
+#error "topk.comp requires a MODE_* macro"
+#endif

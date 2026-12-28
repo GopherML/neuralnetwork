@@ -2,6 +2,8 @@
 
 package vulkan
 
+import "github.com/GopherML/neuralnetwork/internal/device"
+
 // Runtime is unavailable when built without cgo and the vulkan build tag.
 type Runtime struct{}
 
@@ -42,9 +44,120 @@ func (*Buffer) DownloadBytes([]byte) error    { return ErrBackendUnavailable }
 func (*Buffer) Release()                      {}
 
 func (*Scope) EncodeFill(*Buffer, float32) error                     { return ErrBackendUnavailable }
+func (*Scope) EncodeFillFloat16(*Buffer, float32) error              { return ErrBackendUnavailable }
+func (*Scope) EncodeFillInt32(*Buffer, int32) error                  { return ErrBackendUnavailable }
 func (*Scope) EncodeCopy(*Buffer, *Buffer) error                     { return ErrBackendUnavailable }
 func (*Scope) EncodeElementwise(*Buffer, *Buffer, *Buffer, Op) error { return ErrBackendUnavailable }
 func (*Scope) EncodeMatMul(*Buffer, *Buffer, *Buffer, uint32, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeMatMulTyped(*Buffer, *Buffer, *Buffer, uint32, uint32, uint32, bool, uint32, uint32, uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeMatMulLeftTranspose(*Buffer, *Buffer, *Buffer, uint32, uint32, uint32, uint32, uint32, uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeBatchedMatMul(*Buffer, *Buffer, *Buffer, device.BatchedMatMulSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeTranspose(*Buffer, *Buffer, device.TransposeSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeLayerNorm(*Buffer, *Buffer, *Buffer, *Buffer, uint32, uint32, float32, bool, uint32, uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeLayerNormChannelFirst(*Buffer, *Buffer, *Buffer, *Buffer, uint32, uint32, uint32, float32, bool, uint32, uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeSoftmax(*Buffer, *Buffer, uint32, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeSDPA(*Buffer, *Buffer, *Buffer, *Buffer, *Buffer, device.SDPASpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeAttentionMath(device.AttentionMathOperation, *Buffer, *Buffer, *Buffer, *Buffer, [6]uint32, uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeKVAppend(*Buffer, *Buffer, *Buffer, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeBroadcast(*Buffer, *Buffer, *Buffer, device.BroadcastOperation, device.BroadcastSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeAddRowVector(*Buffer, *Buffer, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeScale(*Buffer, *Buffer, float32, bool) error { return ErrBackendUnavailable }
+func (*Scope) EncodeConcat([]*Buffer, *Buffer, device.ConcatSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeSliceAxis(*Buffer, *Buffer, device.SliceAxisSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeClip(*Buffer, *Buffer, float32, float32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeWhere(*Buffer, *Buffer, *Buffer, *Buffer, device.WhereSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeCast(*Buffer, *Buffer, uint32, uint32, uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeConv2D(*Buffer, *Buffer, *Buffer, *Buffer, device.Conv2DSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeConvTranspose2D(*Buffer, *Buffer, *Buffer, *Buffer, device.ConvTranspose2DSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodePool2D(*Buffer, *Buffer, device.Pool2DSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeBatchNorm(*Buffer, *Buffer, *Buffer, *Buffer, *Buffer, *Buffer, uint32, uint32, uint32, float32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeResizeNearest2D(*Buffer, *Buffer, uint32, uint32, uint32, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeResizeBilinear2D(*Buffer, *Buffer, device.Resize2DSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeResizeBicubic2D(*Buffer, *Buffer, device.Resize2DSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodePad(*Buffer, *Buffer, device.PadSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodePadInt32(*Buffer, *Buffer, device.PadSpec, int32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeLeakyReLU(*Buffer, *Buffer, float32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeGridSample2D(*Buffer, *Buffer, *Buffer, device.GridSample2DSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeTopK(*Buffer, *Buffer, *Buffer, device.TopKSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeGatherElements(*Buffer, *Buffer, *Buffer, device.GatherElementsSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeGatherRows(*Buffer, *Buffer, uint64, []int64, uint32, uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeTile(*Buffer, *Buffer, device.TileSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeReduceSum(*Buffer, *Buffer, uint32, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeReduceMinMax(*Buffer, *Buffer, uint32, uint32, uint32, bool, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeArgMax(*Buffer, *Buffer, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeSwiGLUSplit(*Buffer, *Buffer, uint32, uint32, bool) error {
 	return ErrBackendUnavailable
 }
 func (*Scope) Commit() error  { return ErrBackendUnavailable }

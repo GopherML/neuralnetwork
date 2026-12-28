@@ -1,0 +1,42 @@
+#version 450
+
+// Interleaved RoPE pair rotation matching Metal AttentionMath TensorRotatePairs.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    float inData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer CosBuf {
+    float cosine[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    float outData[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer SinBuf {
+    float sine[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint pairs;
+    uint heads;
+    uint tableOffset;
+    uint totalPairs;
+} pc;
+
+void main() {
+    uint pair = gl_GlobalInvocationID.x;
+    if (pair >= pc.totalPairs) {
+        return;
+    }
+    uint row = pair / (pc.pairs * pc.heads);
+    uint coeff = (pc.tableOffset + row) * pc.pairs + (pair % pc.pairs);
+    float c = cosine[coeff];
+    float s = sine[coeff];
+    float first = inData[2u * pair];
+    float second = inData[2u * pair + 1u];
+    outData[2u * pair] = first * c - second * s;
+    outData[2u * pair + 1u] = second * c + first * s;
+}

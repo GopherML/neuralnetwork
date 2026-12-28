@@ -1,0 +1,53 @@
+#version 450
+
+#if defined(MODE_U16) || defined(MODE_F16_TO_F32) || defined(MODE_BF16_TO_F32)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+// GatherRows: copies selected rows from source[R, C] into destination[len(rows), C].
+// Supports bit-exact u32/u16 gathers and Float16/BFloat16 -> Float32 dequantizing gathers.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(MODE_U32)
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint src[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf { uint dst[]; };
+#elif defined(MODE_U16)
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint16_t src[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf { uint16_t dst[]; };
+#elif defined(MODE_F16_TO_F32) || defined(MODE_BF16_TO_F32)
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint16_t src[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf { float dst[]; };
+#else
+#error "gather_rows.comp requires MODE_U32, MODE_U16, MODE_F16_TO_F32, or MODE_BF16_TO_F32"
+#endif
+
+layout(std430, set = 0, binding = 1) readonly buffer RowBuf {
+    uint rowIndices[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint columns;
+    uint rowCount;
+} pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= pc.columns) {
+        return;
+    }
+    for (uint outRow = gl_WorkGroupID.y; outRow < pc.rowCount; outRow += gl_NumWorkGroups.y) {
+        uint srcRow = rowIndices[outRow];
+        uint srcIdx = srcRow * pc.columns + col;
+        uint dstIdx = outRow * pc.columns + col;
+#if defined(MODE_U32)
+        dst[dstIdx] = src[srcIdx];
+#elif defined(MODE_U16)
+        dst[dstIdx] = uint16_t(uint(src[srcIdx]));
+#elif defined(MODE_F16_TO_F32)
+        dst[dstIdx] = unpackHalf2x16(uint(src[srcIdx])).x;
+#elif defined(MODE_BF16_TO_F32)
+        dst[dstIdx] = uintBitsToFloat(uint(src[srcIdx]) << 16u);
+#endif
+    }
+}

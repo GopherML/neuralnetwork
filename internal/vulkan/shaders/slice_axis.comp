@@ -1,0 +1,47 @@
+#version 450
+
+#ifdef USE_U16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_T uint16_t
+#define LOAD_RAW(x) uint(x)
+#define STORE_RAW(x) uint16_t(x)
+#else
+#define STORAGE_T uint
+#define LOAD_RAW(x) (x)
+#define STORE_RAW(x) (x)
+#endif
+
+// Strided bit-exact axis slice supporting positive and negative steps.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    STORAGE_T src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    STORAGE_T dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint total;
+    uint inAxis;
+    uint outAxis;
+    uint inner;
+    int start;
+    int step;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.total) {
+        return;
+    }
+    uint inX = idx % pc.inner;
+    uint tmp = idx / pc.inner;
+    uint y = tmp % pc.outAxis;
+    uint z = tmp / pc.outAxis;
+    uint inCoord = uint(pc.start + int(y) * pc.step);
+    uint srcIdx = (z * pc.inAxis + inCoord) * pc.inner + inX;
+    dst[idx] = STORE_RAW(LOAD_RAW(src[srcIdx]));
+}

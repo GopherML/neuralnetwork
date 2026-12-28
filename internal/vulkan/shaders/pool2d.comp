@@ -1,0 +1,114 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// NCHW 2D spatial MaxPool2D / AvgPool2D with FP32 accumulation.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint channelsTotal;
+    uint inH;
+    uint inW;
+    uint outH;
+    uint outW;
+    uint kernelH;
+    uint kernelW;
+    uint strideH;
+    uint strideW;
+    uint padTop;
+    uint padLeft;
+    uint dilationH;
+    uint dilationW;
+    uint countIncludePad;
+} pc;
+
+void main() {
+    uint ow = gl_GlobalInvocationID.x;
+    uint oh = gl_GlobalInvocationID.y;
+    uint nc = gl_GlobalInvocationID.z;
+    if (ow >= pc.outW || oh >= pc.outH || nc >= pc.channelsTotal) {
+        return;
+    }
+
+    int inH = int(pc.inH);
+    int inW = int(pc.inW);
+    int startH = int(oh) * int(pc.strideH) - int(pc.padTop);
+    int startW = int(ow) * int(pc.strideW) - int(pc.padLeft);
+    int dilH = int(pc.dilationH);
+    int dilW = int(pc.dilationW);
+    int kH = int(pc.kernelH);
+    int kW = int(pc.kernelW);
+
+    int firstH = 0;
+    if (startH < 0) {
+        firstH = (-startH + dilH - 1) / dilH;
+    }
+    int endH = 0;
+    if (startH < inH) {
+        int limH = (inH - 1 - startH) / dilH + 1;
+        endH = (limH < kH) ? limH : kH;
+    }
+
+    int firstW = 0;
+    if (startW < 0) {
+        firstW = (-startW + dilW - 1) / dilW;
+    }
+    int endW = 0;
+    if (startW < inW) {
+        int limW = (inW - 1 - startW) / dilW + 1;
+        endW = (limW < kW) ? limW : kW;
+    }
+
+    uint inBase = nc * pc.inH * pc.inW;
+    uint outOffset = (nc * pc.outH + oh) * pc.outW + ow;
+
+#ifdef MODE_AVG
+    float sum = 0.0;
+    for (int kh = firstH; kh < endH; ++kh) {
+        uint rowBase = inBase + uint(startH + kh * dilH) * pc.inW;
+        for (int kw = firstW; kw < endW; ++kw) {
+            sum += LOAD_IO(inData[rowBase + uint(startW + kw * dilW)]);
+        }
+    }
+    float divisor;
+    if (pc.countIncludePad != 0u) {
+        divisor = float(pc.kernelH) * float(pc.kernelW);
+    } else {
+        int rows = (endH > firstH) ? (endH - firstH) : 0;
+        int cols = (endW > firstW) ? (endW - firstW) : 0;
+        divisor = float(uint(rows) * uint(cols));
+    }
+    float outVal = (divisor == 0.0) ? uintBitsToFloat(0x7fc00000u) : (sum / divisor);
+    outData[outOffset] = STORE_IO(outVal);
+#else
+    float best = uintBitsToFloat(0xff800000u); // -INFINITY
+    for (int kh = firstH; kh < endH; ++kh) {
+        uint rowBase = inBase + uint(startH + kh * dilH) * pc.inW;
+        for (int kw = firstW; kw < endW; ++kw) {
+            float sampleVal = LOAD_IO(inData[rowBase + uint(startW + kw * dilW)]);
+            if (sampleVal > best || isnan(sampleVal)) {
+                best = sampleVal;
+            }
+        }
+    }
+    outData[outOffset] = STORE_IO(best);
+#endif
+}

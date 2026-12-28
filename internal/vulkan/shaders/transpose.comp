@@ -1,0 +1,76 @@
+#version 450
+
+#ifdef USE_U16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_T uint16_t
+#define LOAD_RAW(x) uint(x)
+#define STORE_RAW(x) uint16_t(x)
+#else
+#define STORAGE_T uint
+#define LOAD_RAW(x) (x)
+#define STORE_RAW(x) (x)
+#endif
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    STORAGE_T src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    STORAGE_T dst[];
+};
+
+#if defined(MODE_2D)
+// Coalesced 16x16 tiled 2D transpose. Shared memory: 16*17*4 = 1088 bytes.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, push_constant) uniform Push {
+    uint inCols;
+    uint inRows;
+} pc;
+
+shared uint tile[16][17];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint inCol = gl_WorkGroupID.x * 16u + lx;
+    uint inRow = gl_WorkGroupID.y * 16u + ly;
+    if (inCol < pc.inCols && inRow < pc.inRows) {
+        tile[ly][lx] = LOAD_RAW(src[inRow * pc.inCols + inCol]);
+    }
+    barrier();
+
+    uint outCol = gl_WorkGroupID.y * 16u + lx;
+    uint outRow = gl_WorkGroupID.x * 16u + ly;
+    if (outCol < pc.inRows && outRow < pc.inCols) {
+        dst[outRow * pc.inRows + outCol] = STORE_RAW(tile[lx][ly]);
+    }
+}
+#else
+// General rank 1..6 transpose. Push constants: 56 bytes.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, push_constant) uniform Push {
+    uint rank;
+    uint count;
+    uint outStrides[6];
+    uint inStrides[6];
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    uint rem = idx;
+    uint inIdx = 0u;
+    for (uint d = 0u; d < pc.rank; ++d) {
+        uint stride = pc.outStrides[d];
+        uint coord = rem / stride;
+        rem -= coord * stride;
+        inIdx += coord * pc.inStrides[d];
+    }
+    dst[idx] = STORE_RAW(LOAD_RAW(src[inIdx]));
+}
+#endif

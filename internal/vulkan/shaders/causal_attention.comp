@@ -1,0 +1,245 @@
+#version 450
+
+#ifdef KV_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define KV_T uint16_t
+#define LOAD_KV(v) unpackHalf2x16(uint(v)).x
+#else
+#define KV_T float
+#define LOAD_KV(v) (v)
+#endif
+
+// FlashAttention-style tiled causal GQA attention matching Metal AttentionMath
+// TensorCausalAttention / TensorCausalAttentionFloat16.
+// Br = 16 query rows, Bc = 16 KV rows, Bd = 64 head-dim chunk.
+// Shared memory: (16*65 + 16*65 + 16*17 + 16*17) * 4 = 10,496 bytes (< 24 KB).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf {
+    float qData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer HistoryBuf {
+    KV_T history[];
+};
+
+layout(std430, set = 0, binding = 2) buffer OutBuf {
+    float outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint width;
+    uint heads;
+    uint kvHeads;
+    uint plane;
+    uint kvLength;
+    uint startPos;
+    uint rows;
+} pc;
+
+shared float sQ[16][65];
+shared float sKV[16][65];
+shared float sS[16][17];
+shared float sP[16][17];
+
+void main() {
+    uint qHead = gl_WorkGroupID.y;
+    uint qTileBase = gl_WorkGroupID.x * 16u;
+    if (qHead >= pc.heads || qTileBase >= pc.rows) {
+        return;
+    }
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    uint qRow = qTileBase + ly;
+    bool qValid = (qRow < pc.rows);
+
+    uint kvHead = qHead / (pc.heads / pc.kvHeads);
+    uint qRowStride = pc.heads * pc.width;
+    uint qHeadBase = qHead * pc.width;
+    uint kvRowStride = pc.kvHeads * pc.width;
+    uint kvHeadBase = kvHead * pc.width;
+
+    uint qVisible = qValid ? min(pc.kvLength, pc.startPos + qRow + 1u) : 0u;
+    uint lastTileRow = min(pc.rows, qTileBase + 16u) - 1u;
+    uint maxVisibleTile = min(pc.kvLength, pc.startPos + lastTileRow + 1u);
+
+    float scale = inversesqrt(float(pc.width));
+    float negInf = uintBitsToFloat(0xff800000u);
+    float rowMax = negInf;
+    float rowSum = 0.0;
+
+    bool regAccum = (pc.width <= 256u);
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+    vec4 o2 = vec4(0.0);
+    vec4 o3 = vec4(0.0);
+
+    if (!regAccum && qValid) {
+        uint outRow = qRow * qRowStride + qHeadBase;
+        for (uint d = lx; d < pc.width; d += 16u) {
+            outData[outRow + d] = 0.0;
+        }
+    }
+
+    bool smallD = (pc.width <= 64u);
+    if (smallD) {
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = tid + s * 256u;
+            uint r = idx >> 6u;
+            uint c = idx & 63u;
+            uint qr = qTileBase + r;
+            sQ[r][c] = (qr < pc.rows && c < pc.width) ? qData[qr * qRowStride + qHeadBase + c] : 0.0;
+        }
+        barrier();
+    }
+
+    for (uint kBase = 0u; kBase < maxVisibleTile; kBase += 16u) {
+        uint tileK = min(16u, maxVisibleTile - kBase);
+
+        float accS = 0.0;
+        if (smallD) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint idx = tid + s * 256u;
+                uint r = idx >> 6u;
+                uint c = idx & 63u;
+                sKV[r][c] = (r < tileK && c < pc.width) ? LOAD_KV(history[(kBase + r) * kvRowStride + kvHeadBase + c]) : 0.0;
+            }
+            barrier();
+            for (uint d = 0u; d < pc.width; ++d) {
+                accS += sQ[ly][d] * sKV[lx][d];
+            }
+            barrier();
+        } else {
+            for (uint dBase = 0u; dBase < pc.width; dBase += 64u) {
+                uint dEnd = min(64u, pc.width - dBase);
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = tid + s * 256u;
+                    uint r = idx >> 6u;
+                    uint c = idx & 63u;
+                    uint qr = qTileBase + r;
+                    uint dc = dBase + c;
+                    sQ[r][c] = (qr < pc.rows && dc < pc.width) ? qData[qr * qRowStride + qHeadBase + dc] : 0.0;
+                    sKV[r][c] = (r < tileK && dc < pc.width) ? LOAD_KV(history[(kBase + r) * kvRowStride + kvHeadBase + dc]) : 0.0;
+                }
+                barrier();
+                for (uint d = 0u; d < dEnd; ++d) {
+                    accS += sQ[ly][d] * sKV[lx][d];
+                }
+                barrier();
+            }
+        }
+
+        float score = negInf;
+        if (qValid && lx < tileK && (kBase + lx) < qVisible) {
+            score = accS * scale;
+        }
+        sS[ly][lx] = score;
+        barrier();
+
+        float tileMax = negInf;
+        for (uint c = 0u; c < tileK; ++c) {
+            float sv = sS[ly][c];
+            if (sv > tileMax) {
+                tileMax = sv;
+            }
+        }
+        float newMax = (tileMax > rowMax) ? tileMax : rowMax;
+        float alpha = (rowSum == 0.0) ? 0.0 : ((newMax == rowMax) ? 1.0 : exp(rowMax - newMax));
+
+        float pVal = 0.0;
+        if (qValid && lx < tileK && newMax > negInf) {
+            float sv = sS[ly][lx];
+            pVal = (sv == negInf) ? 0.0 : exp(sv - newMax);
+        }
+        sP[ly][lx] = pVal;
+        barrier();
+
+        float tileSum = 0.0;
+        for (uint c = 0u; c < tileK; ++c) {
+            tileSum += sP[ly][c];
+        }
+        rowMax = newMax;
+        rowSum = rowSum * alpha + tileSum;
+
+        if (regAccum) {
+            o0 *= alpha;
+            if (pc.width > 64u) o1 *= alpha;
+            if (pc.width > 128u) o2 *= alpha;
+            if (pc.width > 192u) o3 *= alpha;
+        }
+
+        for (uint vBase = 0u; vBase < pc.width; vBase += 64u) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint idx = tid + s * 256u;
+                uint r = idx >> 6u;
+                uint c = idx & 63u;
+                uint vc = vBase + c;
+                sKV[r][c] = (r < tileK && vc < pc.width) ? LOAD_KV(history[pc.plane + (kBase + r) * kvRowStride + kvHeadBase + vc]) : 0.0;
+            }
+            barrier();
+
+            vec4 acc = vec4(0.0);
+            for (uint c = 0u; c < tileK; ++c) {
+                float p = sP[ly][c];
+                acc.x += p * sKV[c][lx];
+                acc.y += p * sKV[c][lx + 16u];
+                acc.z += p * sKV[c][lx + 32u];
+                acc.w += p * sKV[c][lx + 48u];
+            }
+            if (regAccum) {
+                if (vBase == 0u) {
+                    o0 += acc;
+                } else if (vBase == 64u) {
+                    o1 += acc;
+                } else if (vBase == 128u) {
+                    o2 += acc;
+                } else {
+                    o3 += acc;
+                }
+            } else if (qValid) {
+                uint outRow = qRow * qRowStride + qHeadBase;
+                if (vBase + lx < pc.width) outData[outRow + vBase + lx] = outData[outRow + vBase + lx] * alpha + acc.x;
+                if (vBase + lx + 16u < pc.width) outData[outRow + vBase + lx + 16u] = outData[outRow + vBase + lx + 16u] * alpha + acc.y;
+                if (vBase + lx + 32u < pc.width) outData[outRow + vBase + lx + 32u] = outData[outRow + vBase + lx + 32u] * alpha + acc.z;
+                if (vBase + lx + 48u < pc.width) outData[outRow + vBase + lx + 48u] = outData[outRow + vBase + lx + 48u] * alpha + acc.w;
+            }
+            barrier();
+        }
+    }
+
+    if (qValid) {
+        float invSum = (rowSum > 0.0) ? (1.0 / rowSum) : 0.0;
+        uint outRow = qRow * qRowStride + qHeadBase;
+        if (regAccum) {
+            if (lx < pc.width) outData[outRow + lx] = o0.x * invSum;
+            if (lx + 16u < pc.width) outData[outRow + lx + 16u] = o0.y * invSum;
+            if (lx + 32u < pc.width) outData[outRow + lx + 32u] = o0.z * invSum;
+            if (lx + 48u < pc.width) outData[outRow + lx + 48u] = o0.w * invSum;
+            if (pc.width > 64u) {
+                if (64u + lx < pc.width) outData[outRow + 64u + lx] = o1.x * invSum;
+                if (80u + lx < pc.width) outData[outRow + 80u + lx] = o1.y * invSum;
+                if (96u + lx < pc.width) outData[outRow + 96u + lx] = o1.z * invSum;
+                if (112u + lx < pc.width) outData[outRow + 112u + lx] = o1.w * invSum;
+            }
+            if (pc.width > 128u) {
+                if (128u + lx < pc.width) outData[outRow + 128u + lx] = o2.x * invSum;
+                if (144u + lx < pc.width) outData[outRow + 144u + lx] = o2.y * invSum;
+                if (160u + lx < pc.width) outData[outRow + 160u + lx] = o2.z * invSum;
+                if (176u + lx < pc.width) outData[outRow + 176u + lx] = o2.w * invSum;
+            }
+            if (pc.width > 192u) {
+                if (192u + lx < pc.width) outData[outRow + 192u + lx] = o3.x * invSum;
+                if (208u + lx < pc.width) outData[outRow + 208u + lx] = o3.y * invSum;
+                if (224u + lx < pc.width) outData[outRow + 224u + lx] = o3.z * invSum;
+                if (240u + lx < pc.width) outData[outRow + 240u + lx] = o3.w * invSum;
+            }
+        } else {
+            for (uint d = lx; d < pc.width; d += 16u) {
+                outData[outRow + d] *= invSum;
+            }
+        }
+    }
+}

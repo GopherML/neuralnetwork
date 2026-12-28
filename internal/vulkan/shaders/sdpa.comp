@@ -1,0 +1,247 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// FlashAttention-style tiled online-softmax SDPA:
+//   softmax(Q * K^T * scale + mask) * V
+// Br = 16 query rows, Bc = 16 key/value rows, Bd = 64 head-dim chunk.
+// Supports arbitrary Batch, Heads, SeqQ, SeqK, HeadDim <= 256, ValueDim <= 256,
+// optional broadcastable additive float mask, FP32/FP16 with FP32 accumulation.
+// Shared memory: (16*65 + 16*65 + 16*17 + 16*17) * 4 = 10,496 bytes (< 24 KB).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf {
+    IO_T qData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer KBuf {
+    IO_T kData[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer VBuf {
+    IO_T vData[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer MaskBuf {
+    IO_T maskData[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint batch;
+    uint heads;
+    uint seqQ;
+    uint seqK;
+    uint headDim;
+    uint valueDim;
+    float scale;
+    uint hasMask;
+    uint maskStrides[4];
+} pc;
+
+shared float sQ[16][65];
+shared float sKV[16][65];
+shared float sS[16][17];
+shared float sP[16][17];
+
+void main() {
+    uint bh = gl_WorkGroupID.y;
+    if (bh >= pc.batch * pc.heads) {
+        return;
+    }
+
+    uint b = bh / pc.heads;
+    uint h = bh % pc.heads;
+    uint qTileBase = gl_WorkGroupID.x * 16u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+    uint qRow = qTileBase + ly;
+    bool qValid = (qRow < pc.seqQ);
+
+    uint qHeadBase = bh * pc.seqQ * pc.headDim;
+    uint kHeadBase = bh * pc.seqK * pc.headDim;
+    uint vHeadBase = bh * pc.seqK * pc.valueDim;
+    uint outHeadBase = bh * pc.seqQ * pc.valueDim;
+
+    uint maskRowBase = 0u;
+    if (pc.hasMask != 0u && qValid) {
+        maskRowBase = b * pc.maskStrides[0] +
+                      h * pc.maskStrides[1] +
+                      qRow * pc.maskStrides[2];
+    }
+
+    float negInf = uintBitsToFloat(0xff800000u);
+    float rowMax = negInf;
+    float rowSum = 0.0;
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+    vec4 o2 = vec4(0.0);
+    vec4 o3 = vec4(0.0);
+
+    bool smallD = (pc.headDim <= 64u);
+    if (smallD) {
+        for (uint s = 0u; s < 4u; ++s) {
+            uint idx = tid + s * 256u;
+            uint r = idx >> 6u;
+            uint c = idx & 63u;
+            uint qr = qTileBase + r;
+            sQ[r][c] = (qr < pc.seqQ && c < pc.headDim) ? LOAD_IO(qData[qHeadBase + qr * pc.headDim + c]) : 0.0;
+        }
+        barrier();
+    }
+
+    for (uint kBase = 0u; kBase < pc.seqK; kBase += 16u) {
+        uint tileK = min(16u, pc.seqK - kBase);
+
+        float accS = 0.0;
+        if (smallD) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint idx = tid + s * 256u;
+                uint r = idx >> 6u;
+                uint c = idx & 63u;
+                sKV[r][c] = (r < tileK && c < pc.headDim) ? LOAD_IO(kData[kHeadBase + (kBase + r) * pc.headDim + c]) : 0.0;
+            }
+            barrier();
+            for (uint d = 0u; d < pc.headDim; ++d) {
+                accS += sQ[ly][d] * sKV[lx][d];
+            }
+            barrier();
+        } else {
+            for (uint dBase = 0u; dBase < pc.headDim; dBase += 64u) {
+                uint dEnd = min(64u, pc.headDim - dBase);
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = tid + s * 256u;
+                    uint r = idx >> 6u;
+                    uint c = idx & 63u;
+                    uint qr = qTileBase + r;
+                    uint dc = dBase + c;
+                    sQ[r][c] = (qr < pc.seqQ && dc < pc.headDim) ? LOAD_IO(qData[qHeadBase + qr * pc.headDim + dc]) : 0.0;
+                    sKV[r][c] = (r < tileK && dc < pc.headDim) ? LOAD_IO(kData[kHeadBase + (kBase + r) * pc.headDim + dc]) : 0.0;
+                }
+                barrier();
+                for (uint d = 0u; d < dEnd; ++d) {
+                    accS += sQ[ly][d] * sKV[lx][d];
+                }
+                barrier();
+            }
+        }
+
+        float score = negInf;
+        if (qValid && lx < tileK) {
+            score = accS * pc.scale;
+            if (pc.hasMask != 0u) {
+                score += LOAD_IO(maskData[maskRowBase + (kBase + lx) * pc.maskStrides[3]]);
+            }
+        }
+        sS[ly][lx] = score;
+        barrier();
+
+        float tileMax = negInf;
+        for (uint c = 0u; c < tileK; ++c) {
+            float sv = sS[ly][c];
+            if (sv > tileMax) {
+                tileMax = sv;
+            }
+        }
+        float newMax = (tileMax > rowMax) ? tileMax : rowMax;
+        float alpha = (rowSum == 0.0) ? 0.0 : ((newMax == rowMax) ? 1.0 : exp(rowMax - newMax));
+
+        float pVal = 0.0;
+        if (qValid && lx < tileK && newMax > negInf) {
+            float sv = sS[ly][lx];
+            pVal = (sv == negInf) ? 0.0 : exp(sv - newMax);
+        }
+        sP[ly][lx] = pVal;
+        barrier();
+
+        float tileSum = 0.0;
+        for (uint c = 0u; c < tileK; ++c) {
+            tileSum += sP[ly][c];
+        }
+        rowMax = newMax;
+        rowSum = rowSum * alpha + tileSum;
+
+        o0 *= alpha;
+        if (pc.valueDim > 64u) {
+            o1 *= alpha;
+        }
+        if (pc.valueDim > 128u) {
+            o2 *= alpha;
+        }
+        if (pc.valueDim > 192u) {
+            o3 *= alpha;
+        }
+
+        for (uint vBase = 0u; vBase < pc.valueDim; vBase += 64u) {
+            for (uint s = 0u; s < 4u; ++s) {
+                uint idx = tid + s * 256u;
+                uint r = idx >> 6u;
+                uint c = idx & 63u;
+                uint vc = vBase + c;
+                sKV[r][c] = (r < tileK && vc < pc.valueDim) ? LOAD_IO(vData[vHeadBase + (kBase + r) * pc.valueDim + vc]) : 0.0;
+            }
+            barrier();
+
+            vec4 acc = vec4(0.0);
+            for (uint c = 0u; c < tileK; ++c) {
+                float p = sP[ly][c];
+                acc.x += p * sKV[c][lx];
+                acc.y += p * sKV[c][lx + 16u];
+                acc.z += p * sKV[c][lx + 32u];
+                acc.w += p * sKV[c][lx + 48u];
+            }
+            if (vBase == 0u) {
+                o0 += acc;
+            } else if (vBase == 64u) {
+                o1 += acc;
+            } else if (vBase == 128u) {
+                o2 += acc;
+            } else {
+                o3 += acc;
+            }
+            barrier();
+        }
+    }
+
+    if (qValid) {
+        float invSum = (rowSum > 0.0) ? (1.0 / rowSum) : 0.0;
+        uint outRow = outHeadBase + qRow * pc.valueDim;
+        if (lx < pc.valueDim) outData[outRow + lx] = STORE_IO(o0.x * invSum);
+        if (lx + 16u < pc.valueDim) outData[outRow + lx + 16u] = STORE_IO(o0.y * invSum);
+        if (lx + 32u < pc.valueDim) outData[outRow + lx + 32u] = STORE_IO(o0.z * invSum);
+        if (lx + 48u < pc.valueDim) outData[outRow + lx + 48u] = STORE_IO(o0.w * invSum);
+
+        if (pc.valueDim > 64u) {
+            if (64u + lx < pc.valueDim) outData[outRow + 64u + lx] = STORE_IO(o1.x * invSum);
+            if (80u + lx < pc.valueDim) outData[outRow + 80u + lx] = STORE_IO(o1.y * invSum);
+            if (96u + lx < pc.valueDim) outData[outRow + 96u + lx] = STORE_IO(o1.z * invSum);
+            if (112u + lx < pc.valueDim) outData[outRow + 112u + lx] = STORE_IO(o1.w * invSum);
+        }
+        if (pc.valueDim > 128u) {
+            if (128u + lx < pc.valueDim) outData[outRow + 128u + lx] = STORE_IO(o2.x * invSum);
+            if (144u + lx < pc.valueDim) outData[outRow + 144u + lx] = STORE_IO(o2.y * invSum);
+            if (160u + lx < pc.valueDim) outData[outRow + 160u + lx] = STORE_IO(o2.z * invSum);
+            if (176u + lx < pc.valueDim) outData[outRow + 176u + lx] = STORE_IO(o2.w * invSum);
+        }
+        if (pc.valueDim > 192u) {
+            if (192u + lx < pc.valueDim) outData[outRow + 192u + lx] = STORE_IO(o3.x * invSum);
+            if (208u + lx < pc.valueDim) outData[outRow + 208u + lx] = STORE_IO(o3.y * invSum);
+            if (224u + lx < pc.valueDim) outData[outRow + 224u + lx] = STORE_IO(o3.z * invSum);
+            if (240u + lx < pc.valueDim) outData[outRow + 240u + lx] = STORE_IO(o3.w * invSum);
+        }
+    }
+}
