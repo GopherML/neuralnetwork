@@ -1,0 +1,52 @@
+#ifndef NN_INTERNAL_DEVICE_TILE_METAL_SOURCE_H
+#define NN_INTERNAL_DEVICE_TILE_METAL_SOURCE_H
+
+// N-D tensor tiling kernels (up to 6D) for 4-byte (Float32/Int32) and 2-byte
+// (Float16/BFloat16) elements. Compiled lazily with fastMathEnabled = NO.
+static const char *nnMetalTensorTileSource =
+	"struct NNMetalTileParams {\n"
+	"    uint rank;\n"
+	"    uint count;\n"
+	"    uint inDims[6];\n"
+	"    uint inStrides[6];\n"
+	"    uint outStrides[6];\n"
+	"};\n"
+	"template <typename T>\n"
+	"static inline void nn_tile_impl(\n"
+	"    const device T *input,\n"
+	"    device T *result,\n"
+	"    constant NNMetalTileParams &params,\n"
+	"    uint index\n"
+	") {\n"
+	"    if (index >= params.count) {\n"
+	"        return;\n"
+	"    }\n"
+	"    uint rem = index;\n"
+	"    ulong srcIdx = 0ul;\n"
+	"    for (uint d = 0u; d < params.rank; d++) {\n"
+	"        uint outStride = params.outStrides[d];\n"
+	"        uint outCoord = rem / outStride;\n"
+	"        rem %= outStride;\n"
+	"        uint inCoord = outCoord % params.inDims[d];\n"
+	"        srcIdx += ulong(inCoord) * ulong(params.inStrides[d]);\n"
+	"    }\n"
+	"    result[index] = input[srcIdx];\n"
+	"}\n"
+	"kernel void nn_tensor_tile_u32(\n"
+	"    const device uint *input [[buffer(0)]],\n"
+	"    device uint *result [[buffer(1)]],\n"
+	"    constant NNMetalTileParams &params [[buffer(2)]],\n"
+	"    uint index [[thread_position_in_grid]]\n"
+	") {\n"
+	"    nn_tile_impl<uint>(input, result, params, index);\n"
+	"}\n"
+	"kernel void nn_tensor_tile_u16(\n"
+	"    const device ushort *input [[buffer(0)]],\n"
+	"    device ushort *result [[buffer(1)]],\n"
+	"    constant NNMetalTileParams &params [[buffer(2)]],\n"
+	"    uint index [[thread_position_in_grid]]\n"
+	") {\n"
+	"    nn_tile_impl<ushort>(input, result, params, index);\n"
+	"}\n";
+
+#endif

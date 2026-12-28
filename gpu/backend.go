@@ -36,6 +36,11 @@ type commandBuffer interface {
 	encodeResizeBicubic2D(input, destination allocation, spec device.Resize2DSpec) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
+	encodeReduceMinMax(input, destination allocation, outer, axisSize, inner uint32, isMin bool, dtype DType) (err error)
+	encodeGridSample2D(input, grid, destination allocation, spec device.GridSample2DSpec) (err error)
+	encodeTopK(input, valuesDst, indicesDst allocation, spec device.TopKSpec) (err error)
+	encodeGatherElements(data, indices, destination allocation, spec device.GatherElementsSpec) (err error)
+	encodeTile(input, destination allocation, spec device.TileSpec) (err error)
 	encodeSliceAxis(input, destination allocation, spec device.SliceAxisSpec) (err error)
 	encodePad(input, destination allocation, spec device.PadSpec) (err error)
 	encodeWhere(condition, x, y, destination allocation, spec device.WhereSpec) (err error)
@@ -211,6 +216,26 @@ func (m metalCommandBuffer) encodeBroadcast(left, right, destination allocation,
 
 func (m metalCommandBuffer) encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error) {
 	return m.EncodeTensorReduceSum(input.(*device.Buffer), destination.(*device.Buffer), outer, axisSize, inner, dtype == Float16)
+}
+
+func (m metalCommandBuffer) encodeReduceMinMax(input, destination allocation, outer, axisSize, inner uint32, isMin bool, dtype DType) (err error) {
+	return m.EncodeTensorReduceMinMax(input.(*device.Buffer), destination.(*device.Buffer), outer, axisSize, inner, isMin, dtype == Float16)
+}
+
+func (m metalCommandBuffer) encodeGridSample2D(input, grid, destination allocation, spec device.GridSample2DSpec) (err error) {
+	return m.EncodeTensorGridSample2D(input.(*device.Buffer), grid.(*device.Buffer), destination.(*device.Buffer), spec)
+}
+
+func (m metalCommandBuffer) encodeTopK(input, valuesDst, indicesDst allocation, spec device.TopKSpec) (err error) {
+	return m.EncodeTensorTopK(input.(*device.Buffer), valuesDst.(*device.Buffer), indicesDst.(*device.Buffer), spec)
+}
+
+func (m metalCommandBuffer) encodeGatherElements(data, indices, destination allocation, spec device.GatherElementsSpec) (err error) {
+	return m.EncodeTensorGatherElements(data.(*device.Buffer), indices.(*device.Buffer), destination.(*device.Buffer), spec)
+}
+
+func (m metalCommandBuffer) encodeTile(input, destination allocation, spec device.TileSpec) (err error) {
+	return m.EncodeTensorTile(input.(*device.Buffer), destination.(*device.Buffer), spec)
 }
 
 func (m metalCommandBuffer) encodeSliceAxis(input, destination allocation, spec device.SliceAxisSpec) (err error) {

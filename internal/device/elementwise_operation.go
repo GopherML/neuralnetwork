@@ -35,11 +35,15 @@ const (
 	ElementwiseExp
 	// ElementwiseErf applies elementwise Gaussian error function.
 	ElementwiseErf
+	// ElementwiseSin applies elementwise sine.
+	ElementwiseSin
+	// ElementwiseCos applies elementwise cosine.
+	ElementwiseCos
 )
 
 func (o ElementwiseOperation) isUnary() (unary bool) {
 	switch o {
-	case ElementwiseSiLU, ElementwiseReLU, ElementwiseSigmoid, ElementwiseTanh, ElementwiseGELU, ElementwiseGELUTanh, ElementwiseSqrt, ElementwiseAbs, ElementwiseExp, ElementwiseErf:
+	case ElementwiseSiLU, ElementwiseReLU, ElementwiseSigmoid, ElementwiseTanh, ElementwiseGELU, ElementwiseGELUTanh, ElementwiseSqrt, ElementwiseAbs, ElementwiseExp, ElementwiseErf, ElementwiseSin, ElementwiseCos:
 		return true
 	default:
 		return false
