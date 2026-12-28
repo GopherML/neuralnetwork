@@ -37,6 +37,7 @@ type commandBuffer interface {
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
 	encodeSliceAxis(input, destination allocation, spec device.SliceAxisSpec) (err error)
+	encodePad(input, destination allocation, spec device.PadSpec) (err error)
 	encodeWhere(condition, x, y, destination allocation, spec device.WhereSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
@@ -214,6 +215,10 @@ func (m metalCommandBuffer) encodeReduceSum(input, destination allocation, outer
 
 func (m metalCommandBuffer) encodeSliceAxis(input, destination allocation, spec device.SliceAxisSpec) (err error) {
 	return m.EncodeTensorSliceAxis(input.(*device.Buffer), destination.(*device.Buffer), spec)
+}
+
+func (m metalCommandBuffer) encodePad(input, destination allocation, spec device.PadSpec) (err error) {
+	return m.EncodeTensorPad(input.(*device.Buffer), destination.(*device.Buffer), spec)
 }
 
 func (m metalCommandBuffer) encodeWhere(condition, x, y, destination allocation, spec device.WhereSpec) (err error) {

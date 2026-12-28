@@ -147,6 +147,10 @@ func (unavailableBackend) encodeTensorSliceAxis(any, any, any, SliceAxisSpec) (e
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorPad(any, any, any, PadSpec) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorWhere(any, any, any, any, any, WhereSpec) (err error) {
 	return ErrUnavailable
 }

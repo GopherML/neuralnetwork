@@ -383,6 +383,11 @@ func (c *fakeCommandBuffer) encodeSliceAxis(_, _ allocation, _ device.SliceAxisS
 	return c.encodeErr
 }
 
+func (c *fakeCommandBuffer) encodePad(_, _ allocation, _ device.PadSpec) (err error) {
+	c.backend.sliceAxes.Add(1)
+	return c.encodeErr
+}
+
 func (c *fakeCommandBuffer) encodeWhere(_, _, _, _ allocation, _ device.WhereSpec) (err error) {
 	c.backend.wheres.Add(1)
 	return c.encodeErr
