@@ -27,9 +27,15 @@
 #define C_T float
 #endif
 
+#ifdef TILE_32
+// Batched 32x32 compact tiled MatMul (normal or right-transposed) with up to 4 broadcast batch dims.
+// 16x16 workgroup with 2x2 per thread, K tile = 16.
+// Shared memory: (32*17 + 16*33) * 4 = 4,288 bytes (< 16 KiB). Push constants: 72 bytes.
+#else
 // Batched 64x64 tiled MatMul (normal or right-transposed) with up to 4 broadcast batch dims.
 // 16x16 workgroup with 4x4 thread register micro-tiling, K tile = 16.
 // Shared memory: (64*17 + 16*65) * 4 = 8,512 bytes (< 16 KiB). Push constants: 72 bytes.
+#endif
 // Stays Vulkan 1.2 clean (no OpCapability Float16 / Int16).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -56,6 +62,143 @@ layout(std430, push_constant) uniform Push {
     uint leftBatchStrides[4];
     uint rightBatchStrides[4];
 } pc;
+
+#ifdef TILE_32
+
+shared float tileA[32][17];
+shared float tileB[16][33];
+
+void main() {
+    uint batch = gl_WorkGroupID.z;
+    if (batch >= pc.totalBatches) {
+        return;
+    }
+
+    uint leftBatchIdx = 0u;
+    uint rightBatchIdx = 0u;
+    uint rem = batch;
+    for (uint d = 0u; d < pc.batchRank; ++d) {
+        uint stride = pc.outBatchStrides[d];
+        uint coord = rem / stride;
+        rem -= coord * stride;
+        leftBatchIdx += coord * pc.leftBatchStrides[d];
+        rightBatchIdx += coord * pc.rightBatchStrides[d];
+    }
+
+    uint leftBase = leftBatchIdx * pc.M * pc.K;
+    uint rightBase = rightBatchIdx * pc.K * pc.N;
+    uint outBase = batch * pc.M * pc.N;
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint baseRow = gl_WorkGroupID.y * 32u;
+    uint baseCol = gl_WorkGroupID.x * 32u;
+
+    uint row0 = baseRow + ly;
+    uint row1 = row0 + 16u;
+    uint col0 = baseCol + lx;
+    uint col1 = col0 + 16u;
+
+    bool r0In = (row0 < pc.M);
+    bool r1In = (row1 < pc.M);
+    bool c0In = (col0 < pc.N);
+    bool c1In = (col1 < pc.N);
+
+    uint bCol0 = baseCol + ly;
+    uint bCol1 = bCol0 + 16u;
+    bool bc0In = (bCol0 < pc.N);
+    bool bc1In = (bCol1 < pc.N);
+
+    float acc00 = 0.0, acc01 = 0.0;
+    float acc10 = 0.0, acc11 = 0.0;
+
+    bool transB = (pc.rightTransposed != 0u);
+
+    for (uint kTile = 0u; kTile < pc.K; kTile += 16u) {
+        uint ak = kTile + lx;
+        bool akIn = (ak < pc.K);
+#ifdef A_F16
+        uint ah0 = (r0In && akIn) ? uint(A[leftBase + row0 * pc.K + ak]) : 0u;
+        uint ah1 = (r1In && akIn) ? uint(A[leftBase + row1 * pc.K + ak]) : 0u;
+        vec2 aPair = unpackHalf2x16(ah0 | (ah1 << 16u));
+        tileA[ly][lx] = aPair.x;
+        tileA[ly + 16u][lx] = aPair.y;
+#else
+        tileA[ly][lx] = (r0In && akIn) ? A[leftBase + row0 * pc.K + ak] : 0.0;
+        tileA[ly + 16u][lx] = (r1In && akIn) ? A[leftBase + row1 * pc.K + ak] : 0.0;
+#endif
+
+        if (transB) {
+#ifdef B_F16
+            uint bh0 = (akIn && bc0In) ? uint(B[rightBase + bCol0 * pc.K + ak]) : 0u;
+            uint bh1 = (akIn && bc1In) ? uint(B[rightBase + bCol1 * pc.K + ak]) : 0u;
+            vec2 bPair = unpackHalf2x16(bh0 | (bh1 << 16u));
+            tileB[lx][ly] = bPair.x;
+            tileB[lx][ly + 16u] = bPair.y;
+#else
+            tileB[lx][ly] = (akIn && bc0In) ? LOAD_B(B[rightBase + bCol0 * pc.K + ak]) : 0.0;
+            tileB[lx][ly + 16u] = (akIn && bc1In) ? LOAD_B(B[rightBase + bCol1 * pc.K + ak]) : 0.0;
+#endif
+        } else {
+            uint bk = kTile + ly;
+            bool bkIn = (bk < pc.K);
+            uint bRowOff = rightBase + bk * pc.N;
+#ifdef B_F16
+            uint bh0 = (bkIn && c0In) ? uint(B[bRowOff + col0]) : 0u;
+            uint bh1 = (bkIn && c1In) ? uint(B[bRowOff + col1]) : 0u;
+            vec2 bPair = unpackHalf2x16(bh0 | (bh1 << 16u));
+            tileB[ly][lx] = bPair.x;
+            tileB[ly][lx + 16u] = bPair.y;
+#else
+            tileB[ly][lx] = (bkIn && c0In) ? LOAD_B(B[bRowOff + col0]) : 0.0;
+            tileB[ly][lx + 16u] = (bkIn && c1In) ? LOAD_B(B[bRowOff + col1]) : 0.0;
+#endif
+        }
+
+        barrier();
+
+        for (uint k = 0u; k < 16u; ++k) {
+            float a0 = tileA[ly][k];
+            float a1 = tileA[ly + 16u][k];
+            float b0 = tileB[k][lx];
+            float b1 = tileB[k][lx + 16u];
+            acc00 = fma(a0, b0, acc00);
+            acc01 = fma(a0, b1, acc01);
+            acc10 = fma(a1, b0, acc10);
+            acc11 = fma(a1, b1, acc11);
+        }
+
+        barrier();
+    }
+
+#ifdef C_F16
+    if (r0In) {
+        uint p0 = packHalf2x16(vec2(acc00, acc01));
+        uint cBase = outBase + row0 * pc.N;
+        if (c0In) C[cBase + col0] = uint16_t(p0 & 0xffffu);
+        if (c1In) C[cBase + col1] = uint16_t(p0 >> 16u);
+    }
+    if (r1In) {
+        uint p1 = packHalf2x16(vec2(acc10, acc11));
+        uint cBase = outBase + row1 * pc.N;
+        if (c0In) C[cBase + col0] = uint16_t(p1 & 0xffffu);
+        if (c1In) C[cBase + col1] = uint16_t(p1 >> 16u);
+    }
+#else
+    if (r0In) {
+        uint cBase = outBase + row0 * pc.N;
+        if (c0In) C[cBase + col0] = acc00;
+        if (c1In) C[cBase + col1] = acc01;
+    }
+    if (r1In) {
+        uint cBase = outBase + row1 * pc.N;
+        if (c0In) C[cBase + col0] = acc10;
+        if (c1In) C[cBase + col1] = acc11;
+    }
+#endif
+}
+
+#else
 
 shared float tileA[64][17];
 shared float tileB[16][65];
@@ -261,3 +404,5 @@ void main() {
     STORE_BATCH_ROW(r2In, row2, acc20, acc21, acc22, acc23);
     STORE_BATCH_ROW(r3In, row3, acc30, acc31, acc32, acc33);
 }
+
+#endif

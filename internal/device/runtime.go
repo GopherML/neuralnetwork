@@ -62,6 +62,30 @@ func (r *Runtime) MaxBufferLength() (bytes uint64) {
 	return r.backend.maxBufferLength()
 }
 
+// DeviceName reports the native GPU device name when available.
+func (r *Runtime) DeviceName() string {
+	if r == nil || r.backend == nil {
+		return ""
+	}
+	return r.backend.deviceName()
+}
+
+// HasUnifiedMemory reports whether the device shares unified memory with the host.
+func (r *Runtime) HasUnifiedMemory() bool {
+	if r == nil || r.backend == nil {
+		return false
+	}
+	return r.backend.hasUnifiedMemory()
+}
+
+// MaxThreadgroupMemoryLength reports the native per-threadgroup shared memory byte limit.
+func (r *Runtime) MaxThreadgroupMemoryLength() uint32 {
+	if r == nil || r.backend == nil {
+		return 0
+	}
+	return r.backend.maxThreadgroupMemoryLength()
+}
+
 // Available reports whether the runtime backend can execute device work.
 func (r *Runtime) Available() (available bool, err error) {
 	if r == nil || r.backend == nil {

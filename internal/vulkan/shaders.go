@@ -63,7 +63,7 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpSinF16:      {file: "shaders/sin_f16.spv", bindings: 2, needs16Bit: true},
 	OpCosF16:      {file: "shaders/cos_f16.spv", bindings: 2, needs16Bit: true},
 
-	// MatMul (2D)
+	// MatMul (2D, 64x64 large tile)
 	OpMatMul:          {file: "shaders/matmul_f32.spv", bindings: 3},
 	OpMatMulNT:        {file: "shaders/matmul_nt_f32.spv", bindings: 3},
 	OpMatMulF16:       {file: "shaders/matmul_f16.spv", bindings: 3, needs16Bit: true},
@@ -75,17 +75,37 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpMatMulF32BF16:   {file: "shaders/matmul_f32_bf16.spv", bindings: 3, needs16Bit: true},
 	OpMatMulNTF32BF16: {file: "shaders/matmul_nt_f32_bf16.spv", bindings: 3, needs16Bit: true},
 
-	// MatMulLeftTranspose
-	OpMatMulLTF32:     {file: "shaders/matmul_lt_f32.spv", bindings: 3},
-	OpMatMulLTF32F16:  {file: "shaders/matmul_lt_f32_f16.spv", bindings: 3, needs16Bit: true},
-	OpMatMulLTF32BF16: {file: "shaders/matmul_lt_f32_bf16.spv", bindings: 3, needs16Bit: true},
-	OpMatMulLTF16:     {file: "shaders/matmul_lt_f16.spv", bindings: 3, needs16Bit: true},
+	// MatMul (2D, 32x32 compact tile)
+	OpMatMul32:          {file: "shaders/matmul_32_f32.spv", bindings: 3},
+	OpMatMulNT32:        {file: "shaders/matmul_nt_32_f32.spv", bindings: 3},
+	OpMatMul32F16:       {file: "shaders/matmul_32_f16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulNT32F16:     {file: "shaders/matmul_nt_32_f16.spv", bindings: 3, needs16Bit: true},
+	OpMatMul32F16F32:    {file: "shaders/matmul_32_f16_f32.spv", bindings: 3, needs16Bit: true},
+	OpMatMulNT32F16F32:  {file: "shaders/matmul_nt_32_f16_f32.spv", bindings: 3, needs16Bit: true},
+	OpMatMul32F32F16:    {file: "shaders/matmul_32_f32_f16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulNT32F32F16:  {file: "shaders/matmul_nt_32_f32_f16.spv", bindings: 3, needs16Bit: true},
+	OpMatMul32F32BF16:   {file: "shaders/matmul_32_f32_bf16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulNT32F32BF16: {file: "shaders/matmul_nt_32_f32_bf16.spv", bindings: 3, needs16Bit: true},
 
-	// BatchedMatMul
-	OpBatchedMatMulF32:     {file: "shaders/batched_matmul_f32.spv", bindings: 3},
-	OpBatchedMatMulF16:     {file: "shaders/batched_matmul_f16.spv", bindings: 3, needs16Bit: true},
-	OpBatchedMatMulF32F16:  {file: "shaders/batched_matmul_f32_f16.spv", bindings: 3, needs16Bit: true},
-	OpBatchedMatMulF32BF16: {file: "shaders/batched_matmul_f32_bf16.spv", bindings: 3, needs16Bit: true},
+	// MatMulLeftTranspose (64x64 large tile + 32x32 compact tile)
+	OpMatMulLTF32:       {file: "shaders/matmul_lt_f32.spv", bindings: 3},
+	OpMatMulLTF32F16:    {file: "shaders/matmul_lt_f32_f16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulLTF32BF16:   {file: "shaders/matmul_lt_f32_bf16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulLTF16:       {file: "shaders/matmul_lt_f16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulLT32F32:     {file: "shaders/matmul_lt_32_f32.spv", bindings: 3},
+	OpMatMulLT32F32F16:  {file: "shaders/matmul_lt_32_f32_f16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulLT32F32BF16: {file: "shaders/matmul_lt_32_f32_bf16.spv", bindings: 3, needs16Bit: true},
+	OpMatMulLT32F16:     {file: "shaders/matmul_lt_32_f16.spv", bindings: 3, needs16Bit: true},
+
+	// BatchedMatMul (64x64 large tile + 32x32 compact tile)
+	OpBatchedMatMulF32:       {file: "shaders/batched_matmul_f32.spv", bindings: 3},
+	OpBatchedMatMulF16:       {file: "shaders/batched_matmul_f16.spv", bindings: 3, needs16Bit: true},
+	OpBatchedMatMulF32F16:    {file: "shaders/batched_matmul_f32_f16.spv", bindings: 3, needs16Bit: true},
+	OpBatchedMatMulF32BF16:   {file: "shaders/batched_matmul_f32_bf16.spv", bindings: 3, needs16Bit: true},
+	OpBatchedMatMul32F32:     {file: "shaders/batched_matmul_32_f32.spv", bindings: 3},
+	OpBatchedMatMul32F16:     {file: "shaders/batched_matmul_32_f16.spv", bindings: 3, needs16Bit: true},
+	OpBatchedMatMul32F32F16:  {file: "shaders/batched_matmul_32_f32_f16.spv", bindings: 3, needs16Bit: true},
+	OpBatchedMatMul32F32BF16: {file: "shaders/batched_matmul_32_f32_bf16.spv", bindings: 3, needs16Bit: true},
 
 	// Transpose
 	OpTranspose2DU32:      {file: "shaders/transpose_2d_u32.spv", bindings: 2},

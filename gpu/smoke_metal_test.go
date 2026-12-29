@@ -26,6 +26,15 @@ func Test_MetalTensorSmoke(t *testing.T) {
 		t.Fatal("explicit GPU acquisition changed ANN dispatch readiness")
 	}
 
+	devInfo := d.Info()
+	if devInfo.Backend != "metal" || devInfo.DeviceName == "" || devInfo.MaxBufferLength == 0 || devInfo.SharedMemoryBytes == 0 {
+		t.Fatalf("unexpected Metal Device.Info(): %+v", devInfo)
+	}
+	if d.BackendName() != "metal" || d.DeviceDescription() == "" {
+		t.Fatalf("unexpected BackendName/DeviceDescription: %q / %q", d.BackendName(), d.DeviceDescription())
+	}
+	t.Logf("gpu.Device.Info(): %s (driver=%s, sharedMem=%d)", d.DeviceDescription(), devInfo.DriverInfo, devInfo.SharedMemoryBytes)
+
 	var native = d.state.backend.(metalBackend).runtime
 	var limit = native.MaxBufferLength()
 	if limit == 0 {

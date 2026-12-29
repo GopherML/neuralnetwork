@@ -2437,6 +2437,45 @@ uint64_t nn_metal_max_buffer_length(void) {
 	return (uint64_t)[nnMetalDevice maxBufferLength];
 }
 
+uint64_t nn_metal_device_name(char *buf, uint64_t cap) {
+	if (buf == NULL || cap == 0 || nn_metal_initialize() != NNMetalStatusSuccess) {
+		return 0;
+	}
+	@autoreleasepool {
+		NSString *name = [nnMetalDevice name];
+		if (name == nil) {
+			buf[0] = '\0';
+			return 0;
+		}
+		const char *utf8 = [name UTF8String];
+		if (utf8 == NULL) {
+			buf[0] = '\0';
+			return 0;
+		}
+		size_t n = strlen(utf8);
+		if (n >= (size_t)cap) {
+			n = (size_t)cap - 1;
+		}
+		memcpy(buf, utf8, n);
+		buf[n] = '\0';
+		return (uint64_t)n;
+	}
+}
+
+int nn_metal_has_unified_memory(void) {
+	if (nn_metal_initialize() != NNMetalStatusSuccess) {
+		return 0;
+	}
+	return [nnMetalDevice hasUnifiedMemory] ? 1 : 0;
+}
+
+uint32_t nn_metal_max_threadgroup_memory_length(void) {
+	if (nn_metal_initialize() != NNMetalStatusSuccess) {
+		return 0;
+	}
+	return (uint32_t)[nnMetalDevice maxThreadgroupMemoryLength];
+}
+
 enum {
 	NNMetalPoolMinShift = 8,
 	NNMetalPoolMaxShift = 25,

@@ -17,6 +17,18 @@ func (unavailableBackend) maxBufferLength() (bytes uint64) {
 	return 0
 }
 
+func (unavailableBackend) deviceName() string {
+	return ""
+}
+
+func (unavailableBackend) hasUnifiedMemory() bool {
+	return false
+}
+
+func (unavailableBackend) maxThreadgroupMemoryLength() uint32 {
+	return 0
+}
+
 func (unavailableBackend) newBuffer(uint64) (handle any, err error) {
 	return nil, ErrUnavailable
 }

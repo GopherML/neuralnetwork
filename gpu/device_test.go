@@ -70,6 +70,45 @@ func Test_DeviceHostByteOverflow(t *testing.T) {
 	requireError(t, d.Close(), nil)
 }
 
+func Test_DeviceInfo(t *testing.T) {
+	var nilDev *Device
+	if got := nilDev.Info(); got != (DeviceInfo{}) {
+		t.Fatalf("nil Device.Info() = %+v, want zero", got)
+	}
+	if got := nilDev.BackendName(); got != "" {
+		t.Fatalf("nil Device.BackendName() = %q, want empty", got)
+	}
+	if got := nilDev.DeviceDescription(); got != "unknown: unnamed" {
+		t.Fatalf("nil Device.DeviceDescription() = %q, want %q", got, "unknown: unnamed")
+	}
+
+	var b fakeBackend
+	var d = newDevice(&b, 64<<20)
+	info := d.Info()
+	if info.Backend != "fake" || info.DeviceName != "fake-gpu" || info.MaxBufferLength != 64<<20 || !info.UMA {
+		t.Fatalf("Device.Info() = %+v, want fake/fake-gpu/64MiB/UMA", info)
+	}
+	if got := d.BackendName(); got != "fake" {
+		t.Fatalf("BackendName() = %q, want %q", got, "fake")
+	}
+	if got := d.DeviceDescription(); got != "fake: fake-gpu [UMA]" {
+		t.Fatalf("DeviceDescription() = %q, want %q", got, "fake: fake-gpu [UMA]")
+	}
+
+	coopInfo := DeviceInfo{
+		Backend:            "vulkan",
+		DeviceName:         "NVIDIA Tesla T4",
+		CoopMatFP16Enabled: true,
+		CoopMatM:           16,
+		CoopMatN:           8,
+		CoopMatK:           16,
+	}
+	if got := coopInfo.String(); got != "vulkan: NVIDIA Tesla T4 (CoopMat FP16 16x8x16)" {
+		t.Fatalf("DeviceInfo.String() = %q", got)
+	}
+	requireError(t, d.Close(), nil)
+}
+
 func requireError(t testing.TB, err, want error) {
 	t.Helper()
 	if !errors.Is(err, want) {

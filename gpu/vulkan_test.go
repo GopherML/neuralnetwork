@@ -53,6 +53,14 @@ func TestVulkanOpenAndUnsupportedOp(t *testing.T) {
 	info := rt.DeviceInfo()
 	t.Logf("gpu.OpenVulkan: %s (%s, API %s, isUMA=%t, sharedMem=%d)",
 		info.Name, info.DeviceType, info.APIVersionString(), info.IsUMA, info.MaxComputeSharedMemorySize)
+	devInfo := d.Info()
+	if devInfo.Backend != "vulkan" || devInfo.DeviceName == "" || devInfo.MaxBufferLength == 0 {
+		t.Fatalf("unexpected Device.Info(): %+v", devInfo)
+	}
+	if d.BackendName() != "vulkan" || d.DeviceDescription() == "" {
+		t.Fatalf("unexpected BackendName/DeviceDescription: %q / %q", d.BackendName(), d.DeviceDescription())
+	}
+	t.Logf("gpu.Device.Info(): %s (driver=%s, sharedMem=%d)", d.DeviceDescription(), devInfo.DriverInfo, devInfo.SharedMemoryBytes)
 
 	// Verify unimplemented op returns ErrUnsupported rather than panicking.
 	in := requireTensor(t, d, 4, 8)

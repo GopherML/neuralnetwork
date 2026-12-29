@@ -189,6 +189,15 @@ func (r *Runtime) DeviceInfo() DeviceInfo {
 	return r.info
 }
 
+// CoopMatFP16Tile reports the selected Tier-B VK_KHR_cooperative_matrix FP16
+// tile dimensions (M, N, K) and whether the Tier-B CoopMat path is active.
+func (r *Runtime) CoopMatFP16Tile() (m, n, k uint32, ok bool) {
+	if r == nil || !r.hasCoopMatFP16 {
+		return 0, 0, 0, false
+	}
+	return r.coopM, r.coopN, r.coopK, true
+}
+
 // MaxBufferLength returns the maximum usable storage buffer byte length.
 func (r *Runtime) MaxBufferLength() uint64 {
 	if r == nil || r.info.MaxStorageBufferRange == 0 {
@@ -776,16 +785,26 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	if m == 0 || n == 0 || k == 0 {
 		return nil
 	}
+	largeTile := UseLargeMatMulTile(m, n, 1)
 	var (
 		op       Op
-		tileSize uint32 = 64
+		tileSize uint32 = 32
 	)
+	if largeTile {
+		tileSize = 64
+	}
 	switch {
 	case actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32:
-		if transposeB {
-			op = OpMatMulNT
+		if largeTile {
+			if transposeB {
+				op = OpMatMulNT
+			} else {
+				op = OpMatMul
+			}
+		} else if transposeB {
+			op = OpMatMulNT32
 		} else {
-			op = OpMatMul
+			op = OpMatMul32
 		}
 	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat16:
 		if s.runtime.hasCoopMatFP16 {
@@ -795,10 +814,16 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 			} else {
 				op = OpMatMulCoopMatF16
 			}
+		} else if largeTile {
+			if transposeB {
+				op = OpMatMulNTF16
+			} else {
+				op = OpMatMulF16
+			}
 		} else if transposeB {
-			op = OpMatMulNTF16
+			op = OpMatMulNT32F16
 		} else {
-			op = OpMatMulF16
+			op = OpMatMul32F16
 		}
 	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
 		if s.runtime.hasCoopMatFP16 {
@@ -808,22 +833,40 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 			} else {
 				op = OpMatMulCoopMatF16F32
 			}
+		} else if largeTile {
+			if transposeB {
+				op = OpMatMulNTF16F32
+			} else {
+				op = OpMatMulF16F32
+			}
 		} else if transposeB {
-			op = OpMatMulNTF16F32
+			op = OpMatMulNT32F16F32
 		} else {
-			op = OpMatMulF16F32
+			op = OpMatMul32F16F32
 		}
 	case actDType == DTypeFloat32 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
-		if transposeB {
-			op = OpMatMulNTF32F16
+		if largeTile {
+			if transposeB {
+				op = OpMatMulNTF32F16
+			} else {
+				op = OpMatMulF32F16
+			}
+		} else if transposeB {
+			op = OpMatMulNT32F32F16
 		} else {
-			op = OpMatMulF32F16
+			op = OpMatMul32F32F16
 		}
 	case actDType == DTypeFloat32 && rightDType == DTypeBFloat16 && dstDType == DTypeFloat32:
-		if transposeB {
-			op = OpMatMulNTF32BF16
+		if largeTile {
+			if transposeB {
+				op = OpMatMulNTF32BF16
+			} else {
+				op = OpMatMulF32BF16
+			}
+		} else if transposeB {
+			op = OpMatMulNT32F32BF16
 		} else {
-			op = OpMatMulF32BF16
+			op = OpMatMul32F32BF16
 		}
 	default:
 		return fmt.Errorf("%w: matmul dtype combination (%d, %d -> %d)", ErrUnsupported, actDType, rightDType, dstDType)
@@ -846,16 +889,39 @@ func (s *Scope) EncodeMatMulLeftTranspose(left, right, dst *Buffer, m, n, k uint
 	if m == 0 || n == 0 || k == 0 {
 		return nil
 	}
-	var op Op
+	largeTile := UseLargeMatMulTile(m, n, 1)
+	var (
+		op       Op
+		tileSize uint32 = 32
+	)
+	if largeTile {
+		tileSize = 64
+	}
 	switch {
 	case actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32:
-		op = OpMatMulLTF32
+		if largeTile {
+			op = OpMatMulLTF32
+		} else {
+			op = OpMatMulLT32F32
+		}
 	case actDType == DTypeFloat32 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
-		op = OpMatMulLTF32F16
+		if largeTile {
+			op = OpMatMulLTF32F16
+		} else {
+			op = OpMatMulLT32F32F16
+		}
 	case actDType == DTypeFloat32 && rightDType == DTypeBFloat16 && dstDType == DTypeFloat32:
-		op = OpMatMulLTF32BF16
+		if largeTile {
+			op = OpMatMulLTF32BF16
+		} else {
+			op = OpMatMulLT32F32BF16
+		}
 	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat16:
-		op = OpMatMulLTF16
+		if largeTile {
+			op = OpMatMulLTF16
+		} else {
+			op = OpMatMulLT32F16
+		}
 	default:
 		return fmt.Errorf("%w: matmul left transpose dtype combination (%d, %d -> %d)", ErrUnsupported, actDType, rightDType, dstDType)
 	}
@@ -864,8 +930,8 @@ func (s *Scope) EncodeMatMulLeftTranspose(left, right, dst *Buffer, m, n, k uint
 	binary.LittleEndian.PutUint32(push[0:4], m)
 	binary.LittleEndian.PutUint32(push[4:8], n)
 	binary.LittleEndian.PutUint32(push[8:12], k)
-	groupsX := (n + 63) / 64
-	groupsY := (m + 63) / 64
+	groupsX := (n + tileSize - 1) / tileSize
+	groupsY := (m + tileSize - 1) / tileSize
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
 }
 
@@ -877,10 +943,14 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 	if spec.M == 0 || spec.N == 0 || spec.K == 0 || spec.TotalBatches == 0 {
 		return nil
 	}
+	largeTile := UseLargeMatMulTile(spec.M, spec.N, spec.TotalBatches)
 	var (
 		op       Op
-		tileSize uint32 = 64
+		tileSize uint32 = 32
 	)
+	if largeTile {
+		tileSize = 64
+	}
 	if spec.Float16 {
 		totalOut := uint64(spec.TotalBatches) * uint64(spec.M) * uint64(spec.N)
 		outF32 := spec.OutFloat32 || dst.byteSize == totalOut*4
@@ -894,17 +964,31 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 		} else if s.runtime.hasCoopMatFP16 {
 			op = OpBatchedMatMulCoopMatF16
 			tileSize = 64
-		} else {
+		} else if largeTile {
 			op = OpBatchedMatMulF16
+		} else {
+			op = OpBatchedMatMul32F16
 		}
 	} else {
 		switch spec.RightDType {
 		case DTypeFloat32:
-			op = OpBatchedMatMulF32
+			if largeTile {
+				op = OpBatchedMatMulF32
+			} else {
+				op = OpBatchedMatMul32F32
+			}
 		case DTypeFloat16:
-			op = OpBatchedMatMulF32F16
+			if largeTile {
+				op = OpBatchedMatMulF32F16
+			} else {
+				op = OpBatchedMatMul32F32F16
+			}
 		case DTypeBFloat16:
-			op = OpBatchedMatMulF32BF16
+			if largeTile {
+				op = OpBatchedMatMulF32BF16
+			} else {
+				op = OpBatchedMatMul32F32BF16
+			}
 		default:
 			return fmt.Errorf("%w: batched matmul right dtype %d", ErrUnsupported, spec.RightDType)
 		}

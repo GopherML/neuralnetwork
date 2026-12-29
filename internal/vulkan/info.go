@@ -205,7 +205,7 @@ const (
 	OpSinF16
 	OpCosF16
 
-	// MatMul (2D)
+	// MatMul (2D, 64x64 large tile)
 	OpMatMul
 	OpMatMulNT
 	OpMatMulF16
@@ -217,17 +217,37 @@ const (
 	OpMatMulF32BF16
 	OpMatMulNTF32BF16
 
-	// MatMulLeftTranspose
+	// MatMul (2D, 32x32 compact tile)
+	OpMatMul32
+	OpMatMulNT32
+	OpMatMul32F16
+	OpMatMulNT32F16
+	OpMatMul32F16F32
+	OpMatMulNT32F16F32
+	OpMatMul32F32F16
+	OpMatMulNT32F32F16
+	OpMatMul32F32BF16
+	OpMatMulNT32F32BF16
+
+	// MatMulLeftTranspose (64x64 large tile + 32x32 compact tile)
 	OpMatMulLTF32
 	OpMatMulLTF32F16
 	OpMatMulLTF32BF16
 	OpMatMulLTF16
+	OpMatMulLT32F32
+	OpMatMulLT32F32F16
+	OpMatMulLT32F32BF16
+	OpMatMulLT32F16
 
-	// BatchedMatMul
+	// BatchedMatMul (64x64 large tile + 32x32 compact tile)
 	OpBatchedMatMulF32
 	OpBatchedMatMulF16
 	OpBatchedMatMulF32F16
 	OpBatchedMatMulF32BF16
+	OpBatchedMatMul32F32
+	OpBatchedMatMul32F16
+	OpBatchedMatMul32F32F16
+	OpBatchedMatMul32F32BF16
 
 	// Transpose
 	OpTranspose2DU32
@@ -369,6 +389,20 @@ const (
 
 	opCount
 )
+
+// UseLargeMatMulTile reports whether Tier-A MatMul/BatchedMatMul/MatMulLT should
+// dispatch the 64x64 (4x4/thread) kernel instead of the compact 32x32 (2x2/thread)
+// kernel. Requiring m >= 64 and at least 64 64x64 workgroups prevents GPU
+// workgroup starvation on small/medium shapes while preserving 64x64 throughput
+// on large shapes.
+func UseLargeMatMulTile(m, n, batches uint32) bool {
+	if m < 64 || n == 0 || batches == 0 {
+		return false
+	}
+	gx := uint64((n + 63) / 64)
+	gy := uint64((m + 63) / 64)
+	return gx*gy*uint64(batches) >= 64
+}
 
 // Option configures Runtime creation in Open.
 type Option func(*openConfig)

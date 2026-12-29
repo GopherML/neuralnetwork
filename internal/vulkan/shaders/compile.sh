@@ -44,7 +44,7 @@ do
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" -DUSE_F16 "${DIR}/unary_f32.comp" -o "${DIR}/${name}_f16.spv"
 done
 
-# MatMul (FP32, FP16, mixed F16->F32, F32xF16->F32, F32xBF16->F32; normal + right-transposed)
+# MatMul (64x64 large tile + 32x32 compact tile; FP32, FP16, mixed F16->F32, F32xF16->F32, F32xBF16->F32; normal + right-transposed)
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=1 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 -DA_F16 -DB_F16 -DC_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_f16.spv"
@@ -56,17 +56,38 @@ done
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 -DB_BF16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_f32_bf16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=1 -DB_BF16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_f32_bf16.spv"
 
-# MatMulLeftTranspose (FP32, F32xF16->F32, F32xBF16->F32, FP16)
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=0 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_32_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=1 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_32_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=0 -DA_F16 -DB_F16 -DC_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=1 -DA_F16 -DB_F16 -DC_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=0 -DA_F16 -DB_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_32_f16_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=1 -DA_F16 -DB_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_32_f16_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=0 -DB_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_32_f32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=1 -DB_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_32_f32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=0 -DB_BF16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_32_f32_bf16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DTRANSPOSE_B=1 -DB_BF16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_32_f32_bf16.spv"
+
+# MatMulLeftTranspose (64x64 + 32x32; FP32, F32xF16->F32, F32xBF16->F32, FP16)
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DB_F16 "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_f32_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DB_BF16 "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_f32_bf16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DA_F16 -DB_F16 -DC_F16 "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_f16.spv"
 
-# BatchedMatMul (FP32, FP16, F32xF16->F32, F32xBF16->F32)
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_32_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DB_F16 "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_32_f32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DB_BF16 "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_32_f32_bf16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DA_F16 -DB_F16 -DC_F16 "${DIR}/matmul_lt.comp" -o "${DIR}/matmul_lt_32_f16.spv"
+
+# BatchedMatMul (64x64 + 32x32; FP32, FP16, F32xF16->F32, F32xBF16->F32)
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DA_F16 -DB_F16 -DC_F16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DB_F16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_f32_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DB_BF16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_f32_bf16.spv"
+
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_32_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DA_F16 -DB_F16 -DC_F16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DB_F16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_32_f32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DB_BF16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_32_f32_bf16.spv"
 
 # Transpose (2D tiled + general rank 1..6; u32 for FP32/Int32, u16 for FP16/BF16)
 "${GLSLC}" "${FLAGS[@]}" -DMODE_2D "${DIR}/transpose.comp" -o "${DIR}/transpose_2d_u32.spv"

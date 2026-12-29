@@ -3,6 +3,7 @@ package gpu
 import "github.com/GopherML/neuralnetwork/internal/device"
 
 type backend interface {
+	info() DeviceInfo
 	newBuffer(count, bytes uint64, dtype DType) (buffer allocation, err error)
 	newScope() (scope commandBuffer, err error)
 }
@@ -68,6 +69,20 @@ type commandBuffer interface {
 
 type metalBackend struct {
 	runtime *device.Runtime
+}
+
+func (m metalBackend) info() DeviceInfo {
+	if m.runtime == nil {
+		return DeviceInfo{Backend: "metal", DriverInfo: "Metal"}
+	}
+	return DeviceInfo{
+		Backend:           "metal",
+		DeviceName:        m.runtime.DeviceName(),
+		DriverInfo:        "Metal",
+		MaxBufferLength:   m.runtime.MaxBufferLength(),
+		SharedMemoryBytes: m.runtime.MaxThreadgroupMemoryLength(),
+		UMA:               m.runtime.HasUnifiedMemory(),
+	}
 }
 
 func (m metalBackend) newBuffer(count, bytes uint64, dtype DType) (buffer allocation, err error) {
