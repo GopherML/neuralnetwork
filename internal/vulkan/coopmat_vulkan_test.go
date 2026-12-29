@@ -70,6 +70,10 @@ func TestTierBCoopMatEmbeddedSPIRV(t *testing.T) {
 		OpMatMulCoopMatF16F32,
 		OpMatMulNTCoopMatF16F32,
 		OpBatchedMatMulCoopMatF16,
+		OpBatchedMatMulCoopMatF16F32,
+		OpConv2DGemmCoopMatF16,
+		OpConv2DGemmCoopMatF16OutF32,
+		OpSDPACoopMatF16,
 	}
 
 	spirvValPath, hasSpirvVal := "", false
@@ -104,6 +108,9 @@ func TestTierBCoopMatEmbeddedSPIRV(t *testing.T) {
 			if !caps[reqCap.id] {
 				t.Fatalf("%s: missing required SPIR-V capability %s (%d)", spec.file, reqCap.name, reqCap.id)
 			}
+		}
+		if caps[spvCapabilityInt16] {
+			t.Fatalf("%s: unexpectedly requires OpCapability Int16 (not enabled in vk_runtime.c)", spec.file)
 		}
 		if !exts["SPV_KHR_cooperative_matrix"] {
 			t.Fatalf("%s: missing SPV_KHR_cooperative_matrix extension", spec.file)
@@ -166,6 +173,10 @@ func TestTierBGuardPreventsShaderModuleLoadWhenUnsupported(t *testing.T) {
 		OpMatMulCoopMatF16F32,
 		OpMatMulNTCoopMatF16F32,
 		OpBatchedMatMulCoopMatF16,
+		OpBatchedMatMulCoopMatF16F32,
+		OpConv2DGemmCoopMatF16,
+		OpConv2DGemmCoopMatF16OutF32,
+		OpSDPACoopMatF16,
 	} {
 		_, _, err := rt.pipelineFor(op)
 		if !errors.Is(err, ErrUnsupported) {

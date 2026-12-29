@@ -229,10 +229,22 @@ typedef enum VkCommandBufferLevel {
 #define VK_ACCESS_HOST_WRITE_BIT     0x00004000U
 
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
-typedef struct VkSpecializationInfo VkSpecializationInfo;
 typedef struct VkDescriptorImageInfo VkDescriptorImageInfo;
 typedef struct VkBufferMemoryBarrier VkBufferMemoryBarrier;
 typedef struct VkImageMemoryBarrier VkImageMemoryBarrier;
+
+typedef struct VkSpecializationMapEntry {
+    uint32_t constantID;
+    uint32_t offset;
+    size_t   size;
+} VkSpecializationMapEntry;
+
+typedef struct VkSpecializationInfo {
+    uint32_t                        mapEntryCount;
+    const VkSpecializationMapEntry* pMapEntries;
+    size_t                          dataSize;
+    const void*                     pData;
+} VkSpecializationInfo;
 
 typedef struct VkExtent3D {
     uint32_t width;

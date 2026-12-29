@@ -101,7 +101,9 @@ type DeviceInfo struct {
 }
 
 // SelectCoopMatFP16Tile checks whether info supports the Tier-B
-// VK_KHR_cooperative_matrix 16x16x16 FP16*FP16+FP32->FP32 subgroup Tensor Core path.
+// VK_KHR_cooperative_matrix FP16*FP16+FP32->FP32 subgroup Tensor Core path.
+// Supported Turing sm_75+ tile shapes are checked in priority order:
+// 16x16x16, 16x8x16, 16x8x8.
 func SelectCoopMatFP16Tile(info DeviceInfo) (m, n, k uint32, ok bool) {
 	if !info.HasCooperativeMatrix || !info.HasFloat16 || !info.Has16BitStorage {
 		return 0, 0, 0, false
@@ -109,15 +111,22 @@ func SelectCoopMatFP16Tile(info DeviceInfo) (m, n, k uint32, ok bool) {
 	if info.SubgroupSize != 32 || info.MaxComputeSharedMemorySize < 24576 {
 		return 0, 0, 0, false
 	}
-	for _, p := range info.CooperativeMatrixProperties {
-		if p.Scope == CoopMatScopeSubgroup &&
-			!p.SaturatingAccumulation &&
-			p.MSize == 16 && p.NSize == 16 && p.KSize == 16 &&
-			p.AType == ComponentTypeFloat16 &&
-			p.BType == ComponentTypeFloat16 &&
-			p.CType == ComponentTypeFloat32 &&
-			p.ResultType == ComponentTypeFloat32 {
-			return p.MSize, p.NSize, p.KSize, true
+	candidates := [3][3]uint32{
+		{16, 16, 16},
+		{16, 8, 16},
+		{16, 8, 8},
+	}
+	for _, shape := range candidates {
+		for _, p := range info.CooperativeMatrixProperties {
+			if p.Scope == CoopMatScopeSubgroup &&
+				!p.SaturatingAccumulation &&
+				p.MSize == shape[0] && p.NSize == shape[1] && p.KSize == shape[2] &&
+				p.AType == ComponentTypeFloat16 &&
+				p.BType == ComponentTypeFloat16 &&
+				p.CType == ComponentTypeFloat32 &&
+				p.ResultType == ComponentTypeFloat32 {
+				return p.MSize, p.NSize, p.KSize, true
+			}
 		}
 	}
 	return 0, 0, 0, false
@@ -353,6 +362,10 @@ const (
 	OpMatMulCoopMatF16F32
 	OpMatMulNTCoopMatF16F32
 	OpBatchedMatMulCoopMatF16
+	OpBatchedMatMulCoopMatF16F32
+	OpConv2DGemmCoopMatF16
+	OpConv2DGemmCoopMatF16OutF32
+	OpSDPACoopMatF16
 
 	opCount
 )

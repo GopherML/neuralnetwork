@@ -47,6 +47,9 @@ type Runtime struct {
 	ctx            *C.nn_vk_context
 	info           DeviceInfo
 	hasCoopMatFP16 bool
+	coopM          uint32
+	coopN          uint32
+	coopK          uint32
 	allocator      *slabAllocator
 	pipelines      [opCount]uint64
 	closed         bool
@@ -128,12 +131,15 @@ func Open(opts ...Option) (*Runtime, error) {
 		CooperativeMatrixProperties:     coopProps,
 	}
 
-	_, _, _, hasCoopMatFP16 := SelectCoopMatFP16Tile(info)
+	coopM, coopN, coopK, hasCoopMatFP16 := SelectCoopMatFP16Tile(info)
 
 	r := &Runtime{
 		ctx:            cCtx,
 		info:           info,
 		hasCoopMatFP16: hasCoopMatFP16,
+		coopM:          coopM,
+		coopN:          coopN,
+		coopK:          coopK,
 	}
 
 	hostMap := info.IsUMA && !cfg.forceStaging
@@ -257,7 +263,7 @@ func (r *Runtime) pipelineFor(op Op) (uint64, uint32, error) {
 		return 0, 0, ErrClosed
 	}
 	if spec.needsCoopMatFP16 && !r.hasCoopMatFP16 {
-		return 0, 0, fmt.Errorf("%w: shader %s requires VK_KHR_cooperative_matrix FP16 16x16x16 support", ErrUnsupported, spec.file)
+		return 0, 0, fmt.Errorf("%w: shader %s requires VK_KHR_cooperative_matrix FP16 support", ErrUnsupported, spec.file)
 	}
 	if spec.needs16Bit && !r.info.Has16BitStorage {
 		return 0, 0, fmt.Errorf("%w: shader %s requires 16-bit storage buffer support", ErrUnsupported, spec.file)
@@ -277,16 +283,36 @@ func (r *Runtime) pipelineFor(op Op) (uint64, uint32, error) {
 	var (
 		cPipe  C.uint64_t
 		errBuf [errBufLen]C.char
+		rc     C.int
 	)
-	rc := C.nn_vk_create_pipeline(
-		r.ctx,
-		C.uint32_t(spec.bindings),
-		(*C.uint8_t)(unsafe.Pointer(&spv[0])),
-		C.size_t(len(spv)),
-		&cPipe,
-		&errBuf[0],
-		errBufLen,
-	)
+	if spec.needsCoopMatFP16 {
+		specVals := [3]C.uint32_t{
+			C.uint32_t(r.coopM),
+			C.uint32_t(r.coopN),
+			C.uint32_t(r.coopK),
+		}
+		rc = C.nn_vk_create_pipeline_spec(
+			r.ctx,
+			C.uint32_t(spec.bindings),
+			(*C.uint8_t)(unsafe.Pointer(&spv[0])),
+			C.size_t(len(spv)),
+			&specVals[0],
+			3,
+			&cPipe,
+			&errBuf[0],
+			errBufLen,
+		)
+	} else {
+		rc = C.nn_vk_create_pipeline(
+			r.ctx,
+			C.uint32_t(spec.bindings),
+			(*C.uint8_t)(unsafe.Pointer(&spv[0])),
+			C.size_t(len(spv)),
+			&cPipe,
+			&errBuf[0],
+			errBufLen,
+		)
+	}
 	if rc != 0 {
 		return 0, 0, fmt.Errorf("vulkan: compile %s: %s", spec.file, C.GoString(&errBuf[0]))
 	}
@@ -752,7 +778,7 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	}
 	var (
 		op       Op
-		tileSize uint32 = 32
+		tileSize uint32 = 64
 	)
 	switch {
 	case actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32:
@@ -838,8 +864,8 @@ func (s *Scope) EncodeMatMulLeftTranspose(left, right, dst *Buffer, m, n, k uint
 	binary.LittleEndian.PutUint32(push[0:4], m)
 	binary.LittleEndian.PutUint32(push[4:8], n)
 	binary.LittleEndian.PutUint32(push[8:12], k)
-	groupsX := (n + 31) / 32
-	groupsY := (m + 31) / 32
+	groupsX := (n + 63) / 64
+	groupsY := (m + 63) / 64
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
 }
 
@@ -853,10 +879,19 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 	}
 	var (
 		op       Op
-		tileSize uint32 = 32
+		tileSize uint32 = 64
 	)
 	if spec.Float16 {
-		if s.runtime.hasCoopMatFP16 {
+		totalOut := uint64(spec.TotalBatches) * uint64(spec.M) * uint64(spec.N)
+		outF32 := spec.OutFloat32 || dst.byteSize == totalOut*4
+		if outF32 {
+			if s.runtime.hasCoopMatFP16 {
+				op = OpBatchedMatMulCoopMatF16F32
+				tileSize = 64
+			} else {
+				return fmt.Errorf("%w: batched matmul float16->float32 requires VK_KHR_cooperative_matrix", ErrUnsupported)
+			}
+		} else if s.runtime.hasCoopMatFP16 {
 			op = OpBatchedMatMulCoopMatF16
 			tileSize = 64
 		} else {
@@ -1047,8 +1082,14 @@ func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device
 		return fmt.Errorf("%w: SDPA headDim=%d valueDim=%d exceed 256", ErrInvalid, spec.HeadDim, spec.ValueDim)
 	}
 	op := OpSDPAF32
+	qTile := uint32(16)
 	if spec.Float16 {
-		op = OpSDPAF16
+		if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 128 && spec.ValueDim <= 128 {
+			op = OpSDPACoopMatF16
+			qTile = 32
+		} else {
+			op = OpSDPAF16
+		}
 	}
 	maskBuf := queries
 	hasMask := uint32(0)
@@ -1069,7 +1110,7 @@ func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device
 	for i := 0; i < 4; i++ {
 		binary.LittleEndian.PutUint32(push[32+i*4:36+i*4], spec.MaskStrides[i])
 	}
-	groupsX := (spec.SeqQ + 15) / 16
+	groupsX := (spec.SeqQ + qTile - 1) / qTile
 	groupsY := spec.Batch * spec.Heads
 	return s.dispatch(op, []*Buffer{queries, keys, values, maskBuf, dst}, push[:], groupsX, groupsY, 1)
 }
@@ -1487,18 +1528,28 @@ func (s *Scope) EncodeConv2D(input, weights, bias, dst *Buffer, spec device.Conv
 	useDirect := inChannelsPerGroup == 1 || outChannelsPerGroup < 4 || spec.Batch*spec.Groups > 65535 || (outSpatial+31)/32 > 65535
 
 	weightDType := spec.WeightDType
-	var op Op
+	var (
+		op           Op
+		gemmTileSize uint32 = 32
+	)
 	if spec.Float16 {
 		weightDType = DTypeFloat16
+		useCoopMat := !useDirect && s.runtime.hasCoopMatFP16 && spec.Groups == 1
 		if spec.OutFloat32 {
 			if useDirect {
 				op = OpConv2DDirectF16OutF32
+			} else if useCoopMat {
+				op = OpConv2DGemmCoopMatF16OutF32
+				gemmTileSize = 64
 			} else {
 				op = OpConv2DGemmF16OutF32
 			}
 		} else {
 			if useDirect {
 				op = OpConv2DDirectF16
+			} else if useCoopMat {
+				op = OpConv2DGemmCoopMatF16
+				gemmTileSize = 64
 			} else {
 				op = OpConv2DGemmF16
 			}
@@ -1545,8 +1596,8 @@ func (s *Scope) EncodeConv2D(input, weights, bias, dst *Buffer, spec device.Conv
 		gz := spec.Batch * spec.OutChannels
 		return s.dispatch(op, []*Buffer{input, weights, biasBuf, dst}, push[:], gx, gy, gz)
 	}
-	gx := (outChannelsPerGroup + 31) / 32
-	gy := (outSpatial + 31) / 32
+	gx := (outChannelsPerGroup + gemmTileSize - 1) / gemmTileSize
+	gy := (outSpatial + gemmTileSize - 1) / gemmTileSize
 	gz := spec.Batch * spec.Groups
 	return s.dispatch(op, []*Buffer{input, weights, biasBuf, dst}, push[:], gx, gy, gz)
 }

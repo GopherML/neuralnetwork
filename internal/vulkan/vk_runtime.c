@@ -11,9 +11,10 @@
 #include <string.h>
 
 #define NN_VK_MAX_BINDINGS 8U
+#define NN_VK_MAX_SPEC_CONSTANTS 16U
 #define NN_VK_PUSH_CONSTANT_BYTES 128U
 #define NN_VK_STAGING_BYTES (16ULL << 20)
-#define NN_VK_DESC_POOL_SETS 256U
+#define NN_VK_DESC_POOL_SETS 1024U
 
 static pthread_mutex_t g_loaderMutex = PTHREAD_MUTEX_INITIALIZER;
 static void* g_loaderHandle = NULL;
@@ -107,6 +108,8 @@ struct nn_vk_scope {
     size_t descPoolCount;
     size_t descPoolCap;
     int hasOps;
+    int lastOpKind; /* 0=none, 1=compute, 2=transfer */
+    uint64_t boundPipeline;
 };
 
 static void set_err(char* errBuf, size_t errBufCap, const char* fmt, ...) {
@@ -890,11 +893,13 @@ void nn_vk_close(nn_vk_context* ctx) {
     free(ctx);
 }
 
-int nn_vk_create_pipeline(
+int nn_vk_create_pipeline_spec(
     nn_vk_context* ctx,
     uint32_t bindingCount,
     const uint8_t* spirv,
     size_t spirvLen,
+    const uint32_t* specValues,
+    uint32_t specCount,
     uint64_t* outPipeline,
     char* errBuf,
     size_t errBufCap
@@ -906,6 +911,10 @@ int nn_vk_create_pipeline(
     }
     if (spirv == NULL || spirvLen == 0 || (spirvLen % 4) != 0) {
         set_err(errBuf, errBufCap, "invalid SPIR-V bytecode length %zu", spirvLen);
+        return -1;
+    }
+    if (specCount > NN_VK_MAX_SPEC_CONSTANTS || (specCount > 0 && specValues == NULL)) {
+        set_err(errBuf, errBufCap, "invalid specialization constant count %u", specCount);
         return -1;
     }
 
@@ -931,6 +940,10 @@ int nn_vk_create_pipeline(
         return -1;
     }
 
+    VkSpecializationMapEntry specEntries[NN_VK_MAX_SPEC_CONSTANTS];
+    VkSpecializationInfo specInfo;
+    memset(&specInfo, 0, sizeof(specInfo));
+
     VkComputePipelineCreateInfo cpInfo;
     memset(&cpInfo, 0, sizeof(cpInfo));
     cpInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -938,6 +951,18 @@ int nn_vk_create_pipeline(
     cpInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpInfo.stage.module = mod;
     cpInfo.stage.pName = "main";
+    if (specCount > 0) {
+        for (uint32_t i = 0; i < specCount; i++) {
+            specEntries[i].constantID = i;
+            specEntries[i].offset = i * (uint32_t)sizeof(uint32_t);
+            specEntries[i].size = sizeof(uint32_t);
+        }
+        specInfo.mapEntryCount = specCount;
+        specInfo.pMapEntries = specEntries;
+        specInfo.dataSize = (size_t)specCount * sizeof(uint32_t);
+        specInfo.pData = specValues;
+        cpInfo.stage.pSpecializationInfo = &specInfo;
+    }
     cpInfo.layout = ctx->pipelineLayouts[bindingCount - 1U];
 
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -950,6 +975,28 @@ int nn_vk_create_pipeline(
 
     *outPipeline = (uint64_t)pipeline;
     return 0;
+}
+
+int nn_vk_create_pipeline(
+    nn_vk_context* ctx,
+    uint32_t bindingCount,
+    const uint8_t* spirv,
+    size_t spirvLen,
+    uint64_t* outPipeline,
+    char* errBuf,
+    size_t errBufCap
+) {
+    return nn_vk_create_pipeline_spec(
+        ctx,
+        bindingCount,
+        spirv,
+        spirvLen,
+        NULL,
+        0,
+        outPipeline,
+        errBuf,
+        errBufCap
+    );
 }
 
 void nn_vk_destroy_pipeline(nn_vk_context* ctx, uint64_t pipeline) {
@@ -1399,20 +1446,53 @@ static int scope_add_descriptor_pool(
     return 0;
 }
 
-static void scope_emit_barrier(nn_vk_context* ctx, nn_vk_scope* scope) {
-    if (!scope->hasOps) {
+static void scope_emit_compute_barrier(nn_vk_context* ctx, nn_vk_scope* scope) {
+    if (scope->lastOpKind == 0) {
+        return;
+    }
+    VkMemoryBarrier barrier;
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    if (scope->lastOpKind == 1) {
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        ctx->vkCmdPipelineBarrier(
+            scope->cmdBuf,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,
+            1, &barrier,
+            0, NULL,
+            0, NULL
+        );
+    } else {
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        ctx->vkCmdPipelineBarrier(
+            scope->cmdBuf,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,
+            1, &barrier,
+            0, NULL,
+            0, NULL
+        );
+    }
+}
+
+static void scope_emit_transfer_barrier(nn_vk_context* ctx, nn_vk_scope* scope) {
+    if (scope->lastOpKind == 0) {
         return;
     }
     VkMemoryBarrier barrier;
     memset(&barrier, 0, sizeof(barrier));
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     ctx->vkCmdPipelineBarrier(
         scope->cmdBuf,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
         0,
         1, &barrier,
         0, NULL,
@@ -1504,13 +1584,14 @@ int nn_vk_scope_copy(
     if (size == 0) {
         return 0;
     }
-    scope_emit_barrier(ctx, scope);
+    scope_emit_transfer_barrier(ctx, scope);
     VkBufferCopy region;
     region.srcOffset = srcOffset;
     region.dstOffset = dstOffset;
     region.size = size;
     ctx->vkCmdCopyBuffer(scope->cmdBuf, (VkBuffer)srcBuffer, (VkBuffer)dstBuffer, 1, &region);
     scope->hasOps = 1;
+    scope->lastOpKind = 2;
     return 0;
 }
 
@@ -1581,14 +1662,18 @@ int nn_vk_scope_dispatch(
     }
     ctx->vkUpdateDescriptorSets(ctx->device, bindingCount, writes, 0, NULL);
 
-    scope_emit_barrier(ctx, scope);
-    ctx->vkCmdBindPipeline(scope->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)pipeline);
+    scope_emit_compute_barrier(ctx, scope);
+    if (pipeline != scope->boundPipeline) {
+        ctx->vkCmdBindPipeline(scope->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)pipeline);
+        scope->boundPipeline = pipeline;
+    }
     ctx->vkCmdBindDescriptorSets(scope->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSet, 0, NULL);
     if (pushSize > 0 && pushData != NULL) {
         ctx->vkCmdPushConstants(scope->cmdBuf, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, pushData);
     }
     ctx->vkCmdDispatch(scope->cmdBuf, groupCountX, groupCountY, groupCountZ);
     scope->hasOps = 1;
+    scope->lastOpKind = 1;
     return 0;
 }
 

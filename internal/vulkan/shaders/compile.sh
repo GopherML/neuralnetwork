@@ -221,13 +221,17 @@ done
 "${GLSLC}" "${FLAGS[@]}" -DMODE_APPLY "${DIR}/dynamic_quantize.comp" -o "${DIR}/dynamic_quantize_apply_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMODE_APPLY -DUSE_F16 "${DIR}/dynamic_quantize.comp" -o "${DIR}/dynamic_quantize_apply_f16.spv"
 
-# Wave V3 Tier-B: VK_KHR_cooperative_matrix 16x16x16 FP16->FP32 Tensor Core Kernels (Vulkan 1.3)
+# Wave V3 Tier-B: VK_KHR_cooperative_matrix FP16->FP32 Tensor Core Kernels (Vulkan 1.3, specialized 16x16x16 / 16x8x16 / 16x8x8)
 FLAGS_V13=(--target-env=vulkan1.3 -O)
 "${GLSLC}" "${FLAGS_V13[@]}" -DTRANSPOSE_B=0 -DC_F16 "${DIR}/matmul_coopmat_f16.comp" -o "${DIR}/matmul_coopmat_f16.spv"
 "${GLSLC}" "${FLAGS_V13[@]}" -DTRANSPOSE_B=1 -DC_F16 "${DIR}/matmul_coopmat_f16.comp" -o "${DIR}/matmul_nt_coopmat_f16.spv"
 "${GLSLC}" "${FLAGS_V13[@]}" -DTRANSPOSE_B=0 "${DIR}/matmul_coopmat_f16.comp" -o "${DIR}/matmul_coopmat_f16_f32.spv"
 "${GLSLC}" "${FLAGS_V13[@]}" -DTRANSPOSE_B=1 "${DIR}/matmul_coopmat_f16.comp" -o "${DIR}/matmul_nt_coopmat_f16_f32.spv"
 "${GLSLC}" "${FLAGS_V13[@]}" "${DIR}/batched_matmul_coopmat_f16.comp" -o "${DIR}/batched_matmul_coopmat_f16.spv"
+"${GLSLC}" "${FLAGS_V13[@]}" -DC_F32 "${DIR}/batched_matmul_coopmat_f16.comp" -o "${DIR}/batched_matmul_coopmat_f16_f32.spv"
+"${GLSLC}" "${FLAGS_V13[@]}" -DOUT_F16 "${DIR}/conv2d_gemm_coopmat_f16.comp" -o "${DIR}/conv2d_gemm_coopmat_f16.spv"
+"${GLSLC}" "${FLAGS_V13[@]}" "${DIR}/conv2d_gemm_coopmat_f16.comp" -o "${DIR}/conv2d_gemm_coopmat_f16_out_f32.spv"
+"${GLSLC}" "${FLAGS_V13[@]}" "${DIR}/sdpa_coopmat_f16.comp" -o "${DIR}/sdpa_coopmat_f16.spv"
 
 if command -v spirv-val >/dev/null 2>&1; then
   for spv in "${DIR}"/*.spv; do
