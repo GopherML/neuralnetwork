@@ -97,6 +97,12 @@ func (*Scope) EncodeSliceAxis(*Buffer, *Buffer, device.SliceAxisSpec) error {
 func (*Scope) EncodeClip(*Buffer, *Buffer, float32, float32, bool) error {
 	return ErrBackendUnavailable
 }
+func (*Scope) EncodeQuantizeDequantize(*Buffer, *Buffer, float32, float32, float32, float32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeDynamicQuantize(*Buffer, *Buffer, *Buffer, bool) error {
+	return ErrBackendUnavailable
+}
 func (*Scope) EncodeWhere(*Buffer, *Buffer, *Buffer, *Buffer, device.WhereSpec) error {
 	return ErrBackendUnavailable
 }

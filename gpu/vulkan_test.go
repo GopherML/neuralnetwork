@@ -54,17 +54,20 @@ func TestVulkanOpenAndUnsupportedOp(t *testing.T) {
 	t.Logf("gpu.OpenVulkan: %s (%s, API %s, isUMA=%t, sharedMem=%d)",
 		info.Name, info.DeviceType, info.APIVersionString(), info.IsUMA, info.MaxComputeSharedMemorySize)
 
-	// Verify unimplemented Wave V2-C+ op returns ErrUnsupported rather than panicking.
-	ctx := context.Background()
+	// Verify unimplemented op returns ErrUnsupported rather than panicking.
 	in := requireTensor(t, d, 4, 8)
+	res := requireTensor(t, d, 4, 8)
+	w := requireTensor(t, d, 8)
 	out := requireTensor(t, d, 4, 8)
+	resOut := requireTensor(t, d, 4, 8)
 	requireError(t, in.Upload(make([]float32, 32)), nil)
+	requireError(t, res.Upload(make([]float32, 32)), nil)
+	requireError(t, w.Upload(make([]float32, 8)), nil)
 	scope := requireScope(t, d)
-	err := scope.QuantizeDequantize(out, in, 0.1, 0.0, -128.0, 127.0)
+	err := scope.AddRMSNorm(out, resOut, in, res, w, 1e-5)
 	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for QuantizeDequantize in Wave V2-B, got %v", err)
+		t.Fatalf("expected ErrUnsupported for AddRMSNorm, got %v", err)
 	}
-	_ = ctx
 }
 
 func TestVulkanOpenUnavailableSubprocess(t *testing.T) {

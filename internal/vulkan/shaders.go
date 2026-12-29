@@ -10,9 +10,10 @@ import "embed"
 var shaderFS embed.FS
 
 type shaderSpec struct {
-	file       string
-	bindings   uint32
-	needs16Bit bool
+	file             string
+	bindings         uint32
+	needs16Bit       bool
+	needsCoopMatFP16 bool
 }
 
 var shaderSpecs = [opCount]shaderSpec{
@@ -204,4 +205,19 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpArgMaxF16:              {file: "shaders/argmax_f16.spv", bindings: 2, needs16Bit: true},
 	OpSwiGLUSplitF32:         {file: "shaders/swiglu_split_f32.spv", bindings: 2},
 	OpSwiGLUSplitF16:         {file: "shaders/swiglu_split_f16.spv", bindings: 2, needs16Bit: true},
+
+	// Wave V4: QuantizeDequantize & DynamicQuantize
+	OpQuantizeDequantizeF32:   {file: "shaders/quantize_dequantize_f32.spv", bindings: 2},
+	OpQuantizeDequantizeF16:   {file: "shaders/quantize_dequantize_f16.spv", bindings: 2, needs16Bit: true},
+	OpDynamicQuantizeReduce1:  {file: "shaders/dynamic_quantize_reduce1.spv", bindings: 3},
+	OpDynamicQuantizeReduce2:  {file: "shaders/dynamic_quantize_reduce2.spv", bindings: 2},
+	OpDynamicQuantizeApplyF32: {file: "shaders/dynamic_quantize_apply_f32.spv", bindings: 3},
+	OpDynamicQuantizeApplyF16: {file: "shaders/dynamic_quantize_apply_f16.spv", bindings: 3, needs16Bit: true},
+
+	// Wave V3 Tier-B: VK_KHR_cooperative_matrix FP16->FP32 Tensor Core Kernels
+	OpMatMulCoopMatF16:        {file: "shaders/matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulNTCoopMatF16:      {file: "shaders/matmul_nt_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulCoopMatF16F32:     {file: "shaders/matmul_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulNTCoopMatF16F32:   {file: "shaders/matmul_nt_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpBatchedMatMulCoopMatF16: {file: "shaders/batched_matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
 }

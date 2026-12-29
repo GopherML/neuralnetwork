@@ -262,12 +262,18 @@ func (v vulkanCommandBuffer) encodeLeakyReLU(input, destination allocation, alph
 	return v.EncodeLeakyReLU(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), alpha, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeQuantizeDequantize(allocation, allocation, float32, float32, float32, float32, DType) error {
-	return vulkanUnsupported("QuantizeDequantize")
+func (v vulkanCommandBuffer) encodeQuantizeDequantize(input, destination allocation, scale, zeroPoint, qMin, qMax float32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("QuantizeDequantize(%s)", dtype))
+	}
+	return v.EncodeQuantizeDequantize(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), scale, zeroPoint, qMin, qMax, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeDynamicQuantize(allocation, allocation, allocation, DType) error {
-	return vulkanUnsupported("DynamicQuantize")
+func (v vulkanCommandBuffer) encodeDynamicQuantize(input, shiftedDst, scaleOut allocation, dstDType DType) error {
+	if dstDType != Float32 && dstDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("DynamicQuantize(%s)", dstDType))
+	}
+	return v.EncodeDynamicQuantize(input.(*vulkan.Buffer), shiftedDst.(*vulkan.Buffer), scaleOut.(*vulkan.Buffer), dstDType == Float16)
 }
 
 func (v vulkanCommandBuffer) encodeScale(input, destination allocation, scale float32, dtype DType) error {

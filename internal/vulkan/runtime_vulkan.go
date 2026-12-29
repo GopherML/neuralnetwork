@@ -42,13 +42,14 @@ func DefaultRuntime() (*Runtime, error) {
 // Runtime owns a dynamic Vulkan instance, logical device, compute queue,
 // slab sub-allocator, staging ring, and compiled SPIR-V pipeline cache.
 type Runtime struct {
-	mu        sync.Mutex
-	queueMu   sync.Mutex
-	ctx       *C.nn_vk_context
-	info      DeviceInfo
-	allocator *slabAllocator
-	pipelines [opCount]uint64
-	closed    bool
+	mu             sync.Mutex
+	queueMu        sync.Mutex
+	ctx            *C.nn_vk_context
+	info           DeviceInfo
+	hasCoopMatFP16 bool
+	allocator      *slabAllocator
+	pipelines      [opCount]uint64
+	closed         bool
 
 	liveBuffers       int
 	liveBufferBytes   uint64
@@ -86,6 +87,28 @@ func Open(opts ...Option) (*Runtime, error) {
 		return nil, fmt.Errorf("vulkan: open failed: %s", msg)
 	}
 
+	var coopProps []CooperativeMatrixProperty
+	if n := int(cInfo.coopMatPropCount); n > 0 {
+		if n > len(cInfo.coopMatProps) {
+			n = len(cInfo.coopMatProps)
+		}
+		coopProps = make([]CooperativeMatrixProperty, n)
+		for i := 0; i < n; i++ {
+			p := cInfo.coopMatProps[i]
+			coopProps[i] = CooperativeMatrixProperty{
+				MSize:                  uint32(p.mSize),
+				NSize:                  uint32(p.nSize),
+				KSize:                  uint32(p.kSize),
+				AType:                  ComponentType(p.aType),
+				BType:                  ComponentType(p.bType),
+				CType:                  ComponentType(p.cType),
+				ResultType:             ComponentType(p.resultType),
+				SaturatingAccumulation: p.saturatingAccumulation != 0,
+				Scope:                  CoopMatScope(p.scope),
+			}
+		}
+	}
+
 	info := DeviceInfo{
 		Name:                            C.GoString(&cInfo.deviceName[0]),
 		VendorID:                        uint32(cInfo.vendorID),
@@ -102,11 +125,15 @@ func Open(opts ...Option) (*Runtime, error) {
 		Has16BitStorage:                 cInfo.has16BitStorage != 0,
 		HasCooperativeMatrix:            cInfo.hasCooperativeMatrix != 0,
 		IsUMA:                           cInfo.isUMA != 0,
+		CooperativeMatrixProperties:     coopProps,
 	}
 
+	_, _, _, hasCoopMatFP16 := SelectCoopMatFP16Tile(info)
+
 	r := &Runtime{
-		ctx:  cCtx,
-		info: info,
+		ctx:            cCtx,
+		info:           info,
+		hasCoopMatFP16: hasCoopMatFP16,
 	}
 
 	hostMap := info.IsUMA && !cfg.forceStaging
@@ -228,6 +255,9 @@ func (r *Runtime) pipelineFor(op Op) (uint64, uint32, error) {
 	defer r.mu.Unlock()
 	if r.closed || r.ctx == nil {
 		return 0, 0, ErrClosed
+	}
+	if spec.needsCoopMatFP16 && !r.hasCoopMatFP16 {
+		return 0, 0, fmt.Errorf("%w: shader %s requires VK_KHR_cooperative_matrix FP16 16x16x16 support", ErrUnsupported, spec.file)
 	}
 	if spec.needs16Bit && !r.info.Has16BitStorage {
 		return 0, 0, fmt.Errorf("%w: shader %s requires 16-bit storage buffer support", ErrUnsupported, spec.file)
@@ -720,7 +750,10 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	if m == 0 || n == 0 || k == 0 {
 		return nil
 	}
-	var op Op
+	var (
+		op       Op
+		tileSize uint32 = 32
+	)
 	switch {
 	case actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32:
 		if transposeB {
@@ -729,13 +762,27 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 			op = OpMatMul
 		}
 	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat16:
-		if transposeB {
+		if s.runtime.hasCoopMatFP16 {
+			tileSize = 64
+			if transposeB {
+				op = OpMatMulNTCoopMatF16
+			} else {
+				op = OpMatMulCoopMatF16
+			}
+		} else if transposeB {
 			op = OpMatMulNTF16
 		} else {
 			op = OpMatMulF16
 		}
 	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
-		if transposeB {
+		if s.runtime.hasCoopMatFP16 {
+			tileSize = 64
+			if transposeB {
+				op = OpMatMulNTCoopMatF16F32
+			} else {
+				op = OpMatMulCoopMatF16F32
+			}
+		} else if transposeB {
 			op = OpMatMulNTF16F32
 		} else {
 			op = OpMatMulF16F32
@@ -760,8 +807,8 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	binary.LittleEndian.PutUint32(push[0:4], m)
 	binary.LittleEndian.PutUint32(push[4:8], n)
 	binary.LittleEndian.PutUint32(push[8:12], k)
-	groupsX := (n + 31) / 32
-	groupsY := (m + 31) / 32
+	groupsX := (n + tileSize - 1) / tileSize
+	groupsY := (m + tileSize - 1) / tileSize
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
 }
 
@@ -804,9 +851,17 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 	if spec.M == 0 || spec.N == 0 || spec.K == 0 || spec.TotalBatches == 0 {
 		return nil
 	}
-	var op Op
+	var (
+		op       Op
+		tileSize uint32 = 32
+	)
 	if spec.Float16 {
-		op = OpBatchedMatMulF16
+		if s.runtime.hasCoopMatFP16 {
+			op = OpBatchedMatMulCoopMatF16
+			tileSize = 64
+		} else {
+			op = OpBatchedMatMulF16
+		}
 	} else {
 		switch spec.RightDType {
 		case DTypeFloat32:
@@ -834,8 +889,8 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 		binary.LittleEndian.PutUint32(push[40+i*4:44+i*4], spec.LeftBatchStrides[i])
 		binary.LittleEndian.PutUint32(push[56+i*4:60+i*4], spec.RightBatchStrides[i])
 	}
-	groupsX := (spec.N + 31) / 32
-	groupsY := (spec.M + 31) / 32
+	groupsX := (spec.N + tileSize - 1) / tileSize
+	groupsY := (spec.M + tileSize - 1) / tileSize
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, spec.TotalBatches)
 }
 
@@ -1264,6 +1319,83 @@ func (s *Scope) EncodeClip(input, dst *Buffer, minVal, maxVal float32, float16 b
 	binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(maxVal))
 	groups := (count + 255) / 256
 	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeQuantizeDequantize records fused scalar per-tensor fake quantization
+// matching Metal: y = (clamp(rint(x / scale) + zeroPoint, qMin, qMax) - zeroPoint) * scale.
+func (s *Scope) EncodeQuantizeDequantize(input, dst *Buffer, scale, zeroPoint, qMin, qMax float32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil quantize dequantize buffer", ErrInvalid)
+	}
+	elemBytes := uint64(4)
+	op := OpQuantizeDequantizeF32
+	if float16 {
+		elemBytes = 2
+		op = OpQuantizeDequantizeF16
+	}
+	count := uint32(dst.byteSize / elemBytes)
+	if count == 0 {
+		return nil
+	}
+	groups := (count + 255) / 256
+	gx, gy := grid2D(groups)
+	var push [24]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], math.Float32bits(scale))
+	binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(zeroPoint))
+	binary.LittleEndian.PutUint32(push[12:16], math.Float32bits(qMin))
+	binary.LittleEndian.PutUint32(push[16:20], math.Float32bits(qMax))
+	binary.LittleEndian.PutUint32(push[20:24], gx)
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, 1)
+}
+
+// EncodeDynamicQuantize records per-tensor dynamic uint8 quantization matching
+// ONNX DynamicQuantizeLinear with zero CPU readback.
+func (s *Scope) EncodeDynamicQuantize(input, shiftedDst, scaleOut *Buffer, dstFloat16 bool) error {
+	if input == nil || shiftedDst == nil || scaleOut == nil {
+		return fmt.Errorf("%w: nil dynamic quantize buffer", ErrInvalid)
+	}
+	count := uint32(input.byteSize / 4)
+	if count == 0 {
+		return fmt.Errorf("%w: dynamic quantize requires non-empty input", ErrInvalid)
+	}
+	numGroups := (count + 1023) / 1024
+	if numGroups < 1 {
+		numGroups = 1
+	} else if numGroups > 1024 {
+		numGroups = 1024
+	}
+	// partials[0..numGroups-1] hold stage-1 (min, max); partials[numGroups] holds (scale, zp).
+	partialsBytes := uint64(numGroups+1) * 8
+	partialsBuf, err := s.runtime.NewByteBuffer(partialsBytes)
+	if err != nil {
+		return err
+	}
+	s.addScratch(partialsBuf)
+
+	var reducePush [8]byte
+	binary.LittleEndian.PutUint32(reducePush[0:4], count)
+	binary.LittleEndian.PutUint32(reducePush[4:8], numGroups)
+	if err := s.dispatch(OpDynamicQuantizeReduce1, []*Buffer{input, partialsBuf, scaleOut}, reducePush[:], numGroups, 1, 1); err != nil {
+		return err
+	}
+	if numGroups > 1 {
+		if err := s.dispatch(OpDynamicQuantizeReduce2, []*Buffer{partialsBuf, scaleOut}, reducePush[:], 1, 1, 1); err != nil {
+			return err
+		}
+	}
+
+	applyOp := OpDynamicQuantizeApplyF32
+	if dstFloat16 {
+		applyOp = OpDynamicQuantizeApplyF16
+	}
+	groups := (count + 255) / 256
+	gx, gy := grid2D(groups)
+	var applyPush [12]byte
+	binary.LittleEndian.PutUint32(applyPush[0:4], count)
+	binary.LittleEndian.PutUint32(applyPush[4:8], numGroups)
+	binary.LittleEndian.PutUint32(applyPush[8:12], gx)
+	return s.dispatch(applyOp, []*Buffer{input, partialsBuf, shiftedDst}, applyPush[:], gx, gy, 1)
 }
 
 // EncodeWhere records a ternary broadcast select (condition != 0 ? x : y).

@@ -39,6 +39,47 @@ const (
 	DTypeInt32    uint32 = 3
 )
 
+// ComponentType mirrors VkComponentTypeKHR.
+type ComponentType uint32
+
+const (
+	ComponentTypeFloat16  ComponentType = 0
+	ComponentTypeFloat32  ComponentType = 1
+	ComponentTypeFloat64  ComponentType = 2
+	ComponentTypeSInt8    ComponentType = 3
+	ComponentTypeSInt16   ComponentType = 4
+	ComponentTypeSInt32   ComponentType = 5
+	ComponentTypeSInt64   ComponentType = 6
+	ComponentTypeUInt8    ComponentType = 7
+	ComponentTypeUInt16   ComponentType = 8
+	ComponentTypeUInt32   ComponentType = 9
+	ComponentTypeUInt64   ComponentType = 10
+	ComponentTypeBFloat16 ComponentType = 1000141000
+)
+
+// CoopMatScope mirrors VkScopeKHR.
+type CoopMatScope uint32
+
+const (
+	CoopMatScopeDevice      CoopMatScope = 1
+	CoopMatScopeWorkgroup   CoopMatScope = 2
+	CoopMatScopeSubgroup    CoopMatScope = 3
+	CoopMatScopeQueueFamily CoopMatScope = 5
+)
+
+// CooperativeMatrixProperty mirrors VkCooperativeMatrixPropertiesKHR.
+type CooperativeMatrixProperty struct {
+	MSize                  uint32
+	NSize                  uint32
+	KSize                  uint32
+	AType                  ComponentType
+	BType                  ComponentType
+	CType                  ComponentType
+	ResultType             ComponentType
+	SaturatingAccumulation bool
+	Scope                  CoopMatScope
+}
+
 // DeviceInfo describes the probed physical Vulkan device capabilities.
 type DeviceInfo struct {
 	Name                            string
@@ -56,6 +97,30 @@ type DeviceInfo struct {
 	Has16BitStorage                 bool
 	HasCooperativeMatrix            bool
 	IsUMA                           bool
+	CooperativeMatrixProperties     []CooperativeMatrixProperty
+}
+
+// SelectCoopMatFP16Tile checks whether info supports the Tier-B
+// VK_KHR_cooperative_matrix 16x16x16 FP16*FP16+FP32->FP32 subgroup Tensor Core path.
+func SelectCoopMatFP16Tile(info DeviceInfo) (m, n, k uint32, ok bool) {
+	if !info.HasCooperativeMatrix || !info.HasFloat16 || !info.Has16BitStorage {
+		return 0, 0, 0, false
+	}
+	if info.SubgroupSize != 32 || info.MaxComputeSharedMemorySize < 24576 {
+		return 0, 0, 0, false
+	}
+	for _, p := range info.CooperativeMatrixProperties {
+		if p.Scope == CoopMatScopeSubgroup &&
+			!p.SaturatingAccumulation &&
+			p.MSize == 16 && p.NSize == 16 && p.KSize == 16 &&
+			p.AType == ComponentTypeFloat16 &&
+			p.BType == ComponentTypeFloat16 &&
+			p.CType == ComponentTypeFloat32 &&
+			p.ResultType == ComponentTypeFloat32 {
+			return p.MSize, p.NSize, p.KSize, true
+		}
+	}
+	return 0, 0, 0, false
 }
 
 // APIVersionString returns the major.minor.patch representation of APIVersion.
@@ -273,6 +338,21 @@ const (
 	OpArgMaxF16
 	OpSwiGLUSplitF32
 	OpSwiGLUSplitF16
+
+	// Wave V4: QuantizeDequantize & DynamicQuantize
+	OpQuantizeDequantizeF32
+	OpQuantizeDequantizeF16
+	OpDynamicQuantizeReduce1
+	OpDynamicQuantizeReduce2
+	OpDynamicQuantizeApplyF32
+	OpDynamicQuantizeApplyF16
+
+	// Wave V3 Tier-B: VK_KHR_cooperative_matrix FP16->FP32 Tensor Core Kernels
+	OpMatMulCoopMatF16
+	OpMatMulNTCoopMatF16
+	OpMatMulCoopMatF16F32
+	OpMatMulNTCoopMatF16F32
+	OpBatchedMatMulCoopMatF16
 
 	opCount
 )

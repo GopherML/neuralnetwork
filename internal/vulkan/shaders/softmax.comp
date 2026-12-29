@@ -60,6 +60,7 @@ void main() {
         barrier();
     }
     float rowMax = sdata[0];
+    barrier();
 
     float localSum = 0.0;
     for (uint i = tid; i < pc.axisSize; i += 256u) {
