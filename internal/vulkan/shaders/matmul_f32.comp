@@ -32,8 +32,8 @@
 // Shared memory: (32*17 + 16*33) * 4 = 4,288 bytes (< 16 KiB limit).
 // Selected for small/medium shapes to prevent workgroup starvation.
 #else
-// 64x64 output tile computed by a 16x16 workgroup (4x4 register micro-tiling per thread), K tile = 16.
-// Shared memory: (64*17 + 16*65) * 4 = 8,512 bytes (< 16 KiB limit).
+// 64x64 output tile computed by a 16x16 workgroup (contiguous 4x4 vec4 micro-tile per thread), K tile = 16.
+// Shared memory: (16*65 + 16*65) * 4 = 8,320 bytes (< 16 KiB limit).
 #endif
 // FP16 variants pair unpackHalf2x16 / packHalf2x16 and coalesce transposed B loads
 // while staying Vulkan 1.2 clean (no OpCapability Float16 / Int16).
@@ -176,57 +176,63 @@ void main() {
 
 #else
 
-shared float tileA[64][17];
+// Transposed tileA[k][row] and row-major tileB[k][col] with +1 padding (gcd(65,32)=1: zero bank conflicts).
+shared float tileA[16][65];
 shared float tileB[16][65];
 
 #define MATMUL_K_STEP(K_IDX) { \
-    float a0 = tileA[ly][K_IDX]; \
-    float a1 = tileA[ly + 16u][K_IDX]; \
-    float a2 = tileA[ly + 32u][K_IDX]; \
-    float a3 = tileA[ly + 48u][K_IDX]; \
-    float b0 = tileB[K_IDX][lx]; \
-    float b1 = tileB[K_IDX][lx + 16u]; \
-    float b2 = tileB[K_IDX][lx + 32u]; \
-    float b3 = tileB[K_IDX][lx + 48u]; \
-    acc00 = fma(a0, b0, acc00); \
-    acc01 = fma(a0, b1, acc01); \
-    acc02 = fma(a0, b2, acc02); \
-    acc03 = fma(a0, b3, acc03); \
-    acc10 = fma(a1, b0, acc10); \
-    acc11 = fma(a1, b1, acc11); \
-    acc12 = fma(a1, b2, acc12); \
-    acc13 = fma(a1, b3, acc13); \
-    acc20 = fma(a2, b0, acc20); \
-    acc21 = fma(a2, b1, acc21); \
-    acc22 = fma(a2, b2, acc22); \
-    acc23 = fma(a2, b3, acc23); \
-    acc30 = fma(a3, b0, acc30); \
-    acc31 = fma(a3, b1, acc31); \
-    acc32 = fma(a3, b2, acc32); \
-    acc33 = fma(a3, b3, acc33); \
+    vec4 a = vec4(tileA[K_IDX][ly4], tileA[K_IDX][ly4 + 1u], tileA[K_IDX][ly4 + 2u], tileA[K_IDX][ly4 + 3u]); \
+    vec4 b = vec4(tileB[K_IDX][lx4], tileB[K_IDX][lx4 + 1u], tileB[K_IDX][lx4 + 2u], tileB[K_IDX][lx4 + 3u]); \
+    acc0 = fma(vec4(a.x), b, acc0); \
+    acc1 = fma(vec4(a.y), b, acc1); \
+    acc2 = fma(vec4(a.z), b, acc2); \
+    acc3 = fma(vec4(a.w), b, acc3); \
+}
+
+#define MATMUL_COMPUTE_16() { \
+    MATMUL_K_STEP(0u);  MATMUL_K_STEP(1u);  MATMUL_K_STEP(2u);  MATMUL_K_STEP(3u); \
+    MATMUL_K_STEP(4u);  MATMUL_K_STEP(5u);  MATMUL_K_STEP(6u);  MATMUL_K_STEP(7u); \
+    MATMUL_K_STEP(8u);  MATMUL_K_STEP(9u);  MATMUL_K_STEP(10u); MATMUL_K_STEP(11u); \
+    MATMUL_K_STEP(12u); MATMUL_K_STEP(13u); MATMUL_K_STEP(14u); MATMUL_K_STEP(15u); \
 }
 
 #ifdef C_F16
-#define STORE_ROW(R_IN, ROW, V0, V1, V2, V3) { \
-    if (R_IN) { \
+#define STORE_ROW_GUARDED(ROW, VEC) { \
+    if ((ROW) < pc.M) { \
         uint cBase = (ROW) * pc.N; \
-        uint p01 = packHalf2x16(vec2((V0), (V1))); \
-        uint p23 = packHalf2x16(vec2((V2), (V3))); \
-        if (c0In) C[cBase + col0] = uint16_t(p01 & 0xffffu); \
-        if (c1In) C[cBase + col1] = uint16_t(p01 >> 16u); \
-        if (c2In) C[cBase + col2] = uint16_t(p23 & 0xffffu); \
-        if (c3In) C[cBase + col3] = uint16_t(p23 >> 16u); \
+        uint p01 = packHalf2x16((VEC).xy); \
+        uint p23 = packHalf2x16((VEC).zw); \
+        if (outCol + 0u < pc.N) C[cBase + outCol + 0u] = uint16_t(p01 & 0xffffu); \
+        if (outCol + 1u < pc.N) C[cBase + outCol + 1u] = uint16_t(p01 >> 16u); \
+        if (outCol + 2u < pc.N) C[cBase + outCol + 2u] = uint16_t(p23 & 0xffffu); \
+        if (outCol + 3u < pc.N) C[cBase + outCol + 3u] = uint16_t(p23 >> 16u); \
     } \
 }
+#define STORE_ROW_FULL(ROW, VEC) { \
+    uint cBase = (ROW) * pc.N + outCol; \
+    uint p01 = packHalf2x16((VEC).xy); \
+    uint p23 = packHalf2x16((VEC).zw); \
+    C[cBase + 0u] = uint16_t(p01 & 0xffffu); \
+    C[cBase + 1u] = uint16_t(p01 >> 16u); \
+    C[cBase + 2u] = uint16_t(p23 & 0xffffu); \
+    C[cBase + 3u] = uint16_t(p23 >> 16u); \
+}
 #else
-#define STORE_ROW(R_IN, ROW, V0, V1, V2, V3) { \
-    if (R_IN) { \
+#define STORE_ROW_GUARDED(ROW, VEC) { \
+    if ((ROW) < pc.M) { \
         uint cBase = (ROW) * pc.N; \
-        if (c0In) C[cBase + col0] = (V0); \
-        if (c1In) C[cBase + col1] = (V1); \
-        if (c2In) C[cBase + col2] = (V2); \
-        if (c3In) C[cBase + col3] = (V3); \
+        if (outCol + 0u < pc.N) C[cBase + outCol + 0u] = (VEC).x; \
+        if (outCol + 1u < pc.N) C[cBase + outCol + 1u] = (VEC).y; \
+        if (outCol + 2u < pc.N) C[cBase + outCol + 2u] = (VEC).z; \
+        if (outCol + 3u < pc.N) C[cBase + outCol + 3u] = (VEC).w; \
     } \
+}
+#define STORE_ROW_FULL(ROW, VEC) { \
+    uint cBase = (ROW) * pc.N + outCol; \
+    C[cBase + 0u] = (VEC).x; \
+    C[cBase + 1u] = (VEC).y; \
+    C[cBase + 2u] = (VEC).z; \
+    C[cBase + 3u] = (VEC).w; \
 }
 #endif
 
@@ -236,63 +242,214 @@ void main() {
     uint baseRow = gl_WorkGroupID.y * 64u;
     uint baseCol = gl_WorkGroupID.x * 64u;
 
-    uint row0 = baseRow + ly;
-    uint row1 = row0 + 16u;
-    uint row2 = row0 + 32u;
-    uint row3 = row0 + 48u;
-    uint col0 = baseCol + lx;
-    uint col1 = col0 + 16u;
-    uint col2 = col0 + 32u;
-    uint col3 = col0 + 48u;
+    uint ly4 = ly * 4u;
+    uint lx4 = lx * 4u;
 
-    bool r0In = (row0 < pc.M);
-    bool r1In = (row1 < pc.M);
-    bool r2In = (row2 < pc.M);
-    bool r3In = (row3 < pc.M);
-    bool c0In = (col0 < pc.N);
-    bool c1In = (col1 < pc.N);
-    bool c2In = (col2 < pc.N);
-    bool c3In = (col3 < pc.N);
+    uint loadRow0 = baseRow + ly;
+    uint loadRow1 = loadRow0 + 16u;
+    uint loadRow2 = loadRow0 + 32u;
+    uint loadRow3 = loadRow0 + 48u;
 
 #if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
     uint bCol0 = baseCol + ly;
     uint bCol1 = bCol0 + 16u;
     uint bCol2 = bCol0 + 32u;
     uint bCol3 = bCol0 + 48u;
+#else
+    uint loadCol0 = baseCol + lx;
+    uint loadCol1 = loadCol0 + 16u;
+    uint loadCol2 = loadCol0 + 32u;
+    uint loadCol3 = loadCol0 + 48u;
+#endif
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    bool fullTile = (baseRow + 64u <= pc.M) && (baseCol + 64u <= pc.N);
+    uint kFullEnd = pc.K & ~15u;
+
+    if (fullTile) {
+        uint aOff0 = loadRow0 * pc.K + lx;
+        uint aOff1 = loadRow1 * pc.K + lx;
+        uint aOff2 = loadRow2 * pc.K + lx;
+        uint aOff3 = loadRow3 * pc.K + lx;
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+        uint bOff0 = bCol0 * pc.K + lx;
+        uint bOff1 = bCol1 * pc.K + lx;
+        uint bOff2 = bCol2 * pc.K + lx;
+        uint bOff3 = bCol3 * pc.K + lx;
+#else
+        uint bRowOff = ly * pc.N;
+        uint bStep = 16u * pc.N;
+#endif
+
+        for (uint kTile = 0u; kTile < kFullEnd; kTile += 16u) {
+#ifdef A_F16
+            vec2 aPair0 = unpackHalf2x16(uint(A[aOff0]) | (uint(A[aOff1]) << 16u));
+            vec2 aPair1 = unpackHalf2x16(uint(A[aOff2]) | (uint(A[aOff3]) << 16u));
+            tileA[lx][ly]       = aPair0.x;
+            tileA[lx][ly + 16u] = aPair0.y;
+            tileA[lx][ly + 32u] = aPair1.x;
+            tileA[lx][ly + 48u] = aPair1.y;
+#else
+            tileA[lx][ly]       = A[aOff0];
+            tileA[lx][ly + 16u] = A[aOff1];
+            tileA[lx][ly + 32u] = A[aOff2];
+            tileA[lx][ly + 48u] = A[aOff3];
+#endif
+            aOff0 += 16u; aOff1 += 16u; aOff2 += 16u; aOff3 += 16u;
+
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+#ifdef B_F16
+            vec2 bPair0 = unpackHalf2x16(uint(B[bOff0]) | (uint(B[bOff1]) << 16u));
+            vec2 bPair1 = unpackHalf2x16(uint(B[bOff2]) | (uint(B[bOff3]) << 16u));
+            tileB[lx][ly]       = bPair0.x;
+            tileB[lx][ly + 16u] = bPair0.y;
+            tileB[lx][ly + 32u] = bPair1.x;
+            tileB[lx][ly + 48u] = bPair1.y;
+#else
+            tileB[lx][ly]       = LOAD_B(B[bOff0]);
+            tileB[lx][ly + 16u] = LOAD_B(B[bOff1]);
+            tileB[lx][ly + 32u] = LOAD_B(B[bOff2]);
+            tileB[lx][ly + 48u] = LOAD_B(B[bOff3]);
+#endif
+            bOff0 += 16u; bOff1 += 16u; bOff2 += 16u; bOff3 += 16u;
+#else
+#ifdef B_F16
+            vec2 bPair0 = unpackHalf2x16(uint(B[bRowOff + loadCol0]) | (uint(B[bRowOff + loadCol1]) << 16u));
+            vec2 bPair1 = unpackHalf2x16(uint(B[bRowOff + loadCol2]) | (uint(B[bRowOff + loadCol3]) << 16u));
+            tileB[ly][lx]       = bPair0.x;
+            tileB[ly][lx + 16u] = bPair0.y;
+            tileB[ly][lx + 32u] = bPair1.x;
+            tileB[ly][lx + 48u] = bPair1.y;
+#else
+            tileB[ly][lx]       = LOAD_B(B[bRowOff + loadCol0]);
+            tileB[ly][lx + 16u] = LOAD_B(B[bRowOff + loadCol1]);
+            tileB[ly][lx + 32u] = LOAD_B(B[bRowOff + loadCol2]);
+            tileB[ly][lx + 48u] = LOAD_B(B[bRowOff + loadCol3]);
+#endif
+            bRowOff += bStep;
+#endif
+
+            barrier();
+            MATMUL_COMPUTE_16();
+            barrier();
+        }
+
+        if (kFullEnd < pc.K) {
+            uint ak = kFullEnd + lx;
+            bool akIn = (ak < pc.K);
+#ifdef A_F16
+            uint ah0 = akIn ? uint(A[aOff0]) : 0u;
+            uint ah1 = akIn ? uint(A[aOff1]) : 0u;
+            uint ah2 = akIn ? uint(A[aOff2]) : 0u;
+            uint ah3 = akIn ? uint(A[aOff3]) : 0u;
+            vec2 aPair0 = unpackHalf2x16(ah0 | (ah1 << 16u));
+            vec2 aPair1 = unpackHalf2x16(ah2 | (ah3 << 16u));
+            tileA[lx][ly]       = aPair0.x;
+            tileA[lx][ly + 16u] = aPair0.y;
+            tileA[lx][ly + 32u] = aPair1.x;
+            tileA[lx][ly + 48u] = aPair1.y;
+#else
+            tileA[lx][ly]       = akIn ? A[aOff0] : 0.0;
+            tileA[lx][ly + 16u] = akIn ? A[aOff1] : 0.0;
+            tileA[lx][ly + 32u] = akIn ? A[aOff2] : 0.0;
+            tileA[lx][ly + 48u] = akIn ? A[aOff3] : 0.0;
+#endif
+
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+#ifdef B_F16
+            uint bh0 = akIn ? uint(B[bOff0]) : 0u;
+            uint bh1 = akIn ? uint(B[bOff1]) : 0u;
+            uint bh2 = akIn ? uint(B[bOff2]) : 0u;
+            uint bh3 = akIn ? uint(B[bOff3]) : 0u;
+            vec2 bPair0 = unpackHalf2x16(bh0 | (bh1 << 16u));
+            vec2 bPair1 = unpackHalf2x16(bh2 | (bh3 << 16u));
+            tileB[lx][ly]       = bPair0.x;
+            tileB[lx][ly + 16u] = bPair0.y;
+            tileB[lx][ly + 32u] = bPair1.x;
+            tileB[lx][ly + 48u] = bPair1.y;
+#else
+            tileB[lx][ly]       = akIn ? LOAD_B(B[bOff0]) : 0.0;
+            tileB[lx][ly + 16u] = akIn ? LOAD_B(B[bOff1]) : 0.0;
+            tileB[lx][ly + 32u] = akIn ? LOAD_B(B[bOff2]) : 0.0;
+            tileB[lx][ly + 48u] = akIn ? LOAD_B(B[bOff3]) : 0.0;
+#endif
+#else
+            bool bkIn = (kFullEnd + ly < pc.K);
+#ifdef B_F16
+            uint bh0 = bkIn ? uint(B[bRowOff + loadCol0]) : 0u;
+            uint bh1 = bkIn ? uint(B[bRowOff + loadCol1]) : 0u;
+            uint bh2 = bkIn ? uint(B[bRowOff + loadCol2]) : 0u;
+            uint bh3 = bkIn ? uint(B[bRowOff + loadCol3]) : 0u;
+            vec2 bPair0 = unpackHalf2x16(bh0 | (bh1 << 16u));
+            vec2 bPair1 = unpackHalf2x16(bh2 | (bh3 << 16u));
+            tileB[ly][lx]       = bPair0.x;
+            tileB[ly][lx + 16u] = bPair0.y;
+            tileB[ly][lx + 32u] = bPair1.x;
+            tileB[ly][lx + 48u] = bPair1.y;
+#else
+            tileB[ly][lx]       = bkIn ? LOAD_B(B[bRowOff + loadCol0]) : 0.0;
+            tileB[ly][lx + 16u] = bkIn ? LOAD_B(B[bRowOff + loadCol1]) : 0.0;
+            tileB[ly][lx + 32u] = bkIn ? LOAD_B(B[bRowOff + loadCol2]) : 0.0;
+            tileB[ly][lx + 48u] = bkIn ? LOAD_B(B[bRowOff + loadCol3]) : 0.0;
+#endif
+#endif
+
+            barrier();
+            MATMUL_COMPUTE_16();
+            barrier();
+        }
+
+        uint outRow = baseRow + ly4;
+        uint outCol = baseCol + lx4;
+        STORE_ROW_FULL(outRow + 0u, acc0);
+        STORE_ROW_FULL(outRow + 1u, acc1);
+        STORE_ROW_FULL(outRow + 2u, acc2);
+        STORE_ROW_FULL(outRow + 3u, acc3);
+        return;
+    }
+
+    bool r0In = (loadRow0 < pc.M);
+    bool r1In = (loadRow1 < pc.M);
+    bool r2In = (loadRow2 < pc.M);
+    bool r3In = (loadRow3 < pc.M);
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
     bool bc0In = (bCol0 < pc.N);
     bool bc1In = (bCol1 < pc.N);
     bool bc2In = (bCol2 < pc.N);
     bool bc3In = (bCol3 < pc.N);
+#else
+    bool c0In = (loadCol0 < pc.N);
+    bool c1In = (loadCol1 < pc.N);
+    bool c2In = (loadCol2 < pc.N);
+    bool c3In = (loadCol3 < pc.N);
 #endif
-
-    float acc00 = 0.0, acc01 = 0.0, acc02 = 0.0, acc03 = 0.0;
-    float acc10 = 0.0, acc11 = 0.0, acc12 = 0.0, acc13 = 0.0;
-    float acc20 = 0.0, acc21 = 0.0, acc22 = 0.0, acc23 = 0.0;
-    float acc30 = 0.0, acc31 = 0.0, acc32 = 0.0, acc33 = 0.0;
 
     for (uint kTile = 0u; kTile < pc.K; kTile += 16u) {
         uint ak = kTile + lx;
         bool akIn = (ak < pc.K);
 #ifdef A_F16
-        uint ah0 = (r0In && akIn) ? uint(A[row0 * pc.K + ak]) : 0u;
-        uint ah1 = (r1In && akIn) ? uint(A[row1 * pc.K + ak]) : 0u;
-        uint ah2 = (r2In && akIn) ? uint(A[row2 * pc.K + ak]) : 0u;
-        uint ah3 = (r3In && akIn) ? uint(A[row3 * pc.K + ak]) : 0u;
+        uint ah0 = (r0In && akIn) ? uint(A[loadRow0 * pc.K + ak]) : 0u;
+        uint ah1 = (r1In && akIn) ? uint(A[loadRow1 * pc.K + ak]) : 0u;
+        uint ah2 = (r2In && akIn) ? uint(A[loadRow2 * pc.K + ak]) : 0u;
+        uint ah3 = (r3In && akIn) ? uint(A[loadRow3 * pc.K + ak]) : 0u;
         vec2 aPair0 = unpackHalf2x16(ah0 | (ah1 << 16u));
         vec2 aPair1 = unpackHalf2x16(ah2 | (ah3 << 16u));
-        tileA[ly][lx] = aPair0.x;
-        tileA[ly + 16u][lx] = aPair0.y;
-        tileA[ly + 32u][lx] = aPair1.x;
-        tileA[ly + 48u][lx] = aPair1.y;
+        tileA[lx][ly]       = aPair0.x;
+        tileA[lx][ly + 16u] = aPair0.y;
+        tileA[lx][ly + 32u] = aPair1.x;
+        tileA[lx][ly + 48u] = aPair1.y;
 #else
-        tileA[ly][lx] = (r0In && akIn) ? A[row0 * pc.K + ak] : 0.0;
-        tileA[ly + 16u][lx] = (r1In && akIn) ? A[row1 * pc.K + ak] : 0.0;
-        tileA[ly + 32u][lx] = (r2In && akIn) ? A[row2 * pc.K + ak] : 0.0;
-        tileA[ly + 48u][lx] = (r3In && akIn) ? A[row3 * pc.K + ak] : 0.0;
+        tileA[lx][ly]       = (r0In && akIn) ? A[loadRow0 * pc.K + ak] : 0.0;
+        tileA[lx][ly + 16u] = (r1In && akIn) ? A[loadRow1 * pc.K + ak] : 0.0;
+        tileA[lx][ly + 32u] = (r2In && akIn) ? A[loadRow2 * pc.K + ak] : 0.0;
+        tileA[lx][ly + 48u] = (r3In && akIn) ? A[loadRow3 * pc.K + ak] : 0.0;
 #endif
 
 #if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
-        // Coalesced along K (lx varies across kTile..kTile+15).
 #ifdef B_F16
         uint bh0 = (akIn && bc0In) ? uint(B[bCol0 * pc.K + ak]) : 0u;
         uint bh1 = (akIn && bc1In) ? uint(B[bCol1 * pc.K + ak]) : 0u;
@@ -300,12 +457,12 @@ void main() {
         uint bh3 = (akIn && bc3In) ? uint(B[bCol3 * pc.K + ak]) : 0u;
         vec2 bPair0 = unpackHalf2x16(bh0 | (bh1 << 16u));
         vec2 bPair1 = unpackHalf2x16(bh2 | (bh3 << 16u));
-        tileB[lx][ly] = bPair0.x;
+        tileB[lx][ly]       = bPair0.x;
         tileB[lx][ly + 16u] = bPair0.y;
         tileB[lx][ly + 32u] = bPair1.x;
         tileB[lx][ly + 48u] = bPair1.y;
 #else
-        tileB[lx][ly] = (akIn && bc0In) ? LOAD_B(B[bCol0 * pc.K + ak]) : 0.0;
+        tileB[lx][ly]       = (akIn && bc0In) ? LOAD_B(B[bCol0 * pc.K + ak]) : 0.0;
         tileB[lx][ly + 16u] = (akIn && bc1In) ? LOAD_B(B[bCol1 * pc.K + ak]) : 0.0;
         tileB[lx][ly + 32u] = (akIn && bc2In) ? LOAD_B(B[bCol2 * pc.K + ak]) : 0.0;
         tileB[lx][ly + 48u] = (akIn && bc3In) ? LOAD_B(B[bCol3 * pc.K + ak]) : 0.0;
@@ -315,50 +472,35 @@ void main() {
         bool bkIn = (bk < pc.K);
         uint bRowOff = bk * pc.N;
 #ifdef B_F16
-        uint bh0 = (bkIn && c0In) ? uint(B[bRowOff + col0]) : 0u;
-        uint bh1 = (bkIn && c1In) ? uint(B[bRowOff + col1]) : 0u;
-        uint bh2 = (bkIn && c2In) ? uint(B[bRowOff + col2]) : 0u;
-        uint bh3 = (bkIn && c3In) ? uint(B[bRowOff + col3]) : 0u;
+        uint bh0 = (bkIn && c0In) ? uint(B[bRowOff + loadCol0]) : 0u;
+        uint bh1 = (bkIn && c1In) ? uint(B[bRowOff + loadCol1]) : 0u;
+        uint bh2 = (bkIn && c2In) ? uint(B[bRowOff + loadCol2]) : 0u;
+        uint bh3 = (bkIn && c3In) ? uint(B[bRowOff + loadCol3]) : 0u;
         vec2 bPair0 = unpackHalf2x16(bh0 | (bh1 << 16u));
         vec2 bPair1 = unpackHalf2x16(bh2 | (bh3 << 16u));
-        tileB[ly][lx] = bPair0.x;
+        tileB[ly][lx]       = bPair0.x;
         tileB[ly][lx + 16u] = bPair0.y;
         tileB[ly][lx + 32u] = bPair1.x;
         tileB[ly][lx + 48u] = bPair1.y;
 #else
-        tileB[ly][lx] = (bkIn && c0In) ? LOAD_B(B[bRowOff + col0]) : 0.0;
-        tileB[ly][lx + 16u] = (bkIn && c1In) ? LOAD_B(B[bRowOff + col1]) : 0.0;
-        tileB[ly][lx + 32u] = (bkIn && c2In) ? LOAD_B(B[bRowOff + col2]) : 0.0;
-        tileB[ly][lx + 48u] = (bkIn && c3In) ? LOAD_B(B[bRowOff + col3]) : 0.0;
+        tileB[ly][lx]       = (bkIn && c0In) ? LOAD_B(B[bRowOff + loadCol0]) : 0.0;
+        tileB[ly][lx + 16u] = (bkIn && c1In) ? LOAD_B(B[bRowOff + loadCol1]) : 0.0;
+        tileB[ly][lx + 32u] = (bkIn && c2In) ? LOAD_B(B[bRowOff + loadCol2]) : 0.0;
+        tileB[ly][lx + 48u] = (bkIn && c3In) ? LOAD_B(B[bRowOff + loadCol3]) : 0.0;
 #endif
 #endif
 
         barrier();
-
-        MATMUL_K_STEP(0u);
-        MATMUL_K_STEP(1u);
-        MATMUL_K_STEP(2u);
-        MATMUL_K_STEP(3u);
-        MATMUL_K_STEP(4u);
-        MATMUL_K_STEP(5u);
-        MATMUL_K_STEP(6u);
-        MATMUL_K_STEP(7u);
-        MATMUL_K_STEP(8u);
-        MATMUL_K_STEP(9u);
-        MATMUL_K_STEP(10u);
-        MATMUL_K_STEP(11u);
-        MATMUL_K_STEP(12u);
-        MATMUL_K_STEP(13u);
-        MATMUL_K_STEP(14u);
-        MATMUL_K_STEP(15u);
-
+        MATMUL_COMPUTE_16();
         barrier();
     }
 
-    STORE_ROW(r0In, row0, acc00, acc01, acc02, acc03);
-    STORE_ROW(r1In, row1, acc10, acc11, acc12, acc13);
-    STORE_ROW(r2In, row2, acc20, acc21, acc22, acc23);
-    STORE_ROW(r3In, row3, acc30, acc31, acc32, acc33);
+    uint outRow = baseRow + ly4;
+    uint outCol = baseCol + lx4;
+    STORE_ROW_GUARDED(outRow + 0u, acc0);
+    STORE_ROW_GUARDED(outRow + 1u, acc1);
+    STORE_ROW_GUARDED(outRow + 2u, acc2);
+    STORE_ROW_GUARDED(outRow + 3u, acc3);
 }
 
 #endif

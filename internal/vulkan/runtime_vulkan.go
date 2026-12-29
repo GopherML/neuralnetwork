@@ -777,14 +777,7 @@ func (s *Scope) EncodeMatMul(left, right, dst *Buffer, m, n, k uint32, transpose
 	return s.EncodeMatMulTyped(left, right, dst, m, n, k, transposeB, DTypeFloat32, DTypeFloat32, DTypeFloat32)
 }
 
-// EncodeMatMulTyped records a tiled FP32/FP16/mixed matrix multiplication dispatch.
-func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, transposeB bool, actDType, rightDType, dstDType uint32) error {
-	if left == nil || right == nil || dst == nil {
-		return fmt.Errorf("%w: nil matmul buffer", ErrInvalid)
-	}
-	if m == 0 || n == 0 || k == 0 {
-		return nil
-	}
+func selectMatMulOp(m, n uint32, transposeB bool, actDType, rightDType, dstDType uint32, hasCoopMatFP16 bool) (Op, uint32, error) {
 	largeTile := UseLargeMatMulTile(m, n, 1)
 	var (
 		op       Op
@@ -807,7 +800,7 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 			op = OpMatMul32
 		}
 	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat16:
-		if s.runtime.hasCoopMatFP16 {
+		if hasCoopMatFP16 {
 			tileSize = 64
 			if transposeB {
 				op = OpMatMulNTCoopMatF16
@@ -826,7 +819,7 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 			op = OpMatMul32F16
 		}
 	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
-		if s.runtime.hasCoopMatFP16 {
+		if hasCoopMatFP16 {
 			tileSize = 64
 			if transposeB {
 				op = OpMatMulNTCoopMatF16F32
@@ -845,7 +838,14 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 			op = OpMatMul32F16F32
 		}
 	case actDType == DTypeFloat32 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
-		if largeTile {
+		if hasCoopMatFP16 {
+			tileSize = 64
+			if transposeB {
+				op = OpMatMulNTCoopMatF32F16F32
+			} else {
+				op = OpMatMulCoopMatF32F16F32
+			}
+		} else if largeTile {
 			if transposeB {
 				op = OpMatMulNTF32F16
 			} else {
@@ -869,7 +869,22 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 			op = OpMatMul32F32BF16
 		}
 	default:
-		return fmt.Errorf("%w: matmul dtype combination (%d, %d -> %d)", ErrUnsupported, actDType, rightDType, dstDType)
+		return 0, 0, fmt.Errorf("%w: matmul dtype combination (%d, %d -> %d)", ErrUnsupported, actDType, rightDType, dstDType)
+	}
+	return op, tileSize, nil
+}
+
+// EncodeMatMulTyped records a tiled FP32/FP16/mixed matrix multiplication dispatch.
+func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, transposeB bool, actDType, rightDType, dstDType uint32) error {
+	if left == nil || right == nil || dst == nil {
+		return fmt.Errorf("%w: nil matmul buffer", ErrInvalid)
+	}
+	if m == 0 || n == 0 || k == 0 {
+		return nil
+	}
+	op, tileSize, err := selectMatMulOp(m, n, transposeB, actDType, rightDType, dstDType, s.runtime.hasCoopMatFP16)
+	if err != nil {
+		return err
 	}
 
 	var push [12]byte
@@ -935,14 +950,7 @@ func (s *Scope) EncodeMatMulLeftTranspose(left, right, dst *Buffer, m, n, k uint
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
 }
 
-// EncodeBatchedMatMul records a broadcast-batched tiled matrix multiplication.
-func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.BatchedMatMulSpec) error {
-	if left == nil || right == nil || dst == nil {
-		return fmt.Errorf("%w: nil batched matmul buffer", ErrInvalid)
-	}
-	if spec.M == 0 || spec.N == 0 || spec.K == 0 || spec.TotalBatches == 0 {
-		return nil
-	}
+func selectBatchedMatMulOp(spec device.BatchedMatMulSpec, dstByteSize uint64, hasCoopMatFP16 bool) (Op, uint32, error) {
 	largeTile := UseLargeMatMulTile(spec.M, spec.N, spec.TotalBatches)
 	var (
 		op       Op
@@ -953,15 +961,15 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 	}
 	if spec.Float16 {
 		totalOut := uint64(spec.TotalBatches) * uint64(spec.M) * uint64(spec.N)
-		outF32 := spec.OutFloat32 || dst.byteSize == totalOut*4
+		outF32 := spec.OutFloat32 || dstByteSize == totalOut*4
 		if outF32 {
-			if s.runtime.hasCoopMatFP16 {
+			if hasCoopMatFP16 {
 				op = OpBatchedMatMulCoopMatF16F32
 				tileSize = 64
 			} else {
-				return fmt.Errorf("%w: batched matmul float16->float32 requires VK_KHR_cooperative_matrix", ErrUnsupported)
+				return 0, 0, fmt.Errorf("%w: batched matmul float16->float32 requires VK_KHR_cooperative_matrix", ErrUnsupported)
 			}
-		} else if s.runtime.hasCoopMatFP16 {
+		} else if hasCoopMatFP16 {
 			op = OpBatchedMatMulCoopMatF16
 			tileSize = 64
 		} else if largeTile {
@@ -978,7 +986,10 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 				op = OpBatchedMatMul32F32
 			}
 		case DTypeFloat16:
-			if largeTile {
+			if hasCoopMatFP16 {
+				op = OpBatchedMatMulCoopMatF32F16F32
+				tileSize = 64
+			} else if largeTile {
 				op = OpBatchedMatMulF32F16
 			} else {
 				op = OpBatchedMatMul32F32F16
@@ -990,8 +1001,23 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 				op = OpBatchedMatMul32F32BF16
 			}
 		default:
-			return fmt.Errorf("%w: batched matmul right dtype %d", ErrUnsupported, spec.RightDType)
+			return 0, 0, fmt.Errorf("%w: batched matmul right dtype %d", ErrUnsupported, spec.RightDType)
 		}
+	}
+	return op, tileSize, nil
+}
+
+// EncodeBatchedMatMul records a broadcast-batched tiled matrix multiplication.
+func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.BatchedMatMulSpec) error {
+	if left == nil || right == nil || dst == nil {
+		return fmt.Errorf("%w: nil batched matmul buffer", ErrInvalid)
+	}
+	if spec.M == 0 || spec.N == 0 || spec.K == 0 || spec.TotalBatches == 0 {
+		return nil
+	}
+	op, tileSize, err := selectBatchedMatMulOp(spec, dst.byteSize, s.runtime.hasCoopMatFP16)
+	if err != nil {
+		return err
 	}
 
 	var push [72]byte
@@ -1167,13 +1193,25 @@ func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device
 	}
 	op := OpSDPAF32
 	qTile := uint32(16)
+	smallHead := spec.SeqQ > 16 && spec.HeadDim <= 64 && spec.ValueDim <= 64
 	if spec.Float16 {
 		if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 128 && spec.ValueDim <= 128 {
 			op = OpSDPACoopMatF16
 			qTile = 32
+		} else if smallHead {
+			// Packed 2xFP16 BR_32 uses 14,720 bytes (< 16 KiB) shared memory.
+			op = OpSDPA32F16
+			qTile = 32
 		} else {
 			op = OpSDPAF16
 		}
+	} else if spec.SeqQ > 16 && spec.HeadDim <= 32 && spec.ValueDim <= 32 {
+		// Compact D<=32 BR_32 uses 14,720 bytes (< 16 KiB) shared memory.
+		op = OpSDPA32D32F32
+		qTile = 32
+	} else if smallHead && s.runtime.info.MaxComputeSharedMemorySize >= 28672 {
+		op = OpSDPA32F32
+		qTile = 32
 	}
 	maskBuf := queries
 	hasMask := uint32(0)

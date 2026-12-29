@@ -6,6 +6,14 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
+#ifdef A_F32
+#define A_T float
+#define LOAD_A(v) float16_t(v)
+#else
+#define A_T float16_t
+#define LOAD_A(v) (v)
+#endif
+
 #ifdef C_F32
 #define C_T float
 #define STORE_C(v) (v)
@@ -18,7 +26,9 @@ layout(constant_id = 0) const uint COOP_M = 16u;
 layout(constant_id = 1) const uint COOP_N = 16u;
 layout(constant_id = 2) const uint COOP_K = 16u;
 
-// Tier-B VK_KHR_cooperative_matrix FP16xFP16+FP32->(FP16|FP32) Batched MatMul.
+// Tier-B VK_KHR_cooperative_matrix (FP16|FP32)xFP16+FP32->(FP16|FP32) Batched MatMul.
+// When A_F32 is defined (W16A32), A is loaded as FP32 and converted inline to float16_t
+// during shared-memory tile staging while B is loaded directly as float16_t.
 // Supports Turing sm_75+ shapes via specialization constants: 16x16x16, 16x8x16, 16x8x8.
 // Push constant layout matches batched_matmul.comp (72 bytes):
 //   flags bit 0 (1u): rightTransposed (transB)
@@ -33,7 +43,7 @@ layout(constant_id = 2) const uint COOP_K = 16u;
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ABuf {
-    float16_t A[];
+    A_T A[];
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer BBuf {
@@ -151,13 +161,13 @@ void main() {
             for (uint r = aRowBase; r < BM; r += 4u) {
                 uint gr = baseRow + r;
                 tileA[r * TILE_A_STRIDE + aCol] =
-                    (gr < pc.M && gkA < pc.K) ? A[leftBase + gkA * pc.M + gr] : float16_t(0.0);
+                    (gr < pc.M && gkA < pc.K) ? LOAD_A(A[leftBase + gkA * pc.M + gr]) : float16_t(0.0);
             }
         } else {
             for (uint r = aRowBase; r < BM; r += 4u) {
                 uint gr = baseRow + r;
                 tileA[r * TILE_A_STRIDE + aCol] =
-                    (gr < pc.M && gkA < pc.K) ? A[leftBase + gr * pc.K + gkA] : float16_t(0.0);
+                    (gr < pc.M && gkA < pc.K) ? LOAD_A(A[leftBase + gr * pc.K + gkA]) : float16_t(0.0);
             }
         }
 

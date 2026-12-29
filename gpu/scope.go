@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	inlineKVAppendSlab = 32
-	maxPooledLeaseMaps = 16
-	defaultLeaseMapCap = 64
+	inlineKVAppendSlab  = 32
+	maxPooledLeaseMaps  = 16
+	defaultLeaseMapCap  = 64
+	viewChunkSize       = 64
+	maxPooledViewChunks = 32
 )
 
 type kvAppendEntry struct {
@@ -79,10 +81,86 @@ type scopeState struct {
 	kvAppendCount  int
 	kvAppendSlab   [inlineKVAppendSlab]kvAppendEntry
 	kvAppends      []*kvAppendState
+	viewCount      int
+	viewSlab       [viewChunkSize]tensorHandle
+	viewChunks     [][]tensorHandle
+	viewChunksBuf  [16][]tensorHandle
 	status         scopeStatus
 	completion     *scopeCompletion
 	completionSlot scopeCompletion
 	result         error
+}
+
+func (s *scopeState) allocViewLocked() (h *tensorHandle) {
+	if s.viewCount < viewChunkSize {
+		h = &s.viewSlab[s.viewCount]
+		s.viewCount++
+		return h
+	}
+	var (
+		overflowIdx = s.viewCount - viewChunkSize
+		chunkIdx    = overflowIdx / viewChunkSize
+		slotIdx     = overflowIdx % viewChunkSize
+	)
+	if chunkIdx == len(s.viewChunks) {
+		var chunk []tensorHandle
+		if n := len(s.device.viewChunksPool); n > 0 {
+			chunk = s.device.viewChunksPool[n-1]
+			s.device.viewChunksPool[n-1] = nil
+			s.device.viewChunksPool = s.device.viewChunksPool[:n-1]
+		} else {
+			chunk = make([]tensorHandle, viewChunkSize)
+		}
+		if s.viewChunks == nil {
+			s.viewChunks = s.viewChunksBuf[:0]
+		}
+		s.viewChunks = append(s.viewChunks, chunk)
+	}
+	s.viewCount++
+	return &s.viewChunks[chunkIdx][slotIdx]
+}
+
+// View returns a zero-copy Tensor sharing source's underlying device allocation
+// with a new contiguous row-major shape of identical element count. The view
+// handle is allocated from this Scope's slab (zero heap allocations for rank <= 6)
+// and is owned by the Scope: it may be closed early safely and idempotently, any
+// still-open scope-owned views are closed automatically when the Scope finishes
+// or closes, and the returned handle must not be used after Scope.Close().
+func (s *Scope) View(source *Tensor, shape []int64) (out *Tensor, err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return nil, err
+	}
+	defer state.mutex.Unlock()
+
+	if source == nil || source.state == nil {
+		return nil, ErrClosed
+	}
+
+	var (
+		srcState = source.state
+		storage  = srcState.storage
+	)
+	state.device.mutex.Lock()
+	defer state.device.mutex.Unlock()
+	if storage.device != state.device {
+		return nil, fmt.Errorf("gpu: view tensor: %w: tensor belongs to another device", ErrInvalid)
+	}
+	if srcState.closed {
+		return nil, ErrClosed
+	}
+	if err = validateViewLayout(storage, shape); err != nil {
+		return nil, err
+	}
+
+	var h = state.allocViewLocked()
+	storage.liveHandles++
+	h.state.storage = storage
+	h.state.setShape(shape)
+	h.state.closed = false
+	h.state.scopeOwned = true
+	h.tensor.state = &h.state
+	return &h.tensor, nil
 }
 
 func (s *scopeState) allocKVAppendLocked(cache *kvCacheState, length int64) (update *kvAppendState, handle *KVAppend) {
@@ -4320,6 +4398,33 @@ func (s *scopeState) finish(status scopeStatus, commandErr error, observed bool)
 		update.finish(ready)
 	}
 	s.kvAppends = nil
+	for i := range s.viewCount {
+		var h *tensorHandle
+		if i < viewChunkSize {
+			h = &s.viewSlab[i]
+		} else {
+			var overflowIdx = i - viewChunkSize
+			h = &s.viewChunks[overflowIdx/viewChunkSize][overflowIdx%viewChunkSize]
+		}
+		if !h.state.closed {
+			h.state.closed = true
+			h.state.storage.liveHandles--
+			h.state.storage.releaseIfIdle()
+		}
+		h.state.storage = nil
+		h.state.shape = nil
+		h.state.shapeBuf = [inlineTensorShapeRank]int64{}
+		h.state.scopeOwned = false
+		h.tensor.state = nil
+	}
+	s.viewCount = 0
+	for i, chunk := range s.viewChunks {
+		if len(s.device.viewChunksPool) < maxPooledViewChunks {
+			s.device.viewChunksPool = append(s.device.viewChunksPool, chunk)
+		}
+		s.viewChunks[i] = nil
+	}
+	s.viewChunks = s.viewChunks[:0]
 	if s.leases != nil {
 		clear(s.leases)
 		if len(s.device.leaseMapsPool) < maxPooledLeaseMaps {
