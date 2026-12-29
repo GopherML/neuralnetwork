@@ -52,6 +52,18 @@ func (b *testBackend) maxBufferLength() (bytes uint64) {
 	return ^uint64(0)
 }
 
+func (b *testBackend) deviceName() string {
+	return "test-device"
+}
+
+func (b *testBackend) hasUnifiedMemory() bool {
+	return true
+}
+
+func (b *testBackend) maxThreadgroupMemoryLength() uint32 {
+	return 32768
+}
+
 func (b *testBackend) newBuffer(bytes uint64) (handle any, err error) {
 	var value testBuffer
 

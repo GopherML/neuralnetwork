@@ -21,10 +21,67 @@ func newDevice(runtimeBackend backend, maxBufferLength uint64) (out *Device) {
 	return &Device{state: &state}
 }
 
-// Device owns a logical namespace for tensors and scopes on the default Metal device.
+// DeviceInfo describes the underlying hardware and backend capabilities of a Device.
+type DeviceInfo struct {
+	Backend            string // "metal", "vulkan", or "" when unavailable
+	DeviceName         string // e.g., "Apple M3", "NVIDIA Tesla T4"
+	DriverInfo         string // e.g., "Vulkan 1.3.280 (driver 0x...)" or "Metal"
+	MaxBufferLength    uint64
+	SharedMemoryBytes  uint32
+	UMA                bool
+	CoopMatFP16Enabled bool
+	CoopMatM           uint32
+	CoopMatN           uint32
+	CoopMatK           uint32
+}
+
+// String returns a concise human-readable hardware summary suitable for telemetry logs.
+func (info DeviceInfo) String() string {
+	backendName := info.Backend
+	if backendName == "" {
+		backendName = "unknown"
+	}
+	name := info.DeviceName
+	if name == "" {
+		name = "unnamed"
+	}
+	summary := fmt.Sprintf("%s: %s", backendName, name)
+	if info.CoopMatFP16Enabled {
+		summary += fmt.Sprintf(" (CoopMat FP16 %dx%dx%d)", info.CoopMatM, info.CoopMatN, info.CoopMatK)
+	}
+	if info.UMA {
+		summary += " [UMA]"
+	}
+	return summary
+}
+
+// Device owns a logical namespace for tensors and scopes on the default GPU device.
 // Copies of a Device handle refer to the same namespace and lifetime.
 type Device struct {
 	state *deviceState
+}
+
+// Info returns a read-only snapshot of the underlying hardware and backend capabilities.
+// It returns a zero DeviceInfo if the Device handle is nil.
+func (d *Device) Info() DeviceInfo {
+	if d == nil || d.state == nil || d.state.backend == nil {
+		return DeviceInfo{}
+	}
+	info := d.state.backend.info()
+	if info.MaxBufferLength == 0 {
+		info.MaxBufferLength = d.state.maxBufferLength
+	}
+	return info
+}
+
+// BackendName returns the active backend identifier ("metal", "vulkan", or "").
+func (d *Device) BackendName() string {
+	return d.Info().Backend
+}
+
+// DeviceDescription returns a concise human-readable description of the active device.
+func (d *Device) DeviceDescription() string {
+	return d.Info().String()
 }
 
 type deviceState struct {

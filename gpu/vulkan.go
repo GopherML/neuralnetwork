@@ -31,6 +31,29 @@ type vulkanBackend struct {
 	runtime *vulkan.Runtime
 }
 
+func (v vulkanBackend) info() DeviceInfo {
+	if v.runtime == nil {
+		return DeviceInfo{Backend: "vulkan"}
+	}
+	di := v.runtime.DeviceInfo()
+	cmM, cmN, cmK, cmOK := v.runtime.CoopMatFP16Tile()
+	apiMajor := (di.APIVersion >> 22) & 0x7f
+	apiMinor := (di.APIVersion >> 12) & 0x3ff
+	apiPatch := di.APIVersion & 0xfff
+	return DeviceInfo{
+		Backend:            "vulkan",
+		DeviceName:         di.Name,
+		DriverInfo:         fmt.Sprintf("Vulkan %d.%d.%d (driver 0x%x)", apiMajor, apiMinor, apiPatch, di.DriverVersion),
+		MaxBufferLength:    v.runtime.MaxBufferLength(),
+		SharedMemoryBytes:  di.MaxComputeSharedMemorySize,
+		UMA:                di.IsUMA,
+		CoopMatFP16Enabled: cmOK,
+		CoopMatM:           cmM,
+		CoopMatN:           cmN,
+		CoopMatK:           cmK,
+	}
+}
+
 func (v vulkanBackend) newBuffer(count, bytes uint64, dtype DType) (buffer allocation, err error) {
 	if dtype == Float32 {
 		return v.runtime.NewBuffer(count)

@@ -350,3 +350,29 @@ func TestSelectCoopMatFP16Tile(t *testing.T) {
 		})
 	}
 }
+
+func TestUseLargeMatMulTile(t *testing.T) {
+	cases := []struct {
+		name    string
+		m, n, b uint32
+		want    bool
+	}{
+		{"small_128x256", 128, 256, 1, false},
+		{"rfdetr_decoder_300x256", 300, 256, 1, false},
+		{"rfdetr_batched_1x64x64", 64, 64, 1, false},
+		{"minilm_small_m_8x384", 8, 384, 1, false},
+		{"small_m_high_batch_16x512_b8", 16, 512, 8, false},
+		{"zero_n", 512, 0, 1, false},
+		{"zero_batch", 512, 512, 0, false},
+		{"large_512x512", 512, 512, 1, true},
+		{"dinov2_1297x768", 1297, 768, 1, true},
+		{"batched_8x256x256", 256, 256, 8, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UseLargeMatMulTile(tc.m, tc.n, tc.b); got != tc.want {
+				t.Fatalf("UseLargeMatMulTile(%d, %d, %d) = %v, want %v", tc.m, tc.n, tc.b, got, tc.want)
+			}
+		})
+	}
+}

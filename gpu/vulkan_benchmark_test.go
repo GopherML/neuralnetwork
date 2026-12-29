@@ -14,7 +14,9 @@ func BenchmarkVulkanMatMul(b *testing.B) {
 
 	shapes := []struct{ m, n, k int64 }{
 		{128, 256, 192},
+		{300, 256, 256},
 		{512, 512, 512},
+		{1297, 768, 2304},
 	}
 	for _, sh := range shapes {
 		b.Run(fmt.Sprintf("%dx%dx%d", sh.m, sh.n, sh.k), func(b *testing.B) {

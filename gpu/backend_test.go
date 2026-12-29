@@ -78,6 +78,16 @@ func (b *fakeBackend) newBuffer(count, bytes uint64, dtype DType) (buffer alloca
 	return &value, nil
 }
 
+func (b *fakeBackend) info() DeviceInfo {
+	return DeviceInfo{
+		Backend:           "fake",
+		DeviceName:        "fake-gpu",
+		DriverInfo:        "fake-driver",
+		SharedMemoryBytes: 32768,
+		UMA:               true,
+	}
+}
+
 func (b *fakeBackend) newScope() (scope commandBuffer, err error) {
 	if b.scopeErr != nil {
 		return nil, b.scopeErr

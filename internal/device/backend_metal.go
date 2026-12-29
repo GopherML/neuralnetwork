@@ -44,6 +44,23 @@ func (m *metalBackend) maxBufferLength() (bytes uint64) {
 	return uint64(C.nn_metal_max_buffer_length())
 }
 
+func (m *metalBackend) deviceName() string {
+	var buf [256]C.char
+	n := C.nn_metal_device_name(&buf[0], C.uint64_t(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return C.GoStringN(&buf[0], C.int(n))
+}
+
+func (m *metalBackend) hasUnifiedMemory() bool {
+	return C.nn_metal_has_unified_memory() != 0
+}
+
+func (m *metalBackend) maxThreadgroupMemoryLength() uint32 {
+	return uint32(C.nn_metal_max_threadgroup_memory_length())
+}
+
 func (m *metalBackend) newBuffer(bytes uint64) (handle any, err error) {
 	var buffer C.NNMetalBuffer
 
