@@ -619,9 +619,9 @@ func BenchmarkViT384MatMul(b *testing.B) {
 	defer func() { _ = rt.Close() }()
 
 	cases := []struct {
-		name       string
-		m, n, k    uint32
-		transB     bool
+		name          string
+		m, n, k       uint32
+		transB        bool
 		aDT, bDT, cDT uint32
 	}{
 		{"F32_NN_2501x384x1152", 2501, 1152, 384, false, DTypeFloat32, DTypeFloat32, DTypeFloat32},
