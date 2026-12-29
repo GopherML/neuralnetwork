@@ -13,22 +13,38 @@ extern "C" {
 typedef struct nn_vk_context nn_vk_context;
 typedef struct nn_vk_scope nn_vk_scope;
 
+#define NN_VK_MAX_COOP_MAT_PROPS 128U
+
+typedef struct nn_vk_coop_mat_prop {
+    uint32_t mSize;
+    uint32_t nSize;
+    uint32_t kSize;
+    uint32_t aType;
+    uint32_t bType;
+    uint32_t cType;
+    uint32_t resultType;
+    uint32_t saturatingAccumulation;
+    uint32_t scope;
+} nn_vk_coop_mat_prop;
+
 typedef struct nn_vk_device_info {
-    char     deviceName[256];
-    uint32_t vendorID;
-    uint32_t deviceID;
-    uint32_t deviceType;
-    uint32_t apiVersion;
-    uint32_t driverVersion;
-    uint32_t maxComputeSharedMemorySize;
-    uint32_t maxMemoryAllocationCount;
-    uint32_t maxStorageBufferRange;
-    uint64_t minStorageBufferOffsetAlignment;
-    uint32_t subgroupSize;
-    uint32_t hasFloat16;
-    uint32_t has16BitStorage;
-    uint32_t hasCooperativeMatrix;
-    uint32_t isUMA;
+    char                deviceName[256];
+    uint32_t            vendorID;
+    uint32_t            deviceID;
+    uint32_t            deviceType;
+    uint32_t            apiVersion;
+    uint32_t            driverVersion;
+    uint32_t            maxComputeSharedMemorySize;
+    uint32_t            maxMemoryAllocationCount;
+    uint32_t            maxStorageBufferRange;
+    uint64_t            minStorageBufferOffsetAlignment;
+    uint32_t            subgroupSize;
+    uint32_t            hasFloat16;
+    uint32_t            has16BitStorage;
+    uint32_t            hasCooperativeMatrix;
+    uint32_t            isUMA;
+    uint32_t            coopMatPropCount;
+    nn_vk_coop_mat_prop coopMatProps[NN_VK_MAX_COOP_MAT_PROPS];
 } nn_vk_device_info;
 
 int nn_vk_open(

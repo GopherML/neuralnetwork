@@ -75,6 +75,7 @@ void main() {
         barrier();
     }
     float scale = max(pc.rootEpsilon, sdata[0]);
+    barrier();
 
     float localSum = 0.0;
     for (uint i = tid; i < pc.width; i += 256u) {

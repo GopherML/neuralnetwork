@@ -37,6 +37,7 @@ layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
     uint16_t biasRaw[];
 };
 
+#if !defined(IN_F16)
 float loadWeight(uint idx, uint dtype) {
     if (dtype == 1u) {
         return unpackHalf2x16(uint(weightRaw[idx])).x;
@@ -48,6 +49,7 @@ float loadWeight(uint idx, uint dtype) {
     uint hi = uint(weightRaw[2u * idx + 1u]);
     return uintBitsToFloat(lo | (hi << 16u));
 }
+#endif
 
 float loadBias(uint idx, uint dtype) {
     if (dtype == 1u) {
@@ -178,8 +180,18 @@ void main() {
                 uint inRowBase = inChanBase + uint(startH + kh * dilH) * pc.inW;
                 uint wRowBase = wChanBase + uint(kh) * pc.kernelW;
                 for (int kw = firstW; kw < endW; ++kw) {
-                    sum += LOAD_IN(inData[inRowBase + uint(startW + kw * dilW)])
-                         * loadWeight(wRowBase + uint(kw), pc.weightDType);
+#ifdef IN_F16
+                    uint packed = uint(inData[inRowBase + uint(startW + kw * dilW)])
+                        | (uint(weightRaw[wRowBase + uint(kw)]) << 16u);
+                    vec2 iw = unpackHalf2x16(packed);
+                    sum = fma(iw.x, iw.y, sum);
+#else
+                    sum = fma(
+                        LOAD_IN(inData[inRowBase + uint(startW + kw * dilW)]),
+                        loadWeight(wRowBase + uint(kw), pc.weightDType),
+                        sum
+                    );
+#endif
                 }
             }
         }

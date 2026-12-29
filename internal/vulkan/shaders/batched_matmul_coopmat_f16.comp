@@ -1,0 +1,185 @@
+#version 450
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Tier-B VK_KHR_cooperative_matrix 16x16x16 FP16xFP16+FP32->FP16 Batched MatMul.
+// Push constant layout matches batched_matmul.comp (72 bytes):
+//   flags bit 0 (1u): rightTransposed (transB)
+//   flags bit 1 (2u): leftTransposed  (transA)
+//
+// Workgroup tile: BM=64, BN=64, BK=32 using 4 subgroups (128 threads, 2x2 warp grid).
+// Shared memory per workgroup:
+//   tileA: 64 * 40 * 2 = 5,120 bytes (16-byte aligned)
+//   tileB: 32 * 72 * 2 = 4,608 bytes (16-byte aligned)
+//   tileC:  4 * 256 * 4 = 4,096 bytes (per-subgroup 16x16 FP32 output staging)
+//   Total = 13,824 bytes (13.5 KB <= 24 KB).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ABuf {
+    float16_t A[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BBuf {
+    float16_t B[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer CBuf {
+    float16_t C[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint totalBatches;
+    uint batchRank;
+    uint transposeFlags;
+    uint outBatchStrides[4];
+    uint leftBatchStrides[4];
+    uint rightBatchStrides[4];
+} pc;
+
+const uint BM = 64u;
+const uint BN = 64u;
+const uint BK = 32u;
+const uint TILE_A_STRIDE = 40u;
+const uint TILE_B_STRIDE = 72u;
+
+shared float16_t tileA[BM * TILE_A_STRIDE];
+shared float16_t tileB[BK * TILE_B_STRIDE];
+shared float tileC[4u * 256u];
+
+void storeAccTile(
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
+    uint cBase,
+    uint laneId,
+    uint outBase,
+    uint tileRowBase,
+    uint tileColBase
+) {
+    coopMatStore(acc, tileC, cBase, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    for (uint idx = laneId; idx < 256u; idx += 32u) {
+        uint r = idx >> 4u;
+        uint c = idx & 15u;
+        uint gr = tileRowBase + r;
+        uint gc = tileColBase + c;
+        if (gr < pc.M && gc < pc.N) {
+            C[outBase + gr * pc.N + gc] = float16_t(tileC[cBase + idx]);
+        }
+    }
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void main() {
+    uint batch = gl_WorkGroupID.z;
+    if (batch >= pc.totalBatches) {
+        return;
+    }
+
+    uint leftBatchIdx = 0u;
+    uint rightBatchIdx = 0u;
+    uint rem = batch;
+    for (uint d = 0u; d < pc.batchRank; ++d) {
+        uint stride = pc.outBatchStrides[d];
+        uint coord = rem / stride;
+        rem -= coord * stride;
+        leftBatchIdx += coord * pc.leftBatchStrides[d];
+        rightBatchIdx += coord * pc.rightBatchStrides[d];
+    }
+
+    uint leftBase = leftBatchIdx * pc.M * pc.K;
+    uint rightBase = rightBatchIdx * pc.K * pc.N;
+    uint outBase = batch * pc.M * pc.N;
+
+    bool transB = (pc.transposeFlags & 1u) != 0u;
+    bool transA = (pc.transposeFlags & 2u) != 0u;
+
+    uint tid = gl_LocalInvocationIndex;
+    uint warpId = gl_SubgroupID;
+    uint laneId = gl_SubgroupInvocationID;
+
+    uint baseRow = gl_WorkGroupID.y * BM;
+    uint baseCol = gl_WorkGroupID.x * BN;
+    uint warpRow = (warpId >> 1u) * 32u;
+    uint warpCol = (warpId & 1u) * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint aCol = tid & 31u;
+    uint aRowBase = tid >> 5u;
+    uint bCol = tid & 63u;
+    uint bRowBase = tid >> 6u;
+
+    for (uint kTile = 0u; kTile < pc.K; kTile += BK) {
+        // Zero-padded load of A[BM, BK] into tileA.
+        uint gkA = kTile + aCol;
+        if (transA) {
+            for (uint r = aRowBase; r < BM; r += 4u) {
+                uint gr = baseRow + r;
+                tileA[r * TILE_A_STRIDE + aCol] =
+                    (gr < pc.M && gkA < pc.K) ? A[leftBase + gkA * pc.M + gr] : float16_t(0.0);
+            }
+        } else {
+            for (uint r = aRowBase; r < BM; r += 4u) {
+                uint gr = baseRow + r;
+                tileA[r * TILE_A_STRIDE + aCol] =
+                    (gr < pc.M && gkA < pc.K) ? A[leftBase + gr * pc.K + gkA] : float16_t(0.0);
+            }
+        }
+
+        // Zero-padded load of B[BK, BN] into tileB.
+        uint gcB = baseCol + bCol;
+        if (transB) {
+            for (uint r = bRowBase; r < BK; r += 2u) {
+                uint gkB = kTile + r;
+                tileB[r * TILE_B_STRIDE + bCol] =
+                    (gkB < pc.K && gcB < pc.N) ? B[rightBase + gcB * pc.K + gkB] : float16_t(0.0);
+            }
+        } else {
+            for (uint r = bRowBase; r < BK; r += 2u) {
+                uint gkB = kTile + r;
+                tileB[r * TILE_B_STRIDE + bCol] =
+                    (gkB < pc.K && gcB < pc.N) ? B[rightBase + gkB * pc.N + gcB] : float16_t(0.0);
+            }
+        }
+
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+        for (uint kSub = 0u; kSub < BK; kSub += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+            coopMatLoad(matA0, tileA, warpRow * TILE_A_STRIDE + kSub, TILE_A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA1, tileA, (warpRow + 16u) * TILE_A_STRIDE + kSub, TILE_A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB1;
+            coopMatLoad(matB0, tileB, kSub * TILE_B_STRIDE + warpCol, TILE_B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matB1, tileB, kSub * TILE_B_STRIDE + (warpCol + 16u), TILE_B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+            acc00 = coopMatMulAdd(matA0, matB0, acc00);
+            acc01 = coopMatMulAdd(matA0, matB1, acc01);
+            acc10 = coopMatMulAdd(matA1, matB0, acc10);
+            acc11 = coopMatMulAdd(matA1, matB1, acc11);
+        }
+
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+
+    uint cBase = warpId * 256u;
+    storeAccTile(acc00, cBase, laneId, outBase, baseRow + warpRow, baseCol + warpCol);
+    storeAccTile(acc01, cBase, laneId, outBase, baseRow + warpRow, baseCol + warpCol + 16u);
+    storeAccTile(acc10, cBase, laneId, outBase, baseRow + warpRow + 16u, baseCol + warpCol);
+    storeAccTile(acc11, cBase, laneId, outBase, baseRow + warpRow + 16u, baseCol + warpCol + 16u);
+}

@@ -28,6 +28,7 @@ struct nn_vk_context {
     PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties;
     PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
     PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties;
     PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties;
     PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties;
@@ -395,6 +396,9 @@ int nn_vk_open(
         (PFN_vkGetPhysicalDeviceProperties2)getInstProc(ctx->instance, "vkGetPhysicalDeviceProperties2");
     ctx->vkGetPhysicalDeviceFeatures2 =
         (PFN_vkGetPhysicalDeviceFeatures2)getInstProc(ctx->instance, "vkGetPhysicalDeviceFeatures2");
+    ctx->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)getInstProc(
+            ctx->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
 
     uint32_t devCount = 0;
     res = ctx->vkEnumeratePhysicalDevices(ctx->instance, &devCount, NULL);
@@ -463,27 +467,37 @@ int nn_vk_open(
         }
     }
 
-    const char* enabledDevExts[4];
+    const char* enabledDevExts[8];
     uint32_t enabledDevExtCount = 0;
     if (devExts != NULL && has_extension(devExts, devExtCount, "VK_KHR_portability_subset")) {
         enabledDevExts[enabledDevExtCount++] = "VK_KHR_portability_subset";
     }
     uint32_t hasFloat16Ext = (devExts != NULL && has_extension(devExts, devExtCount, "VK_KHR_shader_float16_int8")) ? 1U : 0U;
     uint32_t has16BitExt = (devExts != NULL && has_extension(devExts, devExtCount, "VK_KHR_16bit_storage")) ? 1U : 0U;
-    uint32_t hasCoopMat = (devExts != NULL &&
-        (has_extension(devExts, devExtCount, "VK_KHR_cooperative_matrix") ||
-         has_extension(devExts, devExtCount, "VK_NV_cooperative_matrix"))) ? 1U : 0U;
+    uint32_t hasCoopMatKHRExt = (devExts != NULL && has_extension(devExts, devExtCount, "VK_KHR_cooperative_matrix")) ? 1U : 0U;
+    uint32_t hasVmmExt = (devExts != NULL && has_extension(devExts, devExtCount, "VK_KHR_vulkan_memory_model")) ? 1U : 0U;
     free(devExts);
 
-    /* Probe subgroup size and 16-bit capabilities when Vulkan >= 1.1. */
+    /* Probe subgroup size, cooperative matrix, and 16-bit capabilities when Vulkan >= 1.1. */
     uint32_t subgroupSize = 0;
     uint32_t hasFloat16 = hasFloat16Ext;
     uint32_t has16BitStorage = has16BitExt;
+    uint32_t hasCoopMat = 0U;
+    uint32_t hasVmm = 0U;
+    uint32_t hasVmmDeviceScope = 0U;
+    VkShaderStageFlags coopMatStages = 0U;
 
     if (chosenProps.apiVersion >= VK_API_VERSION_1_1 && ctx->vkGetPhysicalDeviceProperties2 != NULL) {
+        VkPhysicalDeviceCooperativeMatrixPropertiesKHR coopMatProps;
+        memset(&coopMatProps, 0, sizeof(coopMatProps));
+        coopMatProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+
         VkPhysicalDeviceSubgroupProperties subgroupProps;
         memset(&subgroupProps, 0, sizeof(subgroupProps));
         subgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        if (hasCoopMatKHRExt != 0U) {
+            subgroupProps.pNext = &coopMatProps;
+        }
 
         VkPhysicalDeviceProperties2 props2;
         memset(&props2, 0, sizeof(props2));
@@ -491,9 +505,20 @@ int nn_vk_open(
         props2.pNext = &subgroupProps;
         ctx->vkGetPhysicalDeviceProperties2(chosen, &props2);
         subgroupSize = subgroupProps.subgroupSize;
+        if (hasCoopMatKHRExt != 0U) {
+            coopMatStages = coopMatProps.cooperativeMatrixSupportedStages;
+        }
     }
 
     if (chosenProps.apiVersion >= VK_API_VERSION_1_1 && ctx->vkGetPhysicalDeviceFeatures2 != NULL) {
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopMatFeatures;
+        memset(&coopMatFeatures, 0, sizeof(coopMatFeatures));
+        coopMatFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+
+        VkPhysicalDeviceVulkanMemoryModelFeatures vmmFeatures;
+        memset(&vmmFeatures, 0, sizeof(vmmFeatures));
+        vmmFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+
         VkPhysicalDeviceShaderFloat16Int8Features f16Features;
         memset(&f16Features, 0, sizeof(f16Features));
         f16Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -501,7 +526,16 @@ int nn_vk_open(
         VkPhysicalDevice16BitStorageFeatures s16Features;
         memset(&s16Features, 0, sizeof(s16Features));
         s16Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
-        s16Features.pNext = &f16Features;
+
+        void* featNext = &f16Features;
+        if (hasCoopMatKHRExt != 0U) {
+            coopMatFeatures.pNext = NULL;
+            f16Features.pNext = &coopMatFeatures;
+            if (chosenProps.apiVersion >= VK_API_VERSION_1_2 || hasVmmExt != 0U) {
+                coopMatFeatures.pNext = &vmmFeatures;
+            }
+        }
+        s16Features.pNext = featNext;
 
         VkPhysicalDeviceFeatures2 features2;
         memset(&features2, 0, sizeof(features2));
@@ -511,10 +545,67 @@ int nn_vk_open(
         ctx->vkGetPhysicalDeviceFeatures2(chosen, &features2);
         hasFloat16 = (f16Features.shaderFloat16 == VK_TRUE) ? 1U : 0U;
         has16BitStorage = (s16Features.storageBuffer16BitAccess == VK_TRUE) ? 1U : 0U;
+        if (hasCoopMatKHRExt != 0U &&
+            coopMatFeatures.cooperativeMatrix == VK_TRUE &&
+            (coopMatStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0U &&
+            vmmFeatures.vulkanMemoryModel == VK_TRUE &&
+            ctx->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR != NULL) {
+            hasCoopMat = 1U;
+            hasVmm = 1U;
+            hasVmmDeviceScope = (vmmFeatures.vulkanMemoryModelDeviceScope == VK_TRUE) ? 1U : 0U;
+        }
     }
 
-    if (has16BitStorage != 0U && chosenProps.apiVersion < VK_API_VERSION_1_1 && has16BitExt != 0U) {
+    /* Probe supported VK_KHR_cooperative_matrix shapes only when supported. */
+    uint32_t coopMatPropCount = 0U;
+    nn_vk_coop_mat_prop coopMatPropsOut[NN_VK_MAX_COOP_MAT_PROPS];
+    memset(coopMatPropsOut, 0, sizeof(coopMatPropsOut));
+    if (hasCoopMat != 0U && ctx->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR != NULL) {
+        uint32_t rawCount = 0U;
+        VkResult cmRes = ctx->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(chosen, &rawCount, NULL);
+        if (cmRes == VK_SUCCESS && rawCount > 0U) {
+            VkCooperativeMatrixPropertiesKHR* rawProps =
+                (VkCooperativeMatrixPropertiesKHR*)calloc(rawCount, sizeof(VkCooperativeMatrixPropertiesKHR));
+            if (rawProps != NULL) {
+                for (uint32_t i = 0; i < rawCount; i++) {
+                    rawProps[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    rawProps[i].pNext = NULL;
+                }
+                cmRes = ctx->vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(chosen, &rawCount, rawProps);
+                if (cmRes == VK_SUCCESS || cmRes == VK_INCOMPLETE) {
+                    uint32_t limit = rawCount;
+                    if (limit > NN_VK_MAX_COOP_MAT_PROPS) {
+                        limit = NN_VK_MAX_COOP_MAT_PROPS;
+                    }
+                    for (uint32_t i = 0; i < limit; i++) {
+                        coopMatPropsOut[i].mSize = rawProps[i].MSize;
+                        coopMatPropsOut[i].nSize = rawProps[i].NSize;
+                        coopMatPropsOut[i].kSize = rawProps[i].KSize;
+                        coopMatPropsOut[i].aType = (uint32_t)rawProps[i].AType;
+                        coopMatPropsOut[i].bType = (uint32_t)rawProps[i].BType;
+                        coopMatPropsOut[i].cType = (uint32_t)rawProps[i].CType;
+                        coopMatPropsOut[i].resultType = (uint32_t)rawProps[i].ResultType;
+                        coopMatPropsOut[i].saturatingAccumulation = (rawProps[i].saturatingAccumulation == VK_TRUE) ? 1U : 0U;
+                        coopMatPropsOut[i].scope = (uint32_t)rawProps[i].scope;
+                    }
+                    coopMatPropCount = limit;
+                }
+                free(rawProps);
+            }
+        }
+    }
+
+    if (has16BitStorage != 0U && has16BitExt != 0U) {
         enabledDevExts[enabledDevExtCount++] = "VK_KHR_16bit_storage";
+    }
+    if (hasFloat16 != 0U && hasFloat16Ext != 0U) {
+        enabledDevExts[enabledDevExtCount++] = "VK_KHR_shader_float16_int8";
+    }
+    if (hasCoopMat != 0U) {
+        enabledDevExts[enabledDevExtCount++] = "VK_KHR_cooperative_matrix";
+        if (chosenProps.apiVersion < VK_API_VERSION_1_2 && hasVmmExt != 0U) {
+            enabledDevExts[enabledDevExtCount++] = "VK_KHR_vulkan_memory_model";
+        }
     }
 
     /* Probe memory types. */
@@ -561,12 +652,44 @@ int nn_vk_open(
     enable16Bit.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
     enable16Bit.storageBuffer16BitAccess = VK_TRUE;
 
+    VkPhysicalDeviceShaderFloat16Int8Features enableF16;
+    memset(&enableF16, 0, sizeof(enableF16));
+    enableF16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    enableF16.shaderFloat16 = VK_TRUE;
+
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR enableCoopMat;
+    memset(&enableCoopMat, 0, sizeof(enableCoopMat));
+    enableCoopMat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    enableCoopMat.cooperativeMatrix = VK_TRUE;
+
+    VkPhysicalDeviceVulkanMemoryModelFeatures enableVMM;
+    memset(&enableVMM, 0, sizeof(enableVMM));
+    enableVMM.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+    enableVMM.vulkanMemoryModel = VK_TRUE;
+    enableVMM.vulkanMemoryModelDeviceScope = (hasVmmDeviceScope != 0U) ? VK_TRUE : VK_FALSE;
+
+    const void* devNext = NULL;
+    if (hasCoopMat != 0U) {
+        if (hasVmm != 0U) {
+            enableVMM.pNext = (void*)devNext;
+            devNext = &enableVMM;
+        }
+        enableCoopMat.pNext = (void*)devNext;
+        devNext = &enableCoopMat;
+    }
+    if (hasFloat16 != 0U) {
+        enableF16.pNext = (void*)devNext;
+        devNext = &enableF16;
+    }
+    if (has16BitStorage != 0U) {
+        enable16Bit.pNext = (void*)devNext;
+        devNext = &enable16Bit;
+    }
+
     VkDeviceCreateInfo devInfo;
     memset(&devInfo, 0, sizeof(devInfo));
     devInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    if (has16BitStorage != 0U) {
-        devInfo.pNext = &enable16Bit;
-    }
+    devInfo.pNext = devNext;
     devInfo.queueCreateInfoCount = 1;
     devInfo.pQueueCreateInfos = &queueInfo;
     devInfo.enabledExtensionCount = enabledDevExtCount;
@@ -712,6 +835,10 @@ int nn_vk_open(
     outInfo->has16BitStorage = has16BitStorage;
     outInfo->hasCooperativeMatrix = hasCoopMat;
     outInfo->isUMA = (ctx->umaMemType >= 0) ? 1U : 0U;
+    outInfo->coopMatPropCount = coopMatPropCount;
+    if (coopMatPropCount > 0U) {
+        memcpy(outInfo->coopMatProps, coopMatPropsOut, coopMatPropCount * sizeof(nn_vk_coop_mat_prop));
+    }
 
     *outCtx = ctx;
     return 0;

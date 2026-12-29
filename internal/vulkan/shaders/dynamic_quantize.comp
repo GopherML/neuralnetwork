@@ -1,0 +1,201 @@
+#version 450
+
+// Per-tensor dynamic uint8 quantization matching ONNX DynamicQuantizeLinear
+// with zero CPU readback. Mirrors Metal's 3-stage pipeline:
+//   1. MODE_REDUCE1: workgroup min/max reduction over Float32 input (includes 0.0).
+//      When numGroups == 1, writes scaleOut[0] and partials[1] = vec2(scale, zp).
+//      Otherwise writes partials[tgid] = vec2(groupMin, groupMax).
+//   2. MODE_REDUCE2: single-workgroup reduction over partials[0..numGroups-1],
+//      writes scaleOut[0] and partials[numGroups] = vec2(scale, zp).
+//   3. MODE_APPLY: reads partials[numGroups] and writes
+//      clamp(roundEven(x / scale) + zp, 0, 255) - zp (or 0 when scale == 0)
+//      to shiftedDst (Float32 or Float16).
+
+#if defined(MODE_REDUCE1)
+// Shared memory: 256 * 4 * 2 = 2048 bytes (< 16 KB).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer PartialsBuf {
+    vec2 partials[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer ScaleOutBuf {
+    float scaleOut[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint count;
+    uint numGroups;
+} pc;
+
+shared float sMin[256];
+shared float sMax[256];
+
+void main() {
+    uint tgid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint stride = pc.numGroups * 256u;
+
+    float localMin = 0.0;
+    float localMax = 0.0;
+    for (uint i = tgid * 256u + tid; i < pc.count; i += stride) {
+        float v = src[i];
+        localMin = min(localMin, v);
+        localMax = max(localMax, v);
+    }
+
+    sMin[tid] = localMin;
+    sMax[tid] = localMax;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            sMin[tid] = min(sMin[tid], sMin[tid + offset]);
+            sMax[tid] = max(sMax[tid], sMax[tid + offset]);
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float gMin = sMin[0];
+        float gMax = sMax[0];
+        if (pc.numGroups == 1u) {
+            precise float scale = (gMax - gMin) / 255.0;
+            float zp = 0.0;
+            if (scale == 0.0) {
+                scale = 0.0;
+                zp = 0.0;
+            } else {
+                precise float negMinOverScale = -gMin / scale;
+                zp = clamp(roundEven(negMinOverScale), 0.0, 255.0);
+            }
+            scaleOut[0] = scale;
+            partials[1] = vec2(scale, zp);
+        } else {
+            partials[tgid] = vec2(gMin, gMax);
+        }
+    }
+}
+
+#elif defined(MODE_REDUCE2)
+// Shared memory: 256 * 4 * 2 = 2048 bytes (< 16 KB).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer PartialsBuf {
+    vec2 partials[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer ScaleOutBuf {
+    float scaleOut[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint count;
+    uint numGroups;
+} pc;
+
+shared float sMin[256];
+shared float sMax[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    float localMin = 0.0;
+    float localMax = 0.0;
+    for (uint i = tid; i < pc.numGroups; i += 256u) {
+        vec2 p = partials[i];
+        localMin = min(localMin, p.x);
+        localMax = max(localMax, p.y);
+    }
+
+    sMin[tid] = localMin;
+    sMax[tid] = localMax;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (tid < offset) {
+            sMin[tid] = min(sMin[tid], sMin[tid + offset]);
+            sMax[tid] = max(sMax[tid], sMax[tid + offset]);
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float finalMin = sMin[0];
+        float finalMax = sMax[0];
+        precise float scale = (finalMax - finalMin) / 255.0;
+        float zp = 0.0;
+        if (scale == 0.0) {
+            scale = 0.0;
+            zp = 0.0;
+        } else {
+            precise float negMinOverScale = -finalMin / scale;
+            zp = clamp(roundEven(negMinOverScale), 0.0, 255.0);
+        }
+        scaleOut[0] = scale;
+        partials[pc.numGroups] = vec2(scale, zp);
+    }
+}
+
+#elif defined(MODE_APPLY)
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define DST_T uint16_t
+uint nn_f32_to_f16_bits(float x) {
+    uint raw = floatBitsToUint(x);
+    if ((raw & 0x7fffffffu) > 0x7f800000u) {
+        return ((raw >> 16u) & 0x8000u) | 0x7e00u | ((raw >> 13u) & 0x03ffu);
+    }
+    return packHalf2x16(vec2(x, 0.0)) & 0xffffu;
+}
+#define STORE_DST(v) uint16_t(nn_f32_to_f16_bits(v))
+#else
+#define DST_T float
+#define STORE_DST(v) (v)
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    float src[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer PartialsBuf {
+    vec2 partials[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    DST_T dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint count;
+    uint numGroups;
+    uint gridX;
+} pc;
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint idx = wg * 256u + gl_LocalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    vec2 qp = partials[pc.numGroups];
+    float scale = qp.x;
+    float zp = qp.y;
+    float outVal = 0.0;
+    if (scale != 0.0) {
+        float q = clamp(roundEven(src[idx] / scale) + zp, 0.0, 255.0);
+        outVal = q - zp;
+    }
+    dst[idx] = STORE_DST(outVal);
+}
+#else
+#error "Define MODE_REDUCE1, MODE_REDUCE2, or MODE_APPLY"
+#endif

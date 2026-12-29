@@ -110,6 +110,7 @@ void main() {
         barrier();
     }
     float shiftedMean = sdata[0] / float(pc.width);
+    barrier();
 
     float localVar = 0.0;
     for (uint i = tid; i < pc.width; i += 256u) {

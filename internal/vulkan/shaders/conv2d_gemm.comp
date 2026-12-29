@@ -7,23 +7,22 @@
 
 #ifdef IN_F16
 #define IN_T uint16_t
-#define LOAD_IN(v) unpackHalf2x16(uint(v)).x
 #else
 #define IN_T float
-#define LOAD_IN(v) (v)
 #endif
 
 #ifdef OUT_F16
 #define OUT_T uint16_t
-#define STORE_OUT(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
 #else
 #define OUT_T float
-#define STORE_OUT(v) (v)
 #endif
 
 // Tiled implicit-GEMM NCHW 2D cross-correlation.
 // 32x32 output tile (M=outH*outW, N=outChannels/groups) computed by 16x16 workgroup, BK=16.
 // Shared memory: (32*17 + 16*33) * 4 = 4288 bytes (< 24 KB).
+// Both tileA (spatial pixels along lx) and tileB (k along lx) perform coalesced loads,
+// and FP16 paths pair unpackHalf2x16 / packHalf2x16 while staying Vulkan 1.2 clean
+// (no OpCapability Float16 / Int16).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
@@ -39,6 +38,7 @@ layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
     uint16_t biasRaw[];
 };
 
+#if !defined(IN_F16)
 float loadWeight(uint idx, uint dtype) {
     if (dtype == 1u) {
         return unpackHalf2x16(uint(weightRaw[idx])).x;
@@ -50,6 +50,7 @@ float loadWeight(uint idx, uint dtype) {
     uint hi = uint(weightRaw[2u * idx + 1u]);
     return uintBitsToFloat(lo | (hi << 16u));
 }
+#endif
 
 float loadBias(uint idx, uint dtype) {
     if (dtype == 1u) {
@@ -146,23 +147,34 @@ void main() {
     uint baseRow = gl_WorkGroupID.y * 32u;
     uint baseCol = gl_WorkGroupID.x * 32u;
 
-    uint row0 = baseRow + ly;
-    uint row1 = row0 + 16u;
-    uint col0 = baseCol + lx;
-    uint col1 = col0 + 16u;
+    // Coalesced tileA load coordinates: lx varies across consecutive spatial pixels,
+    // ly varies across k so (ic, kh, kw) are uniform across lx=0..15.
+    uint loadRow0 = baseRow + lx;
+    uint loadRow1 = loadRow0 + 16u;
+    bool validR0 = (loadRow0 < outSpatial);
+    bool validR1 = (loadRow1 < outSpatial);
 
-    uint oh0 = (row0 < outSpatial) ? (row0 / pc.outW) : 0u;
-    uint ow0 = (row0 < outSpatial) ? (row0 - oh0 * pc.outW) : 0u;
+    uint oh0 = validR0 ? (loadRow0 / pc.outW) : 0u;
+    uint ow0 = validR0 ? (loadRow0 - oh0 * pc.outW) : 0u;
     int baseH0 = int(oh0) * int(pc.strideH) - int(pc.padTop);
     int baseW0 = int(ow0) * int(pc.strideW) - int(pc.padLeft);
 
-    uint oh1 = (row1 < outSpatial) ? (row1 / pc.outW) : 0u;
-    uint ow1 = (row1 < outSpatial) ? (row1 - oh1 * pc.outW) : 0u;
+    uint oh1 = validR1 ? (loadRow1 / pc.outW) : 0u;
+    uint ow1 = validR1 ? (loadRow1 - oh1 * pc.outW) : 0u;
     int baseH1 = int(oh1) * int(pc.strideH) - int(pc.padTop);
     int baseW1 = int(ow1) * int(pc.strideW) - int(pc.padLeft);
 
-    uint inBatchGroupBase = (n * pc.inChannels + g * inChannelsPerGroup) * inSpatial;
+    // Coalesced tileB load coordinates: lx varies along contiguous kTotal,
+    // ly selects output channels.
+    uint wOc0 = baseCol + ly;
+    uint wOc1 = wOc0 + 16u;
     uint wGroupOcBase = g * outChannelsPerGroup;
+    uint wRow0Base = (wGroupOcBase + wOc0) * kTotal;
+    uint wRow1Base = (wGroupOcBase + wOc1) * kTotal;
+    bool validW0 = (wOc0 < outChannelsPerGroup);
+    bool validW1 = (wOc1 < outChannelsPerGroup);
+
+    uint inBatchGroupBase = (n * pc.inChannels + g * inChannelsPerGroup) * inSpatial;
     int iInH = int(pc.inH);
     int iInW = int(pc.inW);
     int iDilH = int(pc.dilationH);
@@ -174,7 +186,7 @@ void main() {
     float acc11 = 0.0;
 
     for (uint kTile = 0u; kTile < kTotal; kTile += 16u) {
-        uint ak = kTile + lx;
+        uint ak = kTile + ly;
         if (ak < kTotal) {
             uint ic = ak / kernelSpatial;
             uint kRem = ak - ic * kernelSpatial;
@@ -186,27 +198,48 @@ void main() {
 
             int ih0 = baseH0 + dH;
             int iw0 = baseW0 + dW;
-            tileA[ly][lx] = (row0 < outSpatial && ih0 >= 0 && ih0 < iInH && iw0 >= 0 && iw0 < iInW)
-                ? LOAD_IN(inData[icBase + uint(ih0) * pc.inW + uint(iw0)])
-                : 0.0;
-
             int ih1 = baseH1 + dH;
             int iw1 = baseW1 + dW;
-            tileA[ly + 16u][lx] = (row1 < outSpatial && ih1 >= 0 && ih1 < iInH && iw1 >= 0 && iw1 < iInW)
-                ? LOAD_IN(inData[icBase + uint(ih1) * pc.inW + uint(iw1)])
+
+#ifdef IN_F16
+            uint h0 = (validR0 && ih0 >= 0 && ih0 < iInH && iw0 >= 0 && iw0 < iInW)
+                ? uint(inData[icBase + uint(ih0) * pc.inW + uint(iw0)])
+                : 0u;
+            uint h1 = (validR1 && ih1 >= 0 && ih1 < iInH && iw1 >= 0 && iw1 < iInW)
+                ? uint(inData[icBase + uint(ih1) * pc.inW + uint(iw1)])
+                : 0u;
+            vec2 aPair = unpackHalf2x16(h0 | (h1 << 16u));
+            tileA[lx][ly] = aPair.x;
+            tileA[lx + 16u][ly] = aPair.y;
+#else
+            tileA[lx][ly] = (validR0 && ih0 >= 0 && ih0 < iInH && iw0 >= 0 && iw0 < iInW)
+                ? inData[icBase + uint(ih0) * pc.inW + uint(iw0)]
                 : 0.0;
+            tileA[lx + 16u][ly] = (validR1 && ih1 >= 0 && ih1 < iInH && iw1 >= 0 && iw1 < iInW)
+                ? inData[icBase + uint(ih1) * pc.inW + uint(iw1)]
+                : 0.0;
+#endif
         } else {
-            tileA[ly][lx] = 0.0;
-            tileA[ly + 16u][lx] = 0.0;
+            tileA[lx][ly] = 0.0;
+            tileA[lx + 16u][ly] = 0.0;
         }
 
-        uint bk = kTile + ly;
-        tileB[ly][lx] = (bk < kTotal && col0 < outChannelsPerGroup)
-            ? loadWeight((wGroupOcBase + col0) * kTotal + bk, pc.weightDType)
+        uint bk = kTile + lx;
+#ifdef IN_F16
+        bool validBk = (bk < kTotal);
+        uint wh0 = (validBk && validW0) ? uint(weightRaw[wRow0Base + bk]) : 0u;
+        uint wh1 = (validBk && validW1) ? uint(weightRaw[wRow1Base + bk]) : 0u;
+        vec2 wPair = unpackHalf2x16(wh0 | (wh1 << 16u));
+        tileB[lx][ly] = wPair.x;
+        tileB[lx][ly + 16u] = wPair.y;
+#else
+        tileB[lx][ly] = (bk < kTotal && validW0)
+            ? loadWeight(wRow0Base + bk, pc.weightDType)
             : 0.0;
-        tileB[ly][lx + 16u] = (bk < kTotal && col1 < outChannelsPerGroup)
-            ? loadWeight((wGroupOcBase + col1) * kTotal + bk, pc.weightDType)
+        tileB[lx][ly + 16u] = (bk < kTotal && validW1)
+            ? loadWeight(wRow1Base + bk, pc.weightDType)
             : 0.0;
+#endif
 
         barrier();
 
@@ -215,15 +248,19 @@ void main() {
             float a1 = tileA[ly + 16u][k];
             float b0 = tileB[k][lx];
             float b1 = tileB[k][lx + 16u];
-            acc00 += a0 * b0;
-            acc01 += a0 * b1;
-            acc10 += a1 * b0;
-            acc11 += a1 * b1;
+            acc00 = fma(a0, b0, acc00);
+            acc01 = fma(a0, b1, acc01);
+            acc10 = fma(a1, b0, acc10);
+            acc11 = fma(a1, b1, acc11);
         }
 
         barrier();
     }
 
+    uint row0 = baseRow + ly;
+    uint row1 = row0 + 16u;
+    uint col0 = baseCol + lx;
+    uint col1 = col0 + 16u;
     uint oc0 = wGroupOcBase + col0;
     uint oc1 = wGroupOcBase + col1;
     uint outBatchBase = n * pc.outChannels;
@@ -231,20 +268,38 @@ void main() {
     float bias0 = (pc.hasBias != 0u && col0 < outChannelsPerGroup) ? loadBias(oc0, pc.biasDType) : 0.0;
     float bias1 = (pc.hasBias != 0u && col1 < outChannelsPerGroup) ? loadBias(oc1, pc.biasDType) : 0.0;
 
+    float v00 = activate((pc.hasBias != 0u) ? (acc00 + bias0) : acc00, pc.activation);
+    float v01 = activate((pc.hasBias != 0u) ? (acc01 + bias1) : acc01, pc.activation);
+    float v10 = activate((pc.hasBias != 0u) ? (acc10 + bias0) : acc10, pc.activation);
+    float v11 = activate((pc.hasBias != 0u) ? (acc11 + bias1) : acc11, pc.activation);
+
+#ifdef OUT_F16
+    uint p0 = packHalf2x16(vec2(v00, v01));
+    uint p1 = packHalf2x16(vec2(v10, v11));
     if (row0 < outSpatial && col0 < outChannelsPerGroup) {
-        float v = (pc.hasBias != 0u) ? (acc00 + bias0) : acc00;
-        outData[(outBatchBase + oc0) * outSpatial + row0] = STORE_OUT(activate(v, pc.activation));
+        outData[(outBatchBase + oc0) * outSpatial + row0] = uint16_t(p0 & 0xffffu);
     }
     if (row0 < outSpatial && col1 < outChannelsPerGroup) {
-        float v = (pc.hasBias != 0u) ? (acc01 + bias1) : acc01;
-        outData[(outBatchBase + oc1) * outSpatial + row0] = STORE_OUT(activate(v, pc.activation));
+        outData[(outBatchBase + oc1) * outSpatial + row0] = uint16_t(p0 >> 16u);
     }
     if (row1 < outSpatial && col0 < outChannelsPerGroup) {
-        float v = (pc.hasBias != 0u) ? (acc10 + bias0) : acc10;
-        outData[(outBatchBase + oc0) * outSpatial + row1] = STORE_OUT(activate(v, pc.activation));
+        outData[(outBatchBase + oc0) * outSpatial + row1] = uint16_t(p1 & 0xffffu);
     }
     if (row1 < outSpatial && col1 < outChannelsPerGroup) {
-        float v = (pc.hasBias != 0u) ? (acc11 + bias1) : acc11;
-        outData[(outBatchBase + oc1) * outSpatial + row1] = STORE_OUT(activate(v, pc.activation));
+        outData[(outBatchBase + oc1) * outSpatial + row1] = uint16_t(p1 >> 16u);
     }
+#else
+    if (row0 < outSpatial && col0 < outChannelsPerGroup) {
+        outData[(outBatchBase + oc0) * outSpatial + row0] = v00;
+    }
+    if (row0 < outSpatial && col1 < outChannelsPerGroup) {
+        outData[(outBatchBase + oc1) * outSpatial + row0] = v01;
+    }
+    if (row1 < outSpatial && col0 < outChannelsPerGroup) {
+        outData[(outBatchBase + oc0) * outSpatial + row1] = v10;
+    }
+    if (row1 < outSpatial && col1 < outChannelsPerGroup) {
+        outData[(outBatchBase + oc1) * outSpatial + row1] = v11;
+    }
+#endif
 }
