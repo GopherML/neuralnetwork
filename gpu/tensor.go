@@ -6,19 +6,32 @@ import (
 	"slices"
 )
 
-func newTensor(device *deviceState, dtype DType, shape []int64, count, bytes uint64, buffer allocation) (out *Tensor) {
-	var storage tensorStorage
-	storage.device = device
-	storage.dtype = dtype
-	storage.count = count
-	storage.bytes = bytes
-	storage.buffer = buffer
-	storage.liveHandles = 1
+const inlineTensorShapeRank = 6
 
-	var state tensorState
-	state.storage = &storage
-	state.shape = slices.Clone(shape)
-	return &Tensor{state: &state}
+type tensorHandle struct {
+	tensor Tensor
+	state  tensorState
+}
+
+type ownedTensorHandle struct {
+	tensor  Tensor
+	state   tensorState
+	storage tensorStorage
+}
+
+func newTensor(device *deviceState, dtype DType, shape []int64, count, bytes uint64, buffer allocation) (out *Tensor) {
+	var h ownedTensorHandle
+	h.storage.device = device
+	h.storage.dtype = dtype
+	h.storage.count = count
+	h.storage.bytes = bytes
+	h.storage.buffer = buffer
+	h.storage.liveHandles = 1
+
+	h.state.storage = &h.storage
+	h.state.setShape(shape)
+	h.tensor.state = &h.state
+	return &h.tensor
 }
 
 // Tensor references one contiguous row-major allocation on its creating device.
@@ -44,9 +57,38 @@ type tensorStorage struct {
 }
 
 type tensorState struct {
-	storage *tensorStorage
-	shape   []int64 // Immutable. The creating device protects closed and storage state.
-	closed  bool
+	storage    *tensorStorage
+	shape      []int64 // Immutable while live. The creating device protects closed and storage state.
+	shapeBuf   [inlineTensorShapeRank]int64
+	closed     bool
+	scopeOwned bool
+}
+
+func (s *tensorState) setShape(shape []int64) {
+	if len(shape) <= len(s.shapeBuf) {
+		n := copy(s.shapeBuf[:], shape)
+		s.shape = s.shapeBuf[:n]
+		return
+	}
+	s.shape = slices.Clone(shape)
+}
+
+func validateViewLayout(storage *tensorStorage, shape []int64) (err error) {
+	if !storage.dtype.Valid() {
+		return fmt.Errorf("gpu: view tensor: %w: unsupported tensor dtype %s", ErrInvalid, storage.dtype)
+	}
+	if storage.dtype.IsQuantized() {
+		return fmt.Errorf("gpu: view tensor: %w: quantized %s tensors do not support views", ErrInvalid, storage.dtype)
+	}
+
+	var count uint64
+	if count, _, err = tensorLayout(shape, storage.dtype, storage.device.maxBufferLength); err != nil {
+		return fmt.Errorf("gpu: view tensor: %w", err)
+	}
+	if count != storage.count {
+		return fmt.Errorf("gpu: view tensor: %w: view element count %d does not match tensor element count %d", ErrInvalid, count, storage.count)
+	}
+	return nil
 }
 
 // Shape returns a copy of the immutable dimensions, including after Close.
@@ -93,26 +135,16 @@ func (t *Tensor) View(shape []int64) (out *Tensor, err error) {
 	if state.closed {
 		return nil, ErrClosed
 	}
-	if !storage.dtype.Valid() {
-		return nil, fmt.Errorf("gpu: view tensor: %w: unsupported tensor dtype %s", ErrInvalid, storage.dtype)
-	}
-	if storage.dtype.IsQuantized() {
-		return nil, fmt.Errorf("gpu: view tensor: %w: quantized %s tensors do not support views", ErrInvalid, storage.dtype)
-	}
-
-	var count uint64
-	if count, _, err = tensorLayout(shape, storage.dtype, storage.device.maxBufferLength); err != nil {
-		return nil, fmt.Errorf("gpu: view tensor: %w", err)
-	}
-	if count != storage.count {
-		return nil, fmt.Errorf("gpu: view tensor: %w: view element count %d does not match tensor element count %d", ErrInvalid, count, storage.count)
+	if err = validateViewLayout(storage, shape); err != nil {
+		return nil, err
 	}
 
 	storage.liveHandles++
-	var view tensorState
-	view.storage = storage
-	view.shape = slices.Clone(shape)
-	return &Tensor{state: &view}, nil
+	var h tensorHandle
+	h.state.storage = storage
+	h.state.setShape(shape)
+	h.tensor.state = &h.state
+	return &h.tensor, nil
 }
 
 // Upload copies a full set of FP32 values before returning. It returns

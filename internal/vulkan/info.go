@@ -272,6 +272,9 @@ const (
 	// SDPA & AttentionMath & KVAppend
 	OpSDPAF32
 	OpSDPAF16
+	OpSDPA32F32
+	OpSDPA32D32F32
+	OpSDPA32F16
 	OpRMSNormF32
 	OpRMSNormW16
 	OpRotatePairsF32
@@ -381,8 +384,11 @@ const (
 	OpMatMulNTCoopMatF16
 	OpMatMulCoopMatF16F32
 	OpMatMulNTCoopMatF16F32
+	OpMatMulCoopMatF32F16F32
+	OpMatMulNTCoopMatF32F16F32
 	OpBatchedMatMulCoopMatF16
 	OpBatchedMatMulCoopMatF16F32
+	OpBatchedMatMulCoopMatF32F16F32
 	OpConv2DGemmCoopMatF16
 	OpConv2DGemmCoopMatF16OutF32
 	OpSDPACoopMatF16

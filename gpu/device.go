@@ -91,6 +91,7 @@ type deviceState struct {
 	children        int
 	closed          bool
 	leaseMapsPool   []map[*tensorStorage]tensorAccess
+	viewChunksPool  [][]tensorHandle
 }
 
 // NewFloat32 allocates an uninitialized contiguous row-major FP32 tensor.
