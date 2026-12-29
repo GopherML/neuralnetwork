@@ -7,15 +7,12 @@
 
 #ifdef A_F16
 #define A_T uint16_t
-#define LOAD_A(v) unpackHalf2x16(uint(v)).x
 #else
 #define A_T float
-#define LOAD_A(v) (v)
 #endif
 
 #if defined(B_F16)
 #define B_T uint16_t
-#define LOAD_B(v) unpackHalf2x16(uint(v)).x
 #elif defined(B_BF16)
 #define B_T uint16_t
 #define LOAD_B(v) uintBitsToFloat(uint(v) << 16u)
@@ -26,15 +23,14 @@
 
 #ifdef C_F16
 #define C_T uint16_t
-#define STORE_C(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
 #else
 #define C_T float
-#define STORE_C(v) (v)
 #endif
 
 // C[M, N] = A[K, M]^T * B[K, N]
-// 32x32 output tile computed by a 16x16 workgroup (2x2 per thread), K tile = 16.
-// Shared memory: (16*33 + 16*33) * 4 = 4224 bytes (well under 32 KiB limit).
+// 64x64 output tile computed by a 16x16 workgroup (4x4 register micro-tiling per thread), K tile = 16.
+// Shared memory: (16*65 + 16*65) * 4 = 8,320 bytes (< 16 KiB limit).
+// Stays Vulkan 1.2 clean (no OpCapability Float16 / Int16).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ABuf {
@@ -55,61 +51,164 @@ layout(std430, push_constant) uniform Push {
     uint K;
 } pc;
 
-shared float tileA[16][33];
-shared float tileB[16][33];
+shared float tileA[16][65];
+shared float tileB[16][65];
+
+#define MATMULLT_K_STEP(K_IDX) { \
+    float a0 = tileA[K_IDX][ly]; \
+    float a1 = tileA[K_IDX][ly + 16u]; \
+    float a2 = tileA[K_IDX][ly + 32u]; \
+    float a3 = tileA[K_IDX][ly + 48u]; \
+    float b0 = tileB[K_IDX][lx]; \
+    float b1 = tileB[K_IDX][lx + 16u]; \
+    float b2 = tileB[K_IDX][lx + 32u]; \
+    float b3 = tileB[K_IDX][lx + 48u]; \
+    acc00 = fma(a0, b0, acc00); \
+    acc01 = fma(a0, b1, acc01); \
+    acc02 = fma(a0, b2, acc02); \
+    acc03 = fma(a0, b3, acc03); \
+    acc10 = fma(a1, b0, acc10); \
+    acc11 = fma(a1, b1, acc11); \
+    acc12 = fma(a1, b2, acc12); \
+    acc13 = fma(a1, b3, acc13); \
+    acc20 = fma(a2, b0, acc20); \
+    acc21 = fma(a2, b1, acc21); \
+    acc22 = fma(a2, b2, acc22); \
+    acc23 = fma(a2, b3, acc23); \
+    acc30 = fma(a3, b0, acc30); \
+    acc31 = fma(a3, b1, acc31); \
+    acc32 = fma(a3, b2, acc32); \
+    acc33 = fma(a3, b3, acc33); \
+}
+
+#ifdef C_F16
+#define STORE_LT_ROW(R_IN, ROW, V0, V1, V2, V3) { \
+    if (R_IN) { \
+        uint cBase = (ROW) * pc.N; \
+        uint p01 = packHalf2x16(vec2((V0), (V1))); \
+        uint p23 = packHalf2x16(vec2((V2), (V3))); \
+        if (c0In) C[cBase + col0] = uint16_t(p01 & 0xffffu); \
+        if (c1In) C[cBase + col1] = uint16_t(p01 >> 16u); \
+        if (c2In) C[cBase + col2] = uint16_t(p23 & 0xffffu); \
+        if (c3In) C[cBase + col3] = uint16_t(p23 >> 16u); \
+    } \
+}
+#else
+#define STORE_LT_ROW(R_IN, ROW, V0, V1, V2, V3) { \
+    if (R_IN) { \
+        uint cBase = (ROW) * pc.N; \
+        if (c0In) C[cBase + col0] = (V0); \
+        if (c1In) C[cBase + col1] = (V1); \
+        if (c2In) C[cBase + col2] = (V2); \
+        if (c3In) C[cBase + col3] = (V3); \
+    } \
+}
+#endif
 
 void main() {
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
-    uint baseRow = gl_WorkGroupID.y * 32u;
-    uint baseCol = gl_WorkGroupID.x * 32u;
+    uint baseRow = gl_WorkGroupID.y * 64u;
+    uint baseCol = gl_WorkGroupID.x * 64u;
 
     uint row0 = baseRow + ly;
     uint row1 = row0 + 16u;
+    uint row2 = row0 + 32u;
+    uint row3 = row0 + 48u;
     uint col0 = baseCol + lx;
     uint col1 = col0 + 16u;
+    uint col2 = col0 + 32u;
+    uint col3 = col0 + 48u;
 
-    float acc00 = 0.0;
-    float acc01 = 0.0;
-    float acc10 = 0.0;
-    float acc11 = 0.0;
+    uint aRow0 = baseRow + lx;
+    uint aRow1 = aRow0 + 16u;
+    uint aRow2 = aRow0 + 32u;
+    uint aRow3 = aRow0 + 48u;
+
+    bool r0In = (row0 < pc.M);
+    bool r1In = (row1 < pc.M);
+    bool r2In = (row2 < pc.M);
+    bool r3In = (row3 < pc.M);
+    bool c0In = (col0 < pc.N);
+    bool c1In = (col1 < pc.N);
+    bool c2In = (col2 < pc.N);
+    bool c3In = (col3 < pc.N);
+    bool ar0In = (aRow0 < pc.M);
+    bool ar1In = (aRow1 < pc.M);
+    bool ar2In = (aRow2 < pc.M);
+    bool ar3In = (aRow3 < pc.M);
+
+    float acc00 = 0.0, acc01 = 0.0, acc02 = 0.0, acc03 = 0.0;
+    float acc10 = 0.0, acc11 = 0.0, acc12 = 0.0, acc13 = 0.0;
+    float acc20 = 0.0, acc21 = 0.0, acc22 = 0.0, acc23 = 0.0;
+    float acc30 = 0.0, acc31 = 0.0, acc32 = 0.0, acc33 = 0.0;
 
     for (uint kTile = 0u; kTile < pc.K; kTile += 16u) {
         uint kIdx = kTile + ly;
-        uint aRow0 = baseRow + lx;
-        uint aRow1 = aRow0 + 16u;
-        tileA[ly][lx] = (kIdx < pc.K && aRow0 < pc.M) ? LOAD_A(A[kIdx * pc.M + aRow0]) : 0.0;
-        tileA[ly][lx + 16u] = (kIdx < pc.K && aRow1 < pc.M) ? LOAD_A(A[kIdx * pc.M + aRow1]) : 0.0;
+        bool kIn = (kIdx < pc.K);
+        uint aOff = kIdx * pc.M;
+        uint bOff = kIdx * pc.N;
 
-        tileB[ly][lx] = (kIdx < pc.K && col0 < pc.N) ? LOAD_B(B[kIdx * pc.N + col0]) : 0.0;
-        tileB[ly][lx + 16u] = (kIdx < pc.K && col1 < pc.N) ? LOAD_B(B[kIdx * pc.N + col1]) : 0.0;
+#ifdef A_F16
+        uint ah0 = (kIn && ar0In) ? uint(A[aOff + aRow0]) : 0u;
+        uint ah1 = (kIn && ar1In) ? uint(A[aOff + aRow1]) : 0u;
+        uint ah2 = (kIn && ar2In) ? uint(A[aOff + aRow2]) : 0u;
+        uint ah3 = (kIn && ar3In) ? uint(A[aOff + aRow3]) : 0u;
+        vec2 aPair0 = unpackHalf2x16(ah0 | (ah1 << 16u));
+        vec2 aPair1 = unpackHalf2x16(ah2 | (ah3 << 16u));
+        tileA[ly][lx] = aPair0.x;
+        tileA[ly][lx + 16u] = aPair0.y;
+        tileA[ly][lx + 32u] = aPair1.x;
+        tileA[ly][lx + 48u] = aPair1.y;
+#else
+        tileA[ly][lx] = (kIn && ar0In) ? A[aOff + aRow0] : 0.0;
+        tileA[ly][lx + 16u] = (kIn && ar1In) ? A[aOff + aRow1] : 0.0;
+        tileA[ly][lx + 32u] = (kIn && ar2In) ? A[aOff + aRow2] : 0.0;
+        tileA[ly][lx + 48u] = (kIn && ar3In) ? A[aOff + aRow3] : 0.0;
+#endif
+
+#ifdef B_F16
+        uint bh0 = (kIn && c0In) ? uint(B[bOff + col0]) : 0u;
+        uint bh1 = (kIn && c1In) ? uint(B[bOff + col1]) : 0u;
+        uint bh2 = (kIn && c2In) ? uint(B[bOff + col2]) : 0u;
+        uint bh3 = (kIn && c3In) ? uint(B[bOff + col3]) : 0u;
+        vec2 bPair0 = unpackHalf2x16(bh0 | (bh1 << 16u));
+        vec2 bPair1 = unpackHalf2x16(bh2 | (bh3 << 16u));
+        tileB[ly][lx] = bPair0.x;
+        tileB[ly][lx + 16u] = bPair0.y;
+        tileB[ly][lx + 32u] = bPair1.x;
+        tileB[ly][lx + 48u] = bPair1.y;
+#else
+        tileB[ly][lx] = (kIn && c0In) ? LOAD_B(B[bOff + col0]) : 0.0;
+        tileB[ly][lx + 16u] = (kIn && c1In) ? LOAD_B(B[bOff + col1]) : 0.0;
+        tileB[ly][lx + 32u] = (kIn && c2In) ? LOAD_B(B[bOff + col2]) : 0.0;
+        tileB[ly][lx + 48u] = (kIn && c3In) ? LOAD_B(B[bOff + col3]) : 0.0;
+#endif
 
         barrier();
 
-        for (uint k = 0u; k < 16u; ++k) {
-            float a0 = tileA[k][ly];
-            float a1 = tileA[k][ly + 16u];
-            float b0 = tileB[k][lx];
-            float b1 = tileB[k][lx + 16u];
-            acc00 += a0 * b0;
-            acc01 += a0 * b1;
-            acc10 += a1 * b0;
-            acc11 += a1 * b1;
-        }
+        MATMULLT_K_STEP(0u);
+        MATMULLT_K_STEP(1u);
+        MATMULLT_K_STEP(2u);
+        MATMULLT_K_STEP(3u);
+        MATMULLT_K_STEP(4u);
+        MATMULLT_K_STEP(5u);
+        MATMULLT_K_STEP(6u);
+        MATMULLT_K_STEP(7u);
+        MATMULLT_K_STEP(8u);
+        MATMULLT_K_STEP(9u);
+        MATMULLT_K_STEP(10u);
+        MATMULLT_K_STEP(11u);
+        MATMULLT_K_STEP(12u);
+        MATMULLT_K_STEP(13u);
+        MATMULLT_K_STEP(14u);
+        MATMULLT_K_STEP(15u);
 
         barrier();
     }
 
-    if (row0 < pc.M && col0 < pc.N) {
-        C[row0 * pc.N + col0] = STORE_C(acc00);
-    }
-    if (row0 < pc.M && col1 < pc.N) {
-        C[row0 * pc.N + col1] = STORE_C(acc01);
-    }
-    if (row1 < pc.M && col0 < pc.N) {
-        C[row1 * pc.N + col0] = STORE_C(acc10);
-    }
-    if (row1 < pc.M && col1 < pc.N) {
-        C[row1 * pc.N + col1] = STORE_C(acc11);
-    }
+    STORE_LT_ROW(r0In, row0, acc00, acc01, acc02, acc03);
+    STORE_LT_ROW(r1In, row1, acc10, acc11, acc12, acc13);
+    STORE_LT_ROW(r2In, row2, acc20, acc21, acc22, acc23);
+    STORE_LT_ROW(r3In, row3, acc30, acc31, acc32, acc33);
 }

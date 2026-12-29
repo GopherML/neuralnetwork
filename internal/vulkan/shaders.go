@@ -215,9 +215,13 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpDynamicQuantizeApplyF16: {file: "shaders/dynamic_quantize_apply_f16.spv", bindings: 3, needs16Bit: true},
 
 	// Wave V3 Tier-B: VK_KHR_cooperative_matrix FP16->FP32 Tensor Core Kernels
-	OpMatMulCoopMatF16:        {file: "shaders/matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
-	OpMatMulNTCoopMatF16:      {file: "shaders/matmul_nt_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
-	OpMatMulCoopMatF16F32:     {file: "shaders/matmul_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
-	OpMatMulNTCoopMatF16F32:   {file: "shaders/matmul_nt_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
-	OpBatchedMatMulCoopMatF16: {file: "shaders/batched_matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulCoopMatF16:           {file: "shaders/matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulNTCoopMatF16:         {file: "shaders/matmul_nt_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulCoopMatF16F32:        {file: "shaders/matmul_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulNTCoopMatF16F32:      {file: "shaders/matmul_nt_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpBatchedMatMulCoopMatF16:    {file: "shaders/batched_matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpBatchedMatMulCoopMatF16F32: {file: "shaders/batched_matmul_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpConv2DGemmCoopMatF16:       {file: "shaders/conv2d_gemm_coopmat_f16.spv", bindings: 4, needs16Bit: true, needsCoopMatFP16: true},
+	OpConv2DGemmCoopMatF16OutF32: {file: "shaders/conv2d_gemm_coopmat_f16_out_f32.spv", bindings: 4, needs16Bit: true, needsCoopMatFP16: true},
+	OpSDPACoopMatF16:             {file: "shaders/sdpa_coopmat_f16.spv", bindings: 5, needs16Bit: true, needsCoopMatFP16: true},
 }

@@ -5,19 +5,20 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define IO_T uint16_t
 #define LOAD_IO(v) unpackHalf2x16(uint(v)).x
-#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
 #else
 #define IO_T float
 #define LOAD_IO(v) (v)
-#define STORE_IO(v) (v)
 #endif
 
 // FlashAttention-style tiled online-softmax SDPA:
 //   softmax(Q * K^T * scale + mask) * V
-// Br = 16 query rows, Bc = 16 key/value rows, Bd = 64 head-dim chunk.
+// Br = 16 query rows, Bc = 32 key/value rows, Bd = 64 head-dim chunk.
+// 16x16 workgroup: 2 K scores/thread (reusing sQ registers across 2 keys), 4-wide unrolled FMAs,
+// paired unpackHalf2x16 / packHalf2x16 for FP16, 5 barriers per 32 keys (down from 12).
 // Supports arbitrary Batch, Heads, SeqQ, SeqK, HeadDim <= 256, ValueDim <= 256,
 // optional broadcastable additive float mask, FP32/FP16 with FP32 accumulation.
-// Shared memory: (16*65 + 16*65 + 16*17 + 16*17) * 4 = 10,496 bytes (< 24 KB).
+// Shared memory: (16*65 + 32*65 + 16*33) * 4 = 14,592 bytes (< 16 KiB).
+// Stays Vulkan 1.2 clean (no OpCapability Float16 / Int16).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf {
@@ -53,9 +54,114 @@ layout(std430, push_constant) uniform Push {
 } pc;
 
 shared float sQ[16][65];
-shared float sKV[16][65];
-shared float sS[16][17];
-shared float sP[16][17];
+shared float sKV[32][65];
+shared float sSP[16][33];
+
+#ifdef USE_F16
+#define LOAD_Q_TILE(D_BASE) { \
+    bool cIn = ((D_BASE) + loadC < pc.headDim); \
+    uint col = (D_BASE) + loadC; \
+    uint r0 = qTileBase + loadR; \
+    uint r1 = r0 + 4u; \
+    uint r2 = r0 + 8u; \
+    uint r3 = r0 + 12u; \
+    uint h0 = (r0 < pc.seqQ && cIn) ? uint(qData[qHeadBase + r0 * pc.headDim + col]) : 0u; \
+    uint h1 = (r1 < pc.seqQ && cIn) ? uint(qData[qHeadBase + r1 * pc.headDim + col]) : 0u; \
+    uint h2 = (r2 < pc.seqQ && cIn) ? uint(qData[qHeadBase + r2 * pc.headDim + col]) : 0u; \
+    uint h3 = (r3 < pc.seqQ && cIn) ? uint(qData[qHeadBase + r3 * pc.headDim + col]) : 0u; \
+    vec2 p0 = unpackHalf2x16(h0 | (h1 << 16u)); \
+    vec2 p1 = unpackHalf2x16(h2 | (h3 << 16u)); \
+    sQ[loadR][loadC] = p0.x; \
+    sQ[loadR + 4u][loadC] = p0.y; \
+    sQ[loadR + 8u][loadC] = p1.x; \
+    sQ[loadR + 12u][loadC] = p1.y; \
+}
+
+#define LOAD_KV_TILE(BUF, HEAD_BASE, STRIDE, DIM_LIMIT, COL_BASE) { \
+    uint col = (COL_BASE) + loadC; \
+    bool cIn = (col < (DIM_LIMIT)); \
+    uint b0 = (HEAD_BASE) + (kBase + loadR) * (STRIDE) + col; \
+    uint step4 = 4u * (STRIDE); \
+    uint h0 = (loadR < tileK && cIn) ? uint(BUF[b0]) : 0u; \
+    uint h1 = (loadR + 4u < tileK && cIn) ? uint(BUF[b0 + step4]) : 0u; \
+    uint h2 = (loadR + 8u < tileK && cIn) ? uint(BUF[b0 + 2u * step4]) : 0u; \
+    uint h3 = (loadR + 12u < tileK && cIn) ? uint(BUF[b0 + 3u * step4]) : 0u; \
+    uint h4 = (loadR + 16u < tileK && cIn) ? uint(BUF[b0 + 4u * step4]) : 0u; \
+    uint h5 = (loadR + 20u < tileK && cIn) ? uint(BUF[b0 + 5u * step4]) : 0u; \
+    uint h6 = (loadR + 24u < tileK && cIn) ? uint(BUF[b0 + 6u * step4]) : 0u; \
+    uint h7 = (loadR + 28u < tileK && cIn) ? uint(BUF[b0 + 7u * step4]) : 0u; \
+    vec2 p0 = unpackHalf2x16(h0 | (h1 << 16u)); \
+    vec2 p1 = unpackHalf2x16(h2 | (h3 << 16u)); \
+    vec2 p2 = unpackHalf2x16(h4 | (h5 << 16u)); \
+    vec2 p3 = unpackHalf2x16(h6 | (h7 << 16u)); \
+    sKV[loadR][loadC] = p0.x; \
+    sKV[loadR + 4u][loadC] = p0.y; \
+    sKV[loadR + 8u][loadC] = p1.x; \
+    sKV[loadR + 12u][loadC] = p1.y; \
+    sKV[loadR + 16u][loadC] = p2.x; \
+    sKV[loadR + 20u][loadC] = p2.y; \
+    sKV[loadR + 24u][loadC] = p3.x; \
+    sKV[loadR + 28u][loadC] = p3.y; \
+}
+
+#define STORE_OUT_VEC4(BASE_COL, VEC) { \
+    vec4 sv = (VEC) * invSum; \
+    uint p01 = packHalf2x16(sv.xy); \
+    uint p23 = packHalf2x16(sv.zw); \
+    if ((BASE_COL) + lx < pc.valueDim) outData[outRow + (BASE_COL) + lx] = uint16_t(p01 & 0xffffu); \
+    if ((BASE_COL) + 16u + lx < pc.valueDim) outData[outRow + (BASE_COL) + 16u + lx] = uint16_t(p01 >> 16u); \
+    if ((BASE_COL) + 32u + lx < pc.valueDim) outData[outRow + (BASE_COL) + 32u + lx] = uint16_t(p23 & 0xffffu); \
+    if ((BASE_COL) + 48u + lx < pc.valueDim) outData[outRow + (BASE_COL) + 48u + lx] = uint16_t(p23 >> 16u); \
+}
+#else
+#define LOAD_Q_TILE(D_BASE) { \
+    uint col = (D_BASE) + loadC; \
+    bool cIn = (col < pc.headDim); \
+    uint r0 = qTileBase + loadR; \
+    sQ[loadR][loadC] = (r0 < pc.seqQ && cIn) ? qData[qHeadBase + r0 * pc.headDim + col] : 0.0; \
+    sQ[loadR + 4u][loadC] = (r0 + 4u < pc.seqQ && cIn) ? qData[qHeadBase + (r0 + 4u) * pc.headDim + col] : 0.0; \
+    sQ[loadR + 8u][loadC] = (r0 + 8u < pc.seqQ && cIn) ? qData[qHeadBase + (r0 + 8u) * pc.headDim + col] : 0.0; \
+    sQ[loadR + 12u][loadC] = (r0 + 12u < pc.seqQ && cIn) ? qData[qHeadBase + (r0 + 12u) * pc.headDim + col] : 0.0; \
+}
+
+#define LOAD_KV_TILE(BUF, HEAD_BASE, STRIDE, DIM_LIMIT, COL_BASE) { \
+    uint col = (COL_BASE) + loadC; \
+    bool cIn = (col < (DIM_LIMIT)); \
+    uint b0 = (HEAD_BASE) + (kBase + loadR) * (STRIDE) + col; \
+    uint step4 = 4u * (STRIDE); \
+    sKV[loadR][loadC] = (loadR < tileK && cIn) ? BUF[b0] : 0.0; \
+    sKV[loadR + 4u][loadC] = (loadR + 4u < tileK && cIn) ? BUF[b0 + step4] : 0.0; \
+    sKV[loadR + 8u][loadC] = (loadR + 8u < tileK && cIn) ? BUF[b0 + 2u * step4] : 0.0; \
+    sKV[loadR + 12u][loadC] = (loadR + 12u < tileK && cIn) ? BUF[b0 + 3u * step4] : 0.0; \
+    sKV[loadR + 16u][loadC] = (loadR + 16u < tileK && cIn) ? BUF[b0 + 4u * step4] : 0.0; \
+    sKV[loadR + 20u][loadC] = (loadR + 20u < tileK && cIn) ? BUF[b0 + 5u * step4] : 0.0; \
+    sKV[loadR + 24u][loadC] = (loadR + 24u < tileK && cIn) ? BUF[b0 + 6u * step4] : 0.0; \
+    sKV[loadR + 28u][loadC] = (loadR + 28u < tileK && cIn) ? BUF[b0 + 7u * step4] : 0.0; \
+}
+
+#define STORE_OUT_VEC4(BASE_COL, VEC) { \
+    vec4 sv = (VEC) * invSum; \
+    if ((BASE_COL) + lx < pc.valueDim) outData[outRow + (BASE_COL) + lx] = sv.x; \
+    if ((BASE_COL) + 16u + lx < pc.valueDim) outData[outRow + (BASE_COL) + 16u + lx] = sv.y; \
+    if ((BASE_COL) + 32u + lx < pc.valueDim) outData[outRow + (BASE_COL) + 32u + lx] = sv.z; \
+    if ((BASE_COL) + 48u + lx < pc.valueDim) outData[outRow + (BASE_COL) + 48u + lx] = sv.w; \
+}
+#endif
+
+#define ACCUM_PV_TILE(DEST_ACC) { \
+    vec4 pvAcc = vec4(0.0); \
+    for (uint c = 0u; c < cLimit; c += 4u) { \
+        float p0 = sSP[ly][c]; \
+        float p1 = sSP[ly][c + 1u]; \
+        float p2 = sSP[ly][c + 2u]; \
+        float p3 = sSP[ly][c + 3u]; \
+        pvAcc = fma(vec4(p0), vec4(sKV[c][lx],      sKV[c][lx + 16u],      sKV[c][lx + 32u],      sKV[c][lx + 48u]),      pvAcc); \
+        pvAcc = fma(vec4(p1), vec4(sKV[c + 1u][lx], sKV[c + 1u][lx + 16u], sKV[c + 1u][lx + 32u], sKV[c + 1u][lx + 48u]), pvAcc); \
+        pvAcc = fma(vec4(p2), vec4(sKV[c + 2u][lx], sKV[c + 2u][lx + 16u], sKV[c + 2u][lx + 32u], sKV[c + 2u][lx + 48u]), pvAcc); \
+        pvAcc = fma(vec4(p3), vec4(sKV[c + 3u][lx], sKV[c + 3u][lx + 16u], sKV[c + 3u][lx + 32u], sKV[c + 3u][lx + 48u]), pvAcc); \
+    } \
+    (DEST_ACC) += pvAcc; \
+}
 
 void main() {
     uint bh = gl_WorkGroupID.y;
@@ -69,6 +175,8 @@ void main() {
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
     uint tid = ly * 16u + lx;
+    uint loadR = tid >> 6u;
+    uint loadC = tid & 63u;
     uint qRow = qTileBase + ly;
     bool qValid = (qRow < pc.seqQ);
 
@@ -93,66 +201,86 @@ void main() {
     vec4 o3 = vec4(0.0);
 
     bool smallD = (pc.headDim <= 64u);
+    uint smallDLimit = (pc.headDim + 3u) & ~3u;
     if (smallD) {
-        for (uint s = 0u; s < 4u; ++s) {
-            uint idx = tid + s * 256u;
-            uint r = idx >> 6u;
-            uint c = idx & 63u;
-            uint qr = qTileBase + r;
-            sQ[r][c] = (qr < pc.seqQ && c < pc.headDim) ? LOAD_IO(qData[qHeadBase + qr * pc.headDim + c]) : 0.0;
-        }
+        LOAD_Q_TILE(0u);
         barrier();
     }
 
-    for (uint kBase = 0u; kBase < pc.seqK; kBase += 16u) {
-        uint tileK = min(16u, pc.seqK - kBase);
+    uint kCol0 = lx;
+    uint kCol1 = lx + 16u;
 
-        float accS = 0.0;
+    for (uint kBase = 0u; kBase < pc.seqK; kBase += 32u) {
+        uint tileK = min(32u, pc.seqK - kBase);
+        uint cLimit = (tileK + 3u) & ~3u;
+
+        float accS0 = 0.0;
+        float accS1 = 0.0;
         if (smallD) {
-            for (uint s = 0u; s < 4u; ++s) {
-                uint idx = tid + s * 256u;
-                uint r = idx >> 6u;
-                uint c = idx & 63u;
-                sKV[r][c] = (r < tileK && c < pc.headDim) ? LOAD_IO(kData[kHeadBase + (kBase + r) * pc.headDim + c]) : 0.0;
-            }
+            LOAD_KV_TILE(kData, kHeadBase, pc.headDim, pc.headDim, 0u);
             barrier();
-            for (uint d = 0u; d < pc.headDim; ++d) {
-                accS += sQ[ly][d] * sKV[lx][d];
+            for (uint d = 0u; d < smallDLimit; d += 4u) {
+                float q0 = sQ[ly][d];
+                float q1 = sQ[ly][d + 1u];
+                float q2 = sQ[ly][d + 2u];
+                float q3 = sQ[ly][d + 3u];
+                accS0 = fma(q0, sKV[kCol0][d], accS0);
+                accS1 = fma(q0, sKV[kCol1][d], accS1);
+                accS0 = fma(q1, sKV[kCol0][d + 1u], accS0);
+                accS1 = fma(q1, sKV[kCol1][d + 1u], accS1);
+                accS0 = fma(q2, sKV[kCol0][d + 2u], accS0);
+                accS1 = fma(q2, sKV[kCol1][d + 2u], accS1);
+                accS0 = fma(q3, sKV[kCol0][d + 3u], accS0);
+                accS1 = fma(q3, sKV[kCol1][d + 3u], accS1);
             }
-            barrier();
         } else {
             for (uint dBase = 0u; dBase < pc.headDim; dBase += 64u) {
                 uint dEnd = min(64u, pc.headDim - dBase);
-                for (uint s = 0u; s < 4u; ++s) {
-                    uint idx = tid + s * 256u;
-                    uint r = idx >> 6u;
-                    uint c = idx & 63u;
-                    uint qr = qTileBase + r;
-                    uint dc = dBase + c;
-                    sQ[r][c] = (qr < pc.seqQ && dc < pc.headDim) ? LOAD_IO(qData[qHeadBase + qr * pc.headDim + dc]) : 0.0;
-                    sKV[r][c] = (r < tileK && dc < pc.headDim) ? LOAD_IO(kData[kHeadBase + (kBase + r) * pc.headDim + dc]) : 0.0;
-                }
+                uint dLimit = (dEnd + 3u) & ~3u;
+                LOAD_Q_TILE(dBase);
+                LOAD_KV_TILE(kData, kHeadBase, pc.headDim, pc.headDim, dBase);
                 barrier();
-                for (uint d = 0u; d < dEnd; ++d) {
-                    accS += sQ[ly][d] * sKV[lx][d];
+                for (uint d = 0u; d < dLimit; d += 4u) {
+                    float q0 = sQ[ly][d];
+                    float q1 = sQ[ly][d + 1u];
+                    float q2 = sQ[ly][d + 2u];
+                    float q3 = sQ[ly][d + 3u];
+                    accS0 = fma(q0, sKV[kCol0][d], accS0);
+                    accS1 = fma(q0, sKV[kCol1][d], accS1);
+                    accS0 = fma(q1, sKV[kCol0][d + 1u], accS0);
+                    accS1 = fma(q1, sKV[kCol1][d + 1u], accS1);
+                    accS0 = fma(q2, sKV[kCol0][d + 2u], accS0);
+                    accS1 = fma(q2, sKV[kCol1][d + 2u], accS1);
+                    accS0 = fma(q3, sKV[kCol0][d + 3u], accS0);
+                    accS1 = fma(q3, sKV[kCol1][d + 3u], accS1);
                 }
                 barrier();
             }
         }
 
-        float score = negInf;
-        if (qValid && lx < tileK) {
-            score = accS * pc.scale;
-            if (pc.hasMask != 0u) {
-                score += LOAD_IO(maskData[maskRowBase + (kBase + lx) * pc.maskStrides[3]]);
+        float score0 = negInf;
+        float score1 = negInf;
+        if (qValid) {
+            if (kCol0 < tileK) {
+                score0 = accS0 * pc.scale;
+                if (pc.hasMask != 0u) {
+                    score0 += LOAD_IO(maskData[maskRowBase + (kBase + kCol0) * pc.maskStrides[3]]);
+                }
+            }
+            if (kCol1 < tileK) {
+                score1 = accS1 * pc.scale;
+                if (pc.hasMask != 0u) {
+                    score1 += LOAD_IO(maskData[maskRowBase + (kBase + kCol1) * pc.maskStrides[3]]);
+                }
             }
         }
-        sS[ly][lx] = score;
+        sSP[ly][kCol0] = score0;
+        sSP[ly][kCol1] = score1;
         barrier();
 
         float tileMax = negInf;
         for (uint c = 0u; c < tileK; ++c) {
-            float sv = sS[ly][c];
+            float sv = sSP[ly][c];
             if (sv > tileMax) {
                 tileMax = sv;
             }
@@ -160,17 +288,26 @@ void main() {
         float newMax = (tileMax > rowMax) ? tileMax : rowMax;
         float alpha = (rowSum == 0.0) ? 0.0 : ((newMax == rowMax) ? 1.0 : exp(rowMax - newMax));
 
-        float pVal = 0.0;
-        if (qValid && lx < tileK && newMax > negInf) {
-            float sv = sS[ly][lx];
-            pVal = (sv == negInf) ? 0.0 : exp(sv - newMax);
+        float pVal0 = 0.0;
+        float pVal1 = 0.0;
+        if (qValid && newMax > negInf) {
+            if (kCol0 < tileK) {
+                pVal0 = (score0 == negInf) ? 0.0 : exp(score0 - newMax);
+            }
+            if (kCol1 < tileK) {
+                pVal1 = (score1 == negInf) ? 0.0 : exp(score1 - newMax);
+            }
         }
-        sP[ly][lx] = pVal;
+        barrier();
+
+        sSP[ly][kCol0] = pVal0;
+        sSP[ly][kCol1] = pVal1;
+        LOAD_KV_TILE(vData, vHeadBase, pc.valueDim, pc.valueDim, 0u);
         barrier();
 
         float tileSum = 0.0;
-        for (uint c = 0u; c < tileK; ++c) {
-            tileSum += sP[ly][c];
+        for (uint c = 0u; c < cLimit; c += 4u) {
+            tileSum += (sSP[ly][c] + sSP[ly][c + 1u]) + (sSP[ly][c + 2u] + sSP[ly][c + 3u]);
         }
         rowMax = newMax;
         rowSum = rowSum * alpha + tileSum;
@@ -186,33 +323,25 @@ void main() {
             o3 *= alpha;
         }
 
-        for (uint vBase = 0u; vBase < pc.valueDim; vBase += 64u) {
-            for (uint s = 0u; s < 4u; ++s) {
-                uint idx = tid + s * 256u;
-                uint r = idx >> 6u;
-                uint c = idx & 63u;
-                uint vc = vBase + c;
-                sKV[r][c] = (r < tileK && vc < pc.valueDim) ? LOAD_IO(vData[vHeadBase + (kBase + r) * pc.valueDim + vc]) : 0.0;
-            }
-            barrier();
+        ACCUM_PV_TILE(o0);
+        barrier();
 
-            vec4 acc = vec4(0.0);
-            for (uint c = 0u; c < tileK; ++c) {
-                float p = sP[ly][c];
-                acc.x += p * sKV[c][lx];
-                acc.y += p * sKV[c][lx + 16u];
-                acc.z += p * sKV[c][lx + 32u];
-                acc.w += p * sKV[c][lx + 48u];
-            }
-            if (vBase == 0u) {
-                o0 += acc;
-            } else if (vBase == 64u) {
-                o1 += acc;
-            } else if (vBase == 128u) {
-                o2 += acc;
-            } else {
-                o3 += acc;
-            }
+        if (pc.valueDim > 64u) {
+            LOAD_KV_TILE(vData, vHeadBase, pc.valueDim, pc.valueDim, 64u);
+            barrier();
+            ACCUM_PV_TILE(o1);
+            barrier();
+        }
+        if (pc.valueDim > 128u) {
+            LOAD_KV_TILE(vData, vHeadBase, pc.valueDim, pc.valueDim, 128u);
+            barrier();
+            ACCUM_PV_TILE(o2);
+            barrier();
+        }
+        if (pc.valueDim > 192u) {
+            LOAD_KV_TILE(vData, vHeadBase, pc.valueDim, pc.valueDim, 192u);
+            barrier();
+            ACCUM_PV_TILE(o3);
             barrier();
         }
     }
@@ -220,28 +349,15 @@ void main() {
     if (qValid) {
         float invSum = (rowSum > 0.0) ? (1.0 / rowSum) : 0.0;
         uint outRow = outHeadBase + qRow * pc.valueDim;
-        if (lx < pc.valueDim) outData[outRow + lx] = STORE_IO(o0.x * invSum);
-        if (lx + 16u < pc.valueDim) outData[outRow + lx + 16u] = STORE_IO(o0.y * invSum);
-        if (lx + 32u < pc.valueDim) outData[outRow + lx + 32u] = STORE_IO(o0.z * invSum);
-        if (lx + 48u < pc.valueDim) outData[outRow + lx + 48u] = STORE_IO(o0.w * invSum);
-
+        STORE_OUT_VEC4(0u, o0);
         if (pc.valueDim > 64u) {
-            if (64u + lx < pc.valueDim) outData[outRow + 64u + lx] = STORE_IO(o1.x * invSum);
-            if (80u + lx < pc.valueDim) outData[outRow + 80u + lx] = STORE_IO(o1.y * invSum);
-            if (96u + lx < pc.valueDim) outData[outRow + 96u + lx] = STORE_IO(o1.z * invSum);
-            if (112u + lx < pc.valueDim) outData[outRow + 112u + lx] = STORE_IO(o1.w * invSum);
+            STORE_OUT_VEC4(64u, o1);
         }
         if (pc.valueDim > 128u) {
-            if (128u + lx < pc.valueDim) outData[outRow + 128u + lx] = STORE_IO(o2.x * invSum);
-            if (144u + lx < pc.valueDim) outData[outRow + 144u + lx] = STORE_IO(o2.y * invSum);
-            if (160u + lx < pc.valueDim) outData[outRow + 160u + lx] = STORE_IO(o2.z * invSum);
-            if (176u + lx < pc.valueDim) outData[outRow + 176u + lx] = STORE_IO(o2.w * invSum);
+            STORE_OUT_VEC4(128u, o2);
         }
         if (pc.valueDim > 192u) {
-            if (192u + lx < pc.valueDim) outData[outRow + 192u + lx] = STORE_IO(o3.x * invSum);
-            if (208u + lx < pc.valueDim) outData[outRow + 208u + lx] = STORE_IO(o3.y * invSum);
-            if (224u + lx < pc.valueDim) outData[outRow + 224u + lx] = STORE_IO(o3.z * invSum);
-            if (240u + lx < pc.valueDim) outData[outRow + 240u + lx] = STORE_IO(o3.w * invSum);
+            STORE_OUT_VEC4(192u, o3);
         }
     }
 }

@@ -67,6 +67,18 @@ int nn_vk_create_pipeline(
     size_t errBufCap
 );
 
+int nn_vk_create_pipeline_spec(
+    nn_vk_context* ctx,
+    uint32_t bindingCount,
+    const uint8_t* spirv,
+    size_t spirvLen,
+    const uint32_t* specValues,
+    uint32_t specCount,
+    uint64_t* outPipeline,
+    char* errBuf,
+    size_t errBufCap
+);
+
 void nn_vk_destroy_pipeline(nn_vk_context* ctx, uint64_t pipeline);
 
 int nn_vk_alloc_slab(
