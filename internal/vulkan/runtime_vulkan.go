@@ -15,9 +15,15 @@ import (
 	"math"
 	"sync"
 	"unsafe"
+
+	"github.com/GopherML/neuralnetwork/internal/device"
 )
 
-const errBufLen = 512
+const (
+	errBufLen            = 512
+	maxBindings          = 8
+	maxPushConstantBytes = 128
+)
 
 var (
 	defaultOnce    sync.Once
@@ -222,6 +228,9 @@ func (r *Runtime) pipelineFor(op Op) (uint64, uint32, error) {
 	defer r.mu.Unlock()
 	if r.closed || r.ctx == nil {
 		return 0, 0, ErrClosed
+	}
+	if spec.needs16Bit && !r.info.Has16BitStorage {
+		return 0, 0, fmt.Errorf("%w: shader %s requires 16-bit storage buffer support", ErrUnsupported, spec.file)
 	}
 	if p := r.pipelines[op]; p != 0 {
 		return p, spec.bindings, nil
@@ -521,9 +530,37 @@ type Scope struct {
 	mu        sync.Mutex
 	runtime   *Runtime
 	cScope    *C.nn_vk_scope
+	scratch   []*Buffer
 	committed bool
 	waited    bool
 	released  bool
+}
+
+func (s *Scope) addScratch(buf *Buffer) {
+	s.mu.Lock()
+	s.scratch = append(s.scratch, buf)
+	s.mu.Unlock()
+}
+
+func grid2D(totalGroups uint32) (gx, gy uint32) {
+	const maxDim = 65535
+	if totalGroups <= maxDim {
+		return totalGroups, 1
+	}
+	return maxDim, (totalGroups + maxDim - 1) / maxDim
+}
+
+func nextPow2U32(v uint32) uint32 {
+	if v <= 1 {
+		return 1
+	}
+	v--
+	v |= v >> 1
+	v |= v >> 2
+	v |= v >> 4
+	v |= v >> 8
+	v |= v >> 16
+	return v + 1
 }
 
 // NewScope creates a new single-command-buffer recording scope.
@@ -569,6 +606,38 @@ func (s *Scope) EncodeFill(dst *Buffer, value float32) error {
 	return s.dispatch(OpFill, []*Buffer{dst}, push[:], groups, 1, 1)
 }
 
+// EncodeFillFloat16 records an FP16 scalar fill dispatch.
+func (s *Scope) EncodeFillFloat16(dst *Buffer, value float32) error {
+	if dst == nil {
+		return fmt.Errorf("%w: nil destination buffer", ErrInvalid)
+	}
+	count := uint32(dst.byteSize / 2)
+	if count == 0 {
+		return nil
+	}
+	var push [8]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], uint32(float32ToFloat16Bits(value)))
+	groups := (count + 255) / 256
+	return s.dispatch(OpFillF16, []*Buffer{dst}, push[:], groups, 1, 1)
+}
+
+// EncodeFillInt32 records an Int32 scalar fill dispatch.
+func (s *Scope) EncodeFillInt32(dst *Buffer, value int32) error {
+	if dst == nil {
+		return fmt.Errorf("%w: nil destination buffer", ErrInvalid)
+	}
+	count := uint32(dst.byteSize / 4)
+	if count == 0 {
+		return nil
+	}
+	var push [8]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], uint32(value))
+	groups := (count + 255) / 256
+	return s.dispatch(OpFill, []*Buffer{dst}, push[:], groups, 1, 1)
+}
+
 // EncodeCopy records a device-to-device VkBuffer copy.
 func (s *Scope) EncodeCopy(src, dst *Buffer) error {
 	if src == nil || dst == nil {
@@ -607,12 +676,19 @@ func (s *Scope) EncodeCopy(src, dst *Buffer) error {
 	return nil
 }
 
-// EncodeElementwise records a unary or binary FP32 elementwise dispatch.
+// EncodeElementwise records a unary or binary FP32 or FP16 elementwise dispatch.
 func (s *Scope) EncodeElementwise(left, right, dst *Buffer, op Op) error {
 	if left == nil || dst == nil {
 		return fmt.Errorf("%w: nil elementwise buffer", ErrInvalid)
 	}
-	count := uint32(dst.byteSize / 4)
+	if op >= opCount {
+		return fmt.Errorf("%w: unknown op %d", ErrInvalid, op)
+	}
+	elemBytes := uint64(4)
+	if shaderSpecs[op].needs16Bit {
+		elemBytes = 2
+	}
+	count := uint32(dst.byteSize / elemBytes)
 	if count == 0 {
 		return nil
 	}
@@ -633,16 +709,53 @@ func (s *Scope) EncodeElementwise(left, right, dst *Buffer, op Op) error {
 // When transposeB is false: C[M,N] = A[M,K] * B[K,N].
 // When transposeB is true:  C[M,N] = A[M,K] * B[N,K]^T.
 func (s *Scope) EncodeMatMul(left, right, dst *Buffer, m, n, k uint32, transposeB bool) error {
+	return s.EncodeMatMulTyped(left, right, dst, m, n, k, transposeB, DTypeFloat32, DTypeFloat32, DTypeFloat32)
+}
+
+// EncodeMatMulTyped records a tiled FP32/FP16/mixed matrix multiplication dispatch.
+func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, transposeB bool, actDType, rightDType, dstDType uint32) error {
 	if left == nil || right == nil || dst == nil {
 		return fmt.Errorf("%w: nil matmul buffer", ErrInvalid)
 	}
 	if m == 0 || n == 0 || k == 0 {
 		return nil
 	}
-	op := OpMatMul
-	if transposeB {
-		op = OpMatMulNT
+	var op Op
+	switch {
+	case actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32:
+		if transposeB {
+			op = OpMatMulNT
+		} else {
+			op = OpMatMul
+		}
+	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat16:
+		if transposeB {
+			op = OpMatMulNTF16
+		} else {
+			op = OpMatMulF16
+		}
+	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
+		if transposeB {
+			op = OpMatMulNTF16F32
+		} else {
+			op = OpMatMulF16F32
+		}
+	case actDType == DTypeFloat32 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
+		if transposeB {
+			op = OpMatMulNTF32F16
+		} else {
+			op = OpMatMulF32F16
+		}
+	case actDType == DTypeFloat32 && rightDType == DTypeBFloat16 && dstDType == DTypeFloat32:
+		if transposeB {
+			op = OpMatMulNTF32BF16
+		} else {
+			op = OpMatMulF32BF16
+		}
+	default:
+		return fmt.Errorf("%w: matmul dtype combination (%d, %d -> %d)", ErrUnsupported, actDType, rightDType, dstDType)
 	}
+
 	var push [12]byte
 	binary.LittleEndian.PutUint32(push[0:4], m)
 	binary.LittleEndian.PutUint32(push[4:8], n)
@@ -650,6 +763,1356 @@ func (s *Scope) EncodeMatMul(left, right, dst *Buffer, m, n, k uint32, transpose
 	groupsX := (n + 31) / 32
 	groupsY := (m + 31) / 32
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
+}
+
+// EncodeMatMulLeftTranspose records C[M,N] = A[K,M]^T * B[K,N].
+func (s *Scope) EncodeMatMulLeftTranspose(left, right, dst *Buffer, m, n, k uint32, actDType, rightDType, dstDType uint32) error {
+	if left == nil || right == nil || dst == nil {
+		return fmt.Errorf("%w: nil matmul left transpose buffer", ErrInvalid)
+	}
+	if m == 0 || n == 0 || k == 0 {
+		return nil
+	}
+	var op Op
+	switch {
+	case actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32:
+		op = OpMatMulLTF32
+	case actDType == DTypeFloat32 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
+		op = OpMatMulLTF32F16
+	case actDType == DTypeFloat32 && rightDType == DTypeBFloat16 && dstDType == DTypeFloat32:
+		op = OpMatMulLTF32BF16
+	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat16:
+		op = OpMatMulLTF16
+	default:
+		return fmt.Errorf("%w: matmul left transpose dtype combination (%d, %d -> %d)", ErrUnsupported, actDType, rightDType, dstDType)
+	}
+
+	var push [12]byte
+	binary.LittleEndian.PutUint32(push[0:4], m)
+	binary.LittleEndian.PutUint32(push[4:8], n)
+	binary.LittleEndian.PutUint32(push[8:12], k)
+	groupsX := (n + 31) / 32
+	groupsY := (m + 31) / 32
+	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
+}
+
+// EncodeBatchedMatMul records a broadcast-batched tiled matrix multiplication.
+func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.BatchedMatMulSpec) error {
+	if left == nil || right == nil || dst == nil {
+		return fmt.Errorf("%w: nil batched matmul buffer", ErrInvalid)
+	}
+	if spec.M == 0 || spec.N == 0 || spec.K == 0 || spec.TotalBatches == 0 {
+		return nil
+	}
+	var op Op
+	if spec.Float16 {
+		op = OpBatchedMatMulF16
+	} else {
+		switch spec.RightDType {
+		case DTypeFloat32:
+			op = OpBatchedMatMulF32
+		case DTypeFloat16:
+			op = OpBatchedMatMulF32F16
+		case DTypeBFloat16:
+			op = OpBatchedMatMulF32BF16
+		default:
+			return fmt.Errorf("%w: batched matmul right dtype %d", ErrUnsupported, spec.RightDType)
+		}
+	}
+
+	var push [72]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.M)
+	binary.LittleEndian.PutUint32(push[4:8], spec.N)
+	binary.LittleEndian.PutUint32(push[8:12], spec.K)
+	binary.LittleEndian.PutUint32(push[12:16], spec.TotalBatches)
+	binary.LittleEndian.PutUint32(push[16:20], spec.BatchRank)
+	if spec.RightTransposed {
+		binary.LittleEndian.PutUint32(push[20:24], 1)
+	}
+	for i := 0; i < 4; i++ {
+		binary.LittleEndian.PutUint32(push[24+i*4:28+i*4], spec.OutBatchStrides[i])
+		binary.LittleEndian.PutUint32(push[40+i*4:44+i*4], spec.LeftBatchStrides[i])
+		binary.LittleEndian.PutUint32(push[56+i*4:60+i*4], spec.RightBatchStrides[i])
+	}
+	groupsX := (spec.N + 31) / 32
+	groupsY := (spec.M + 31) / 32
+	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, spec.TotalBatches)
+}
+
+// EncodeTranspose records a contiguous row-major axis permutation up to rank 6.
+func (s *Scope) EncodeTranspose(src, dst *Buffer, spec device.TransposeSpec) error {
+	if src == nil || dst == nil {
+		return fmt.Errorf("%w: nil transpose buffer", ErrInvalid)
+	}
+	if spec.Count == 0 {
+		return nil
+	}
+	if spec.ElemBytes != 4 && spec.ElemBytes != 2 {
+		return fmt.Errorf("%w: transpose element width %d bytes", ErrUnsupported, spec.ElemBytes)
+	}
+	if spec.Rank == 2 && spec.InStrides[0] == 1 && spec.InStrides[1] == spec.Dims[0] && spec.Dims[0] > 0 && spec.Dims[1] > 0 {
+		op := OpTranspose2DU32
+		if spec.ElemBytes == 2 {
+			op = OpTranspose2DU16
+		}
+		var push [8]byte
+		binary.LittleEndian.PutUint32(push[0:4], spec.Dims[0])
+		binary.LittleEndian.PutUint32(push[4:8], spec.Dims[1])
+		gx := (spec.Dims[0] + 15) / 16
+		gy := (spec.Dims[1] + 15) / 16
+		return s.dispatch(op, []*Buffer{src, dst}, push[:], gx, gy, 1)
+	}
+
+	op := OpTransposeGeneralU32
+	if spec.ElemBytes == 2 {
+		op = OpTransposeGeneralU16
+	}
+	var push [56]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
+	binary.LittleEndian.PutUint32(push[4:8], spec.Count)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint32(push[8+i*4:12+i*4], spec.OutStrides[i])
+		binary.LittleEndian.PutUint32(push[32+i*4:36+i*4], spec.InStrides[i])
+	}
+	groups := (spec.Count + 255) / 256
+	return s.dispatch(op, []*Buffer{src, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeLayerNorm records last-axis LayerNorm with FP32 accumulation.
+func (s *Scope) EncodeLayerNorm(input, weight, bias, dst *Buffer, rows, width uint32, epsilon float32, ioFloat16 bool, weightDType, biasDType uint32) error {
+	if input == nil || weight == nil || dst == nil {
+		return fmt.Errorf("%w: nil layernorm buffer", ErrInvalid)
+	}
+	if rows == 0 || width == 0 {
+		return nil
+	}
+	hasBias := uint32(0)
+	biasBuf := weight
+	if bias != nil {
+		hasBias = 1
+		biasBuf = bias
+	}
+
+	var op Op
+	if ioFloat16 {
+		op = OpLayerNormF16
+	} else if weightDType == DTypeFloat32 && (hasBias == 0 || biasDType == DTypeFloat32) {
+		op = OpLayerNormF32
+	} else {
+		op = OpLayerNormF32Mixed
+	}
+
+	var push [24]byte
+	binary.LittleEndian.PutUint32(push[0:4], rows)
+	binary.LittleEndian.PutUint32(push[4:8], width)
+	binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(epsilon))
+	binary.LittleEndian.PutUint32(push[12:16], weightDType)
+	binary.LittleEndian.PutUint32(push[16:20], biasDType)
+	binary.LittleEndian.PutUint32(push[20:24], hasBias)
+	return s.dispatch(op, []*Buffer{input, weight, biasBuf, dst}, push[:], rows, 1, 1)
+}
+
+// EncodeLayerNormChannelFirst records channel-first LayerNorm over [batch, channels, spatial].
+func (s *Scope) EncodeLayerNormChannelFirst(input, weight, bias, dst *Buffer, batch, channels, spatial uint32, epsilon float32, ioFloat16 bool, weightDType, biasDType uint32) error {
+	if input == nil || weight == nil || dst == nil {
+		return fmt.Errorf("%w: nil layernorm channel-first buffer", ErrInvalid)
+	}
+	totalPos := batch * spatial
+	if totalPos == 0 || channels == 0 {
+		return nil
+	}
+	hasBias := uint32(0)
+	biasBuf := weight
+	if bias != nil {
+		hasBias = 1
+		biasBuf = bias
+	}
+
+	var op Op
+	if ioFloat16 {
+		op = OpLayerNormCFF16
+	} else if weightDType == DTypeFloat32 && (hasBias == 0 || biasDType == DTypeFloat32) {
+		op = OpLayerNormCFF32
+	} else {
+		op = OpLayerNormCFF32Mixed
+	}
+
+	var push [28]byte
+	binary.LittleEndian.PutUint32(push[0:4], batch)
+	binary.LittleEndian.PutUint32(push[4:8], channels)
+	binary.LittleEndian.PutUint32(push[8:12], spatial)
+	binary.LittleEndian.PutUint32(push[12:16], math.Float32bits(epsilon))
+	binary.LittleEndian.PutUint32(push[16:20], weightDType)
+	binary.LittleEndian.PutUint32(push[20:24], biasDType)
+	binary.LittleEndian.PutUint32(push[24:28], hasBias)
+	groups := (totalPos + 255) / 256
+	return s.dispatch(op, []*Buffer{input, weight, biasBuf, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeSoftmax records numerically stable max-subtracted axis softmax.
+func (s *Scope) EncodeSoftmax(input, dst *Buffer, outer, axisSize, inner uint32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil softmax buffer", ErrInvalid)
+	}
+	if outer == 0 || axisSize == 0 || inner == 0 {
+		return nil
+	}
+	if inner == 1 {
+		op := OpSoftmaxLastF32
+		if float16 {
+			op = OpSoftmaxLastF16
+		}
+		var push [8]byte
+		binary.LittleEndian.PutUint32(push[0:4], outer)
+		binary.LittleEndian.PutUint32(push[4:8], axisSize)
+		return s.dispatch(op, []*Buffer{input, dst}, push[:], outer, 1, 1)
+	}
+
+	op := OpSoftmaxStridedF32
+	if float16 {
+		op = OpSoftmaxStridedF16
+	}
+	var push [12]byte
+	binary.LittleEndian.PutUint32(push[0:4], outer)
+	binary.LittleEndian.PutUint32(push[4:8], axisSize)
+	binary.LittleEndian.PutUint32(push[8:12], inner)
+	groups := (outer*inner + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeSDPA records tiled online-softmax scaled dot-product attention.
+func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device.SDPASpec) error {
+	if queries == nil || keys == nil || values == nil || dst == nil {
+		return fmt.Errorf("%w: nil SDPA buffer", ErrInvalid)
+	}
+	if spec.Batch == 0 || spec.Heads == 0 || spec.SeqQ == 0 || spec.SeqK == 0 || spec.HeadDim == 0 || spec.ValueDim == 0 {
+		return nil
+	}
+	if spec.HeadDim > 256 || spec.ValueDim > 256 {
+		return fmt.Errorf("%w: SDPA headDim=%d valueDim=%d exceed 256", ErrInvalid, spec.HeadDim, spec.ValueDim)
+	}
+	op := OpSDPAF32
+	if spec.Float16 {
+		op = OpSDPAF16
+	}
+	maskBuf := queries
+	hasMask := uint32(0)
+	if spec.HasMask && mask != nil {
+		maskBuf = mask
+		hasMask = 1
+	}
+
+	var push [48]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Batch)
+	binary.LittleEndian.PutUint32(push[4:8], spec.Heads)
+	binary.LittleEndian.PutUint32(push[8:12], spec.SeqQ)
+	binary.LittleEndian.PutUint32(push[12:16], spec.SeqK)
+	binary.LittleEndian.PutUint32(push[16:20], spec.HeadDim)
+	binary.LittleEndian.PutUint32(push[20:24], spec.ValueDim)
+	binary.LittleEndian.PutUint32(push[24:28], math.Float32bits(spec.Scale))
+	binary.LittleEndian.PutUint32(push[28:32], hasMask)
+	for i := 0; i < 4; i++ {
+		binary.LittleEndian.PutUint32(push[32+i*4:36+i*4], spec.MaskStrides[i])
+	}
+	groupsX := (spec.SeqQ + 15) / 16
+	groupsY := spec.Batch * spec.Heads
+	return s.dispatch(op, []*Buffer{queries, keys, values, maskBuf, dst}, push[:], groupsX, groupsY, 1)
+}
+
+// EncodeAttentionMath records RMSNorm, RotatePairs, or CausalAttention dispatches.
+func (s *Scope) EncodeAttentionMath(operation device.AttentionMathOperation, first, second, target, extra *Buffer, params [6]uint32, threads uint32) error {
+	if first == nil || second == nil || target == nil {
+		return fmt.Errorf("%w: nil attention math buffer", ErrInvalid)
+	}
+	if threads == 0 {
+		return nil
+	}
+	switch operation {
+	case device.TensorRMSNorm, device.TensorRMSNormFloat16, device.TensorRMSNormBFloat16:
+		op := OpRMSNormF32
+		weightDType := DTypeFloat32
+		if operation == device.TensorRMSNormFloat16 {
+			op = OpRMSNormW16
+			weightDType = DTypeFloat16
+		} else if operation == device.TensorRMSNormBFloat16 {
+			op = OpRMSNormW16
+			weightDType = DTypeBFloat16
+		}
+		var push [16]byte
+		binary.LittleEndian.PutUint32(push[0:4], threads)
+		binary.LittleEndian.PutUint32(push[4:8], params[0])
+		binary.LittleEndian.PutUint32(push[8:12], params[1])
+		binary.LittleEndian.PutUint32(push[12:16], weightDType)
+		return s.dispatch(op, []*Buffer{first, second, target}, push[:], threads, 1, 1)
+
+	case device.TensorRotatePairs:
+		if extra == nil {
+			return fmt.Errorf("%w: rotate pairs requires sine buffer", ErrInvalid)
+		}
+		var push [16]byte
+		binary.LittleEndian.PutUint32(push[0:4], params[0])
+		binary.LittleEndian.PutUint32(push[4:8], params[1])
+		binary.LittleEndian.PutUint32(push[8:12], params[2])
+		binary.LittleEndian.PutUint32(push[12:16], threads)
+		groups := (threads + 255) / 256
+		return s.dispatch(OpRotatePairsF32, []*Buffer{first, second, target, extra}, push[:], groups, 1, 1)
+
+	case device.TensorCausalAttention, device.TensorCausalAttentionFloat16:
+		op := OpCausalAttentionF32
+		if operation == device.TensorCausalAttentionFloat16 {
+			op = OpCausalAttentionF16
+		}
+		heads := params[1]
+		if heads == 0 {
+			return fmt.Errorf("%w: causal attention heads must be positive", ErrInvalid)
+		}
+		rows := threads / heads
+		if rows == 0 {
+			return nil
+		}
+		var push [28]byte
+		binary.LittleEndian.PutUint32(push[0:4], params[0])
+		binary.LittleEndian.PutUint32(push[4:8], params[1])
+		binary.LittleEndian.PutUint32(push[8:12], params[2])
+		binary.LittleEndian.PutUint32(push[12:16], params[3])
+		binary.LittleEndian.PutUint32(push[16:20], params[4])
+		binary.LittleEndian.PutUint32(push[20:24], params[5])
+		binary.LittleEndian.PutUint32(push[24:28], rows)
+		groupsX := (rows + 15) / 16
+		return s.dispatch(op, []*Buffer{first, second, target}, push[:], groupsX, heads, 1)
+
+	default:
+		return fmt.Errorf("%w: attention math op %d", ErrUnsupported, operation)
+	}
+}
+
+// EncodeKVAppend records an append of FP32 keys and values into a Float32 or Float16 KV cache.
+func (s *Scope) EncodeKVAppend(keys, values, target *Buffer, plane, prefix uint32, cacheFloat16 bool) error {
+	if keys == nil || values == nil || target == nil {
+		return fmt.Errorf("%w: nil KV append buffer", ErrInvalid)
+	}
+	count := uint32(keys.byteSize / 4)
+	if count == 0 {
+		return nil
+	}
+	op := OpKVAppendF32
+	if cacheFloat16 {
+		op = OpKVAppendF16
+	}
+	var push [12]byte
+	binary.LittleEndian.PutUint32(push[0:4], plane)
+	binary.LittleEndian.PutUint32(push[4:8], prefix)
+	binary.LittleEndian.PutUint32(push[8:12], count)
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{keys, values, target}, push[:], groups, 1, 1)
+}
+
+// EncodeBroadcast records a multidirectional rank 1..6 binary broadcast dispatch.
+func (s *Scope) EncodeBroadcast(left, right, dst *Buffer, operation device.BroadcastOperation, spec device.BroadcastSpec) error {
+	if left == nil || right == nil || dst == nil {
+		return fmt.Errorf("%w: nil broadcast buffer", ErrInvalid)
+	}
+	if spec.Count == 0 {
+		return nil
+	}
+	if operation > device.BroadcastGreater {
+		return fmt.Errorf("%w: broadcast operation %d", ErrUnsupported, operation)
+	}
+	op := OpBroadcastF32
+	if spec.Float16 {
+		op = OpBroadcastF16
+	}
+	var push [84]byte
+	binary.LittleEndian.PutUint32(push[0:4], uint32(operation))
+	binary.LittleEndian.PutUint32(push[4:8], spec.Rank)
+	binary.LittleEndian.PutUint32(push[8:12], spec.Count)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint32(push[12+i*4:16+i*4], spec.OutStrides[i])
+		binary.LittleEndian.PutUint32(push[36+i*4:40+i*4], spec.LeftStrides[i])
+		binary.LittleEndian.PutUint32(push[60+i*4:64+i*4], spec.RightStrides[i])
+	}
+	groups := (spec.Count + 255) / 256
+	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeAddRowVector records an in-place row-vector addition values[..., c] += rowVector[c].
+func (s *Scope) EncodeAddRowVector(values, rowVector *Buffer, rows, cols uint32, float16 bool) error {
+	if values == nil || rowVector == nil {
+		return fmt.Errorf("%w: nil add row vector buffer", ErrInvalid)
+	}
+	count := rows * cols
+	if count == 0 {
+		return nil
+	}
+	op := OpAddRowVectorF32
+	if float16 {
+		op = OpAddRowVectorF16
+	}
+	var push [8]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], cols)
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{values, rowVector}, push[:], groups, 1, 1)
+}
+
+// EncodeScale records an elementwise scalar multiplication dst = input * scale.
+func (s *Scope) EncodeScale(input, dst *Buffer, scale float32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil scale buffer", ErrInvalid)
+	}
+	elemBytes := uint64(4)
+	op := OpScaleF32
+	if float16 {
+		elemBytes = 2
+		op = OpScaleF16
+	}
+	count := uint32(dst.byteSize / elemBytes)
+	if count == 0 {
+		return nil
+	}
+	var push [8]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], math.Float32bits(scale))
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeConcat records bit-exact concatenation along one axis.
+func (s *Scope) EncodeConcat(inputs []*Buffer, dst *Buffer, spec device.ConcatSpec) error {
+	if dst == nil {
+		return fmt.Errorf("%w: nil concat destination buffer", ErrInvalid)
+	}
+	if len(inputs) != len(spec.SrcAxisLens) {
+		return fmt.Errorf("%w: concat input count %d != axis lens %d", ErrInvalid, len(inputs), len(spec.SrcAxisLens))
+	}
+	if spec.ElemBytes != 4 && spec.ElemBytes != 2 {
+		return fmt.Errorf("%w: concat element width %d bytes", ErrUnsupported, spec.ElemBytes)
+	}
+	op := OpConcatU32
+	if spec.ElemBytes == 2 {
+		op = OpConcatU16
+	}
+	var dstOffset uint32
+	for i, src := range inputs {
+		if src == nil {
+			return fmt.Errorf("%w: nil concat input %d", ErrInvalid, i)
+		}
+		srcAxis := spec.SrcAxisLens[i]
+		total := spec.Outer * srcAxis * spec.Inner
+		if total > 0 {
+			var push [20]byte
+			binary.LittleEndian.PutUint32(push[0:4], total)
+			binary.LittleEndian.PutUint32(push[4:8], srcAxis)
+			binary.LittleEndian.PutUint32(push[8:12], spec.DstAxisLen)
+			binary.LittleEndian.PutUint32(push[12:16], dstOffset)
+			binary.LittleEndian.PutUint32(push[16:20], spec.Inner)
+			groups := (total + 255) / 256
+			if err := s.dispatch(op, []*Buffer{src, dst}, push[:], groups, 1, 1); err != nil {
+				return err
+			}
+		}
+		dstOffset += srcAxis
+	}
+	return nil
+}
+
+// EncodeSliceAxis records a strided axis slice supporting positive and negative steps.
+func (s *Scope) EncodeSliceAxis(input, dst *Buffer, spec device.SliceAxisSpec) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil slice axis buffer", ErrInvalid)
+	}
+	total := spec.Outer * spec.OutAxis * spec.Inner
+	if total == 0 {
+		return nil
+	}
+	if spec.ElemBytes != 4 && spec.ElemBytes != 2 {
+		return fmt.Errorf("%w: slice axis element width %d bytes", ErrUnsupported, spec.ElemBytes)
+	}
+	op := OpSliceAxisU32
+	if spec.ElemBytes == 2 {
+		op = OpSliceAxisU16
+	}
+	var push [24]byte
+	binary.LittleEndian.PutUint32(push[0:4], total)
+	binary.LittleEndian.PutUint32(push[4:8], spec.InAxis)
+	binary.LittleEndian.PutUint32(push[8:12], spec.OutAxis)
+	binary.LittleEndian.PutUint32(push[12:16], spec.Inner)
+	binary.LittleEndian.PutUint32(push[16:20], uint32(spec.Start))
+	binary.LittleEndian.PutUint32(push[20:24], uint32(spec.Step))
+	groups := (total + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeClip records a NaN-preserving clamp min(max(input, minVal), maxVal).
+func (s *Scope) EncodeClip(input, dst *Buffer, minVal, maxVal float32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil clip buffer", ErrInvalid)
+	}
+	elemBytes := uint64(4)
+	op := OpClipF32
+	if float16 {
+		elemBytes = 2
+		op = OpClipF16
+	}
+	count := uint32(dst.byteSize / elemBytes)
+	if count == 0 {
+		return nil
+	}
+	var push [12]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], math.Float32bits(minVal))
+	binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(maxVal))
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeWhere records a ternary broadcast select (condition != 0 ? x : y).
+func (s *Scope) EncodeWhere(condition, x, y, dst *Buffer, spec device.WhereSpec) error {
+	if condition == nil || x == nil || y == nil || dst == nil {
+		return fmt.Errorf("%w: nil where buffer", ErrInvalid)
+	}
+	if spec.Count == 0 {
+		return nil
+	}
+	op := OpWhereF32
+	if spec.Float16 {
+		op = OpWhereF16
+	}
+	var push [104]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
+	binary.LittleEndian.PutUint32(push[4:8], spec.Count)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint32(push[8+i*4:12+i*4], spec.OutStrides[i])
+		binary.LittleEndian.PutUint32(push[32+i*4:36+i*4], spec.CondStrides[i])
+		binary.LittleEndian.PutUint32(push[56+i*4:60+i*4], spec.XStrides[i])
+		binary.LittleEndian.PutUint32(push[80+i*4:84+i*4], spec.YStrides[i])
+	}
+	groups := (spec.Count + 255) / 256
+	return s.dispatch(op, []*Buffer{condition, x, y, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeCast records an elementwise dtype conversion (FP32, FP16, BF16, Int32).
+func (s *Scope) EncodeCast(input, dst *Buffer, count uint32, srcDType, dstDType uint32) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil cast buffer", ErrInvalid)
+	}
+	if count == 0 {
+		return nil
+	}
+	if srcDType == dstDType {
+		return s.EncodeCopy(input, dst)
+	}
+	var op Op
+	switch {
+	case srcDType == DTypeFloat32 && dstDType == DTypeFloat16:
+		op = OpCastF32ToF16
+	case srcDType == DTypeFloat16 && dstDType == DTypeFloat32:
+		op = OpCastF16ToF32
+	case srcDType == DTypeFloat32 && dstDType == DTypeBFloat16:
+		op = OpCastF32ToBF16
+	case srcDType == DTypeBFloat16 && dstDType == DTypeFloat32:
+		op = OpCastBF16ToF32
+	case srcDType == DTypeFloat16 && dstDType == DTypeBFloat16:
+		op = OpCastF16ToBF16
+	case srcDType == DTypeBFloat16 && dstDType == DTypeFloat16:
+		op = OpCastBF16ToF16
+	case srcDType == DTypeInt32 && dstDType == DTypeFloat32:
+		op = OpCastI32ToF32
+	case srcDType == DTypeFloat32 && dstDType == DTypeInt32:
+		op = OpCastF32ToI32
+	default:
+		return fmt.Errorf("%w: cast %d -> %d", ErrUnsupported, srcDType, dstDType)
+	}
+	var push [4]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeConv2D records an NCHW 2D cross-correlation (standard, grouped, depthwise)
+// with FP32 accumulation, optional bias, mixed weight/bias dtypes, and optional fused activation.
+func (s *Scope) EncodeConv2D(input, weights, bias, dst *Buffer, spec device.Conv2DSpec) error {
+	if input == nil || weights == nil || dst == nil {
+		return fmt.Errorf("%w: nil conv2d buffer", ErrInvalid)
+	}
+	if spec.Batch == 0 || spec.OutChannels == 0 || spec.OutH == 0 || spec.OutW == 0 {
+		return nil
+	}
+	if spec.Groups == 0 || spec.InChannels%spec.Groups != 0 || spec.OutChannels%spec.Groups != 0 {
+		return fmt.Errorf("%w: invalid conv2d groups %d for channels (%d, %d)", ErrInvalid, spec.Groups, spec.InChannels, spec.OutChannels)
+	}
+
+	hasBias := uint32(0)
+	biasBuf := weights
+	if spec.HasBias && bias != nil {
+		hasBias = 1
+		biasBuf = bias
+	}
+
+	outChannelsPerGroup := spec.OutChannels / spec.Groups
+	inChannelsPerGroup := spec.InChannels / spec.Groups
+	outSpatial := spec.OutH * spec.OutW
+	useDirect := inChannelsPerGroup == 1 || outChannelsPerGroup < 4 || spec.Batch*spec.Groups > 65535 || (outSpatial+31)/32 > 65535
+
+	weightDType := spec.WeightDType
+	var op Op
+	if spec.Float16 {
+		weightDType = DTypeFloat16
+		if spec.OutFloat32 {
+			if useDirect {
+				op = OpConv2DDirectF16OutF32
+			} else {
+				op = OpConv2DGemmF16OutF32
+			}
+		} else {
+			if useDirect {
+				op = OpConv2DDirectF16
+			} else {
+				op = OpConv2DGemmF16
+			}
+		}
+	} else if weightDType == DTypeFloat32 && (hasBias == 0 || spec.BiasDType == DTypeFloat32) {
+		if useDirect {
+			op = OpConv2DDirectF32
+		} else {
+			op = OpConv2DGemmF32
+		}
+	} else {
+		if useDirect {
+			op = OpConv2DDirectF32Mixed
+		} else {
+			op = OpConv2DGemmF32Mixed
+		}
+	}
+
+	var push [80]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Batch)
+	binary.LittleEndian.PutUint32(push[4:8], spec.InChannels)
+	binary.LittleEndian.PutUint32(push[8:12], spec.InH)
+	binary.LittleEndian.PutUint32(push[12:16], spec.InW)
+	binary.LittleEndian.PutUint32(push[16:20], spec.OutChannels)
+	binary.LittleEndian.PutUint32(push[20:24], spec.OutH)
+	binary.LittleEndian.PutUint32(push[24:28], spec.OutW)
+	binary.LittleEndian.PutUint32(push[28:32], spec.KernelH)
+	binary.LittleEndian.PutUint32(push[32:36], spec.KernelW)
+	binary.LittleEndian.PutUint32(push[36:40], spec.StrideH)
+	binary.LittleEndian.PutUint32(push[40:44], spec.StrideW)
+	binary.LittleEndian.PutUint32(push[44:48], spec.PadTop)
+	binary.LittleEndian.PutUint32(push[48:52], spec.PadLeft)
+	binary.LittleEndian.PutUint32(push[52:56], spec.DilationH)
+	binary.LittleEndian.PutUint32(push[56:60], spec.DilationW)
+	binary.LittleEndian.PutUint32(push[60:64], spec.Groups)
+	binary.LittleEndian.PutUint32(push[64:68], weightDType)
+	binary.LittleEndian.PutUint32(push[68:72], spec.BiasDType)
+	binary.LittleEndian.PutUint32(push[72:76], hasBias)
+	binary.LittleEndian.PutUint32(push[76:80], spec.Activation)
+
+	if useDirect {
+		gx := (spec.OutW + 15) / 16
+		gy := (spec.OutH + 15) / 16
+		gz := spec.Batch * spec.OutChannels
+		return s.dispatch(op, []*Buffer{input, weights, biasBuf, dst}, push[:], gx, gy, gz)
+	}
+	gx := (outChannelsPerGroup + 31) / 32
+	gy := (outSpatial + 31) / 32
+	gz := spec.Batch * spec.Groups
+	return s.dispatch(op, []*Buffer{input, weights, biasBuf, dst}, push[:], gx, gy, gz)
+}
+
+// EncodeConvTranspose2D records an NCHW 2D transposed convolution (standard or grouped).
+func (s *Scope) EncodeConvTranspose2D(input, weights, bias, dst *Buffer, spec device.ConvTranspose2DSpec) error {
+	if input == nil || weights == nil || dst == nil {
+		return fmt.Errorf("%w: nil conv_transpose2d buffer", ErrInvalid)
+	}
+	if spec.Batch == 0 || spec.OutChannels == 0 || spec.OutH == 0 || spec.OutW == 0 {
+		return nil
+	}
+	if spec.Groups == 0 || spec.InChannels%spec.Groups != 0 || spec.OutChannels%spec.Groups != 0 {
+		return fmt.Errorf("%w: invalid conv_transpose2d groups %d", ErrInvalid, spec.Groups)
+	}
+
+	hasBias := uint32(0)
+	biasBuf := weights
+	if spec.HasBias && bias != nil {
+		hasBias = 1
+		biasBuf = bias
+	}
+
+	op := OpConvTranspose2DF32
+	if spec.Float16 {
+		op = OpConvTranspose2DF16
+	}
+
+	var push [68]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Batch)
+	binary.LittleEndian.PutUint32(push[4:8], spec.InChannels)
+	binary.LittleEndian.PutUint32(push[8:12], spec.InH)
+	binary.LittleEndian.PutUint32(push[12:16], spec.InW)
+	binary.LittleEndian.PutUint32(push[16:20], spec.OutChannels)
+	binary.LittleEndian.PutUint32(push[20:24], spec.OutH)
+	binary.LittleEndian.PutUint32(push[24:28], spec.OutW)
+	binary.LittleEndian.PutUint32(push[28:32], spec.KernelH)
+	binary.LittleEndian.PutUint32(push[32:36], spec.KernelW)
+	binary.LittleEndian.PutUint32(push[36:40], spec.StrideH)
+	binary.LittleEndian.PutUint32(push[40:44], spec.StrideW)
+	binary.LittleEndian.PutUint32(push[44:48], spec.PadTop)
+	binary.LittleEndian.PutUint32(push[48:52], spec.PadLeft)
+	binary.LittleEndian.PutUint32(push[52:56], spec.DilationH)
+	binary.LittleEndian.PutUint32(push[56:60], spec.DilationW)
+	binary.LittleEndian.PutUint32(push[60:64], spec.Groups)
+	binary.LittleEndian.PutUint32(push[64:68], hasBias)
+
+	gx := (spec.OutW + 15) / 16
+	gy := (spec.OutH + 15) / 16
+	gz := spec.Batch * spec.OutChannels
+	return s.dispatch(op, []*Buffer{input, weights, biasBuf, dst}, push[:], gx, gy, gz)
+}
+
+// EncodePool2D records an NCHW 2D MaxPool2D or AvgPool2D dispatch.
+func (s *Scope) EncodePool2D(input, dst *Buffer, spec device.Pool2DSpec) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil pool2d buffer", ErrInvalid)
+	}
+	if spec.ChannelsTotal == 0 || spec.OutH == 0 || spec.OutW == 0 {
+		return nil
+	}
+
+	var op Op
+	if spec.Average {
+		op = OpAvgPool2DF32
+		if spec.Float16 {
+			op = OpAvgPool2DF16
+		}
+	} else {
+		op = OpMaxPool2DF32
+		if spec.Float16 {
+			op = OpMaxPool2DF16
+		}
+	}
+
+	countIncludePad := uint32(0)
+	if spec.CountIncludePad {
+		countIncludePad = 1
+	}
+
+	var push [56]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.ChannelsTotal)
+	binary.LittleEndian.PutUint32(push[4:8], spec.InH)
+	binary.LittleEndian.PutUint32(push[8:12], spec.InW)
+	binary.LittleEndian.PutUint32(push[12:16], spec.OutH)
+	binary.LittleEndian.PutUint32(push[16:20], spec.OutW)
+	binary.LittleEndian.PutUint32(push[20:24], spec.KernelH)
+	binary.LittleEndian.PutUint32(push[24:28], spec.KernelW)
+	binary.LittleEndian.PutUint32(push[28:32], spec.StrideH)
+	binary.LittleEndian.PutUint32(push[32:36], spec.StrideW)
+	binary.LittleEndian.PutUint32(push[36:40], spec.PadTop)
+	binary.LittleEndian.PutUint32(push[40:44], spec.PadLeft)
+	binary.LittleEndian.PutUint32(push[44:48], spec.DilationH)
+	binary.LittleEndian.PutUint32(push[48:52], spec.DilationW)
+	binary.LittleEndian.PutUint32(push[52:56], countIncludePad)
+
+	gx := (spec.OutW + 15) / 16
+	gy := (spec.OutH + 15) / 16
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, spec.ChannelsTotal)
+}
+
+// EncodeBatchNorm records channel-first BatchNorm with Float32 parameter buffers and Float32/Float16 I/O.
+func (s *Scope) EncodeBatchNorm(input, scale, bias, mean, variance, dst *Buffer, batch, channels, spatial uint32, epsilon float32, float16 bool) error {
+	if input == nil || scale == nil || bias == nil || mean == nil || variance == nil || dst == nil {
+		return fmt.Errorf("%w: nil batchnorm buffer", ErrInvalid)
+	}
+	count := batch * channels * spatial
+	if count == 0 {
+		return nil
+	}
+	op := OpBatchNormF32
+	if float16 {
+		op = OpBatchNormF16
+	}
+	var push [16]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], channels)
+	binary.LittleEndian.PutUint32(push[8:12], spatial)
+	binary.LittleEndian.PutUint32(push[12:16], math.Float32bits(epsilon))
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, scale, bias, mean, variance, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeResizeNearest2D records an NCHW 2D nearest-neighbor spatial resize.
+func (s *Scope) EncodeResizeNearest2D(input, dst *Buffer, outer, inH, inW, outH, outW uint32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil resize nearest buffer", ErrInvalid)
+	}
+	count := outer * outH * outW
+	if count == 0 {
+		return nil
+	}
+	op := OpResizeNearest2DU32
+	if float16 {
+		op = OpResizeNearest2DU16
+	}
+	var push [24]byte
+	binary.LittleEndian.PutUint32(push[0:4], outer)
+	binary.LittleEndian.PutUint32(push[4:8], inH)
+	binary.LittleEndian.PutUint32(push[8:12], inW)
+	binary.LittleEndian.PutUint32(push[12:16], outH)
+	binary.LittleEndian.PutUint32(push[16:20], outW)
+	binary.LittleEndian.PutUint32(push[20:24], count)
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeResizeBilinear2D records an NCHW 2D bilinear spatial resize.
+func (s *Scope) EncodeResizeBilinear2D(input, dst *Buffer, spec device.Resize2DSpec) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil resize bilinear buffer", ErrInvalid)
+	}
+	count := spec.Outer * spec.OutH * spec.OutW
+	if count == 0 {
+		return nil
+	}
+	op := OpResizeBilinear2DF32
+	if spec.Float16 {
+		op = OpResizeBilinear2DF16
+	}
+	alignCorners := uint32(0)
+	if spec.AlignCorners {
+		alignCorners = 1
+	}
+	var push [28]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Outer)
+	binary.LittleEndian.PutUint32(push[4:8], spec.InH)
+	binary.LittleEndian.PutUint32(push[8:12], spec.InW)
+	binary.LittleEndian.PutUint32(push[12:16], spec.OutH)
+	binary.LittleEndian.PutUint32(push[16:20], spec.OutW)
+	binary.LittleEndian.PutUint32(push[20:24], count)
+	binary.LittleEndian.PutUint32(push[24:28], alignCorners)
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeResizeBicubic2D records an NCHW 2D Keys bicubic spatial resize.
+func (s *Scope) EncodeResizeBicubic2D(input, dst *Buffer, spec device.Resize2DSpec) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil resize bicubic buffer", ErrInvalid)
+	}
+	count := spec.Outer * spec.OutH * spec.OutW
+	if count == 0 {
+		return nil
+	}
+	op := OpResizeBicubic2DF32
+	if spec.Float16 {
+		op = OpResizeBicubic2DF16
+	}
+	alignCorners := uint32(0)
+	if spec.AlignCorners {
+		alignCorners = 1
+	}
+	excludeOutside := uint32(0)
+	if spec.ExcludeOutside {
+		excludeOutside = 1
+	}
+	var push [36]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Outer)
+	binary.LittleEndian.PutUint32(push[4:8], spec.InH)
+	binary.LittleEndian.PutUint32(push[8:12], spec.InW)
+	binary.LittleEndian.PutUint32(push[12:16], spec.OutH)
+	binary.LittleEndian.PutUint32(push[16:20], spec.OutW)
+	binary.LittleEndian.PutUint32(push[20:24], count)
+	binary.LittleEndian.PutUint32(push[24:28], alignCorners)
+	binary.LittleEndian.PutUint32(push[28:32], math.Float32bits(spec.CubicCoeffA))
+	binary.LittleEndian.PutUint32(push[32:36], excludeOutside)
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodePad records an N-D tensor pad (constant, reflect, edge) for Float32 or Float16 tensors.
+func (s *Scope) EncodePad(input, dst *Buffer, spec device.PadSpec) error {
+	if spec.Float16 {
+		return s.encodePadRaw(input, dst, spec, uint32(float32ToFloat16Bits(spec.ConstantValue)), true)
+	}
+	return s.encodePadRaw(input, dst, spec, math.Float32bits(spec.ConstantValue), false)
+}
+
+// EncodePadInt32 records an N-D tensor pad (constant, reflect, edge) for Int32 tensors.
+func (s *Scope) EncodePadInt32(input, dst *Buffer, spec device.PadSpec, constantValue int32) error {
+	return s.encodePadRaw(input, dst, spec, uint32(constantValue), false)
+}
+
+func (s *Scope) encodePadRaw(input, dst *Buffer, spec device.PadSpec, constantBits uint32, is16Bit bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil pad buffer", ErrInvalid)
+	}
+	if spec.Count == 0 {
+		return nil
+	}
+	if spec.Mode > device.PadModeEdge {
+		return fmt.Errorf("%w: unsupported pad mode %d", ErrUnsupported, spec.Mode)
+	}
+	op := OpPadU32
+	if is16Bit {
+		op = OpPadU16
+	}
+	var push [112]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
+	binary.LittleEndian.PutUint32(push[4:8], spec.Count)
+	binary.LittleEndian.PutUint32(push[8:12], uint32(spec.Mode))
+	binary.LittleEndian.PutUint32(push[12:16], constantBits)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint32(push[16+i*4:20+i*4], spec.InDims[i])
+		binary.LittleEndian.PutUint32(push[40+i*4:44+i*4], spec.InStrides[i])
+		binary.LittleEndian.PutUint32(push[64+i*4:68+i*4], spec.OutStrides[i])
+		binary.LittleEndian.PutUint32(push[88+i*4:92+i*4], uint32(spec.PadBegin[i]))
+	}
+	groups := (spec.Count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeLeakyReLU records NaN-preserving LeakyReLU (x > 0 ? x : x * alpha).
+func (s *Scope) EncodeLeakyReLU(input, dst *Buffer, alpha float32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil leaky relu buffer", ErrInvalid)
+	}
+	elemBytes := uint64(4)
+	op := OpLeakyReLUF32
+	if float16 {
+		elemBytes = 2
+		op = OpLeakyReLUF16
+	}
+	count := uint32(dst.byteSize / elemBytes)
+	if count == 0 {
+		return nil
+	}
+	var push [8]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	binary.LittleEndian.PutUint32(push[4:8], math.Float32bits(alpha))
+	groups := (count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeGridSample2D records a 4D NCHW spatial grid sample (bilinear/nearest,
+// zeros/border/reflection, align_corners false/true) with FP32 coordinate math.
+func (s *Scope) EncodeGridSample2D(input, grid, dst *Buffer, spec device.GridSample2DSpec) error {
+	if input == nil || grid == nil || dst == nil {
+		return fmt.Errorf("%w: nil grid sample 2d buffer", ErrInvalid)
+	}
+	outHW := spec.OutH * spec.OutW
+	if spec.Batch == 0 || spec.Channels == 0 || outHW == 0 {
+		return nil
+	}
+	if spec.Mode > device.GridSampleNearest {
+		return fmt.Errorf("%w: unsupported grid sample mode %d", ErrUnsupported, spec.Mode)
+	}
+	if spec.PaddingMode > device.GridSamplePadReflection {
+		return fmt.Errorf("%w: unsupported grid sample padding mode %d", ErrUnsupported, spec.PaddingMode)
+	}
+	op := OpGridSample2DF32
+	if spec.Float16 {
+		op = OpGridSample2DF16
+	}
+	alignCorners := uint32(0)
+	if spec.AlignCorners {
+		alignCorners = 1
+	}
+	var push [36]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Batch)
+	binary.LittleEndian.PutUint32(push[4:8], spec.Channels)
+	binary.LittleEndian.PutUint32(push[8:12], spec.InH)
+	binary.LittleEndian.PutUint32(push[12:16], spec.InW)
+	binary.LittleEndian.PutUint32(push[16:20], spec.OutH)
+	binary.LittleEndian.PutUint32(push[20:24], spec.OutW)
+	binary.LittleEndian.PutUint32(push[24:28], uint32(spec.Mode))
+	binary.LittleEndian.PutUint32(push[28:32], uint32(spec.PaddingMode))
+	binary.LittleEndian.PutUint32(push[32:36], alignCorners)
+
+	gx := (outHW + 63) / 64
+	c4 := (spec.Channels + 3) / 4
+	gy := (c4 + 3) / 4
+	return s.dispatch(op, []*Buffer{input, grid, dst}, push[:], gx, gy, spec.Batch)
+}
+
+// EncodeTopK records a parallel bitonic TopK selection producing matching-dtype
+// values and GPU-resident Int32 indices with smaller-index-first tie-breaking.
+func (s *Scope) EncodeTopK(input, valuesDst, indicesDst *Buffer, spec device.TopKSpec) error {
+	if input == nil || valuesDst == nil || indicesDst == nil {
+		return fmt.Errorf("%w: nil topk buffer", ErrInvalid)
+	}
+	totalSlices := spec.Outer * spec.Inner
+	if totalSlices == 0 || spec.AxisSize == 0 || spec.K == 0 {
+		return nil
+	}
+	largest := uint32(0)
+	if spec.Largest {
+		largest = 1
+	}
+
+	if spec.K <= 1024 {
+		var chunkSize uint32
+		if spec.AxisSize <= 1024 {
+			chunkSize = nextPow2U32(spec.AxisSize)
+			if chunkSize < 2 {
+				chunkSize = 2
+			}
+		} else {
+			chunkSize = nextPow2U32(spec.K)
+			if chunkSize < 32 {
+				chunkSize = 32
+			}
+			if chunkSize > 1024 {
+				chunkSize = 1024
+			}
+		}
+		op := OpTopKStreamF32
+		if spec.Float16 {
+			op = OpTopKStreamF16
+		}
+		gx, gy := grid2D(totalSlices)
+		var push [32]byte
+		binary.LittleEndian.PutUint32(push[0:4], spec.Outer)
+		binary.LittleEndian.PutUint32(push[4:8], spec.AxisSize)
+		binary.LittleEndian.PutUint32(push[8:12], spec.Inner)
+		binary.LittleEndian.PutUint32(push[12:16], spec.K)
+		binary.LittleEndian.PutUint32(push[16:20], largest)
+		binary.LittleEndian.PutUint32(push[20:24], chunkSize)
+		binary.LittleEndian.PutUint32(push[24:28], totalSlices)
+		binary.LittleEndian.PutUint32(push[28:32], gx)
+		return s.dispatch(op, []*Buffer{input, valuesDst, indicesDst}, push[:], gx, gy, 1)
+	}
+
+	if spec.AxisSize <= 2048 {
+		op := OpTopKFullF32
+		if spec.Float16 {
+			op = OpTopKFullF16
+		}
+		gx, gy := grid2D(totalSlices)
+		var push [32]byte
+		binary.LittleEndian.PutUint32(push[0:4], spec.Outer)
+		binary.LittleEndian.PutUint32(push[4:8], spec.AxisSize)
+		binary.LittleEndian.PutUint32(push[8:12], spec.Inner)
+		binary.LittleEndian.PutUint32(push[12:16], spec.K)
+		binary.LittleEndian.PutUint32(push[16:20], largest)
+		binary.LittleEndian.PutUint32(push[20:24], 2048)
+		binary.LittleEndian.PutUint32(push[24:28], totalSlices)
+		binary.LittleEndian.PutUint32(push[28:32], gx)
+		return s.dispatch(op, []*Buffer{input, valuesDst, indicesDst}, push[:], gx, gy, 1)
+	}
+
+	// Global bitonic sort in a Scope-owned scratch buffer for K > 1024 && AxisSize > 2048.
+	padSize := nextPow2U32(spec.AxisSize)
+	if padSize < 4096 {
+		padSize = 4096
+	}
+	numBlocks := padSize / 2048
+	pairBytes := uint64(totalSlices) * uint64(padSize) * 8
+	pairBuf, err := s.runtime.NewByteBuffer(pairBytes)
+	if err != nil {
+		return err
+	}
+	s.addScratch(pairBuf)
+
+	initOp := OpTopKGlobalInitF32
+	extractOp := OpTopKGlobalExtractF32
+	if spec.Float16 {
+		initOp = OpTopKGlobalInitF16
+		extractOp = OpTopKGlobalExtractF16
+	}
+
+	totalWGs := totalSlices * numBlocks
+	gx, gy := grid2D(totalWGs)
+	var initPush [28]byte
+	binary.LittleEndian.PutUint32(initPush[0:4], spec.AxisSize)
+	binary.LittleEndian.PutUint32(initPush[4:8], spec.Inner)
+	binary.LittleEndian.PutUint32(initPush[8:12], largest)
+	binary.LittleEndian.PutUint32(initPush[12:16], padSize)
+	binary.LittleEndian.PutUint32(initPush[16:20], numBlocks)
+	binary.LittleEndian.PutUint32(initPush[20:24], totalWGs)
+	binary.LittleEndian.PutUint32(initPush[24:28], gx)
+	if err := s.dispatch(initOp, []*Buffer{input, pairBuf}, initPush[:], gx, gy, 1); err != nil {
+		return err
+	}
+
+	totalPairs := totalSlices * (padSize >> 1)
+	pairGroups := (totalPairs + 255) / 256
+	stepGX, stepGY := grid2D(pairGroups)
+	for size := uint32(4096); size <= padSize; size <<= 1 {
+		for stepStride := size >> 1; stepStride >= 2048; stepStride >>= 1 {
+			var stepPush [24]byte
+			binary.LittleEndian.PutUint32(stepPush[0:4], totalPairs)
+			binary.LittleEndian.PutUint32(stepPush[4:8], padSize)
+			binary.LittleEndian.PutUint32(stepPush[8:12], largest)
+			binary.LittleEndian.PutUint32(stepPush[12:16], size)
+			binary.LittleEndian.PutUint32(stepPush[16:20], stepStride)
+			binary.LittleEndian.PutUint32(stepPush[20:24], stepGX)
+			if err := s.dispatch(OpTopKGlobalStep, []*Buffer{pairBuf}, stepPush[:], stepGX, stepGY, 1); err != nil {
+				return err
+			}
+		}
+		var mergePush [24]byte
+		binary.LittleEndian.PutUint32(mergePush[0:4], padSize)
+		binary.LittleEndian.PutUint32(mergePush[4:8], largest)
+		binary.LittleEndian.PutUint32(mergePush[8:12], size)
+		binary.LittleEndian.PutUint32(mergePush[12:16], numBlocks)
+		binary.LittleEndian.PutUint32(mergePush[16:20], totalWGs)
+		binary.LittleEndian.PutUint32(mergePush[20:24], gx)
+		if err := s.dispatch(OpTopKGlobalMerge, []*Buffer{pairBuf}, mergePush[:], gx, gy, 1); err != nil {
+			return err
+		}
+	}
+
+	totalOut := totalSlices * spec.K
+	outGroups := (totalOut + 255) / 256
+	outGX, outGY := grid2D(outGroups)
+	var extractPush [20]byte
+	binary.LittleEndian.PutUint32(extractPush[0:4], spec.Inner)
+	binary.LittleEndian.PutUint32(extractPush[4:8], spec.K)
+	binary.LittleEndian.PutUint32(extractPush[8:12], padSize)
+	binary.LittleEndian.PutUint32(extractPush[12:16], totalOut)
+	binary.LittleEndian.PutUint32(extractPush[16:20], outGX)
+	return s.dispatch(extractOp, []*Buffer{pairBuf, valuesDst, indicesDst}, extractPush[:], outGX, outGY, 1)
+}
+
+// EncodeGatherElements records an ONNX GatherElements dispatch with Int32 GPU indices.
+func (s *Scope) EncodeGatherElements(data, indices, dst *Buffer, spec device.GatherElementsSpec) error {
+	if data == nil || indices == nil || dst == nil {
+		return fmt.Errorf("%w: nil gather elements buffer", ErrInvalid)
+	}
+	if spec.Count == 0 {
+		return nil
+	}
+	if spec.ElemBytes != 4 && spec.ElemBytes != 2 {
+		return fmt.Errorf("%w: gather elements element width %d bytes", ErrUnsupported, spec.ElemBytes)
+	}
+	if spec.MatchingNonAxisDims && spec.Outer <= 65535 && (spec.OutAxisDim+15)/16 <= 65535 && (spec.Inner+15)/16 <= 65535 {
+		op := OpGatherElements3DU32
+		if spec.ElemBytes == 2 {
+			op = OpGatherElements3DU16
+		}
+		var push [16]byte
+		binary.LittleEndian.PutUint32(push[0:4], spec.Outer)
+		binary.LittleEndian.PutUint32(push[4:8], spec.DataAxisDim)
+		binary.LittleEndian.PutUint32(push[8:12], spec.OutAxisDim)
+		binary.LittleEndian.PutUint32(push[12:16], spec.Inner)
+		gx := (spec.Inner + 15) / 16
+		gy := (spec.OutAxisDim + 15) / 16
+		return s.dispatch(op, []*Buffer{data, indices, dst}, push[:], gx, gy, spec.Outer)
+	}
+
+	op := OpGatherElementsNDU32
+	if spec.ElemBytes == 2 {
+		op = OpGatherElementsNDU16
+	}
+	var push [64]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
+	binary.LittleEndian.PutUint32(push[4:8], spec.Axis)
+	binary.LittleEndian.PutUint32(push[8:12], spec.Count)
+	binary.LittleEndian.PutUint32(push[12:16], spec.DataAxisDim)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint32(push[16+i*4:20+i*4], spec.DataStrides[i])
+		binary.LittleEndian.PutUint32(push[40+i*4:44+i*4], spec.OutStrides[i])
+	}
+	groups := (spec.Count + 255) / 256
+	return s.dispatch(op, []*Buffer{data, indices, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeGatherRows records a row gather from source[R, C] into destination[len(rows), C].
+func (s *Scope) EncodeGatherRows(src, dst *Buffer, columns uint64, rows []int64, srcDType, dstDType uint32) error {
+	if src == nil || dst == nil {
+		return fmt.Errorf("%w: nil gather rows buffer", ErrInvalid)
+	}
+	if columns == 0 || len(rows) == 0 {
+		return nil
+	}
+	if columns > math.MaxUint32 || len(rows) > math.MaxUint32 {
+		return fmt.Errorf("%w: gather rows dimensions exceed uint32", ErrInvalid)
+	}
+	var op Op
+	switch {
+	case srcDType == dstDType && (srcDType == DTypeFloat32 || srcDType == DTypeInt32):
+		op = OpGatherRowsU32
+	case srcDType == dstDType && (srcDType == DTypeFloat16 || srcDType == DTypeBFloat16):
+		op = OpGatherRowsU16
+	case srcDType == DTypeFloat16 && dstDType == DTypeFloat32:
+		op = OpGatherRowsF16ToF32
+	case srcDType == DTypeBFloat16 && dstDType == DTypeFloat32:
+		op = OpGatherRowsBF16ToF32
+	default:
+		return fmt.Errorf("%w: gather rows dtype conversion (%d -> %d)", ErrUnsupported, srcDType, dstDType)
+	}
+
+	raw := make([]byte, len(rows)*4)
+	for i, r := range rows {
+		if r < 0 || r > math.MaxUint32 {
+			return fmt.Errorf("%w: gather row index %d out of uint32 range", ErrInvalid, r)
+		}
+		binary.LittleEndian.PutUint32(raw[i*4:i*4+4], uint32(r))
+	}
+	rowBuf, err := s.runtime.NewByteBuffer(uint64(len(raw)))
+	if err != nil {
+		return err
+	}
+	if err := rowBuf.UploadBytes(raw); err != nil {
+		rowBuf.Release()
+		return err
+	}
+	s.addScratch(rowBuf)
+
+	var push [8]byte
+	binary.LittleEndian.PutUint32(push[0:4], uint32(columns))
+	binary.LittleEndian.PutUint32(push[4:8], uint32(len(rows)))
+	gx := (uint32(columns) + 255) / 256
+	gy := uint32(len(rows))
+	if gy > 65535 {
+		gy = 65535
+	}
+	return s.dispatch(op, []*Buffer{src, rowBuf, dst}, push[:], gx, gy, 1)
+}
+
+// EncodeTile records an N-D tensor tiling dispatch (up to rank 6).
+func (s *Scope) EncodeTile(input, dst *Buffer, spec device.TileSpec) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil tile buffer", ErrInvalid)
+	}
+	if spec.Count == 0 {
+		return nil
+	}
+	if spec.ElemBytes != 4 && spec.ElemBytes != 2 {
+		return fmt.Errorf("%w: tile element width %d bytes", ErrUnsupported, spec.ElemBytes)
+	}
+	op := OpTileU32
+	if spec.ElemBytes == 2 {
+		op = OpTileU16
+	}
+	var push [80]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
+	binary.LittleEndian.PutUint32(push[4:8], spec.Count)
+	for i := 0; i < 6; i++ {
+		binary.LittleEndian.PutUint32(push[8+i*4:12+i*4], spec.InDims[i])
+		binary.LittleEndian.PutUint32(push[32+i*4:36+i*4], spec.InStrides[i])
+		binary.LittleEndian.PutUint32(push[56+i*4:60+i*4], spec.OutStrides[i])
+	}
+	groups := (spec.Count + 255) / 256
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
+// EncodeReduceSum records an axis sum reduction with FP32 accumulation.
+func (s *Scope) EncodeReduceSum(input, dst *Buffer, outer, axisSize, inner uint32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil reduce sum buffer", ErrInvalid)
+	}
+	if outer == 0 || axisSize == 0 || inner == 0 {
+		return nil
+	}
+	if inner == 1 {
+		op := OpReduceSumLastF32
+		if float16 {
+			op = OpReduceSumLastF16
+		}
+		gx, gy := grid2D(outer)
+		var push [12]byte
+		binary.LittleEndian.PutUint32(push[0:4], outer)
+		binary.LittleEndian.PutUint32(push[4:8], axisSize)
+		binary.LittleEndian.PutUint32(push[8:12], gx)
+		return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, 1)
+	}
+
+	op := OpReduceSumStridedF32
+	if float16 {
+		op = OpReduceSumStridedF16
+	}
+	totalSlices := outer * inner
+	groups := (totalSlices + 255) / 256
+	gx, gy := grid2D(groups)
+	var push [20]byte
+	binary.LittleEndian.PutUint32(push[0:4], outer)
+	binary.LittleEndian.PutUint32(push[4:8], axisSize)
+	binary.LittleEndian.PutUint32(push[8:12], inner)
+	binary.LittleEndian.PutUint32(push[12:16], totalSlices)
+	binary.LittleEndian.PutUint32(push[16:20], gx)
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, 1)
+}
+
+// EncodeReduceMinMax records an axis min or max reduction with NaN propagation.
+func (s *Scope) EncodeReduceMinMax(input, dst *Buffer, outer, axisSize, inner uint32, isMin, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil reduce minmax buffer", ErrInvalid)
+	}
+	if outer == 0 || axisSize == 0 || inner == 0 {
+		return nil
+	}
+	minFlag := uint32(0)
+	if isMin {
+		minFlag = 1
+	}
+	if inner == 1 {
+		op := OpReduceMinMaxLastF32
+		if float16 {
+			op = OpReduceMinMaxLastF16
+		}
+		gx, gy := grid2D(outer)
+		var push [16]byte
+		binary.LittleEndian.PutUint32(push[0:4], outer)
+		binary.LittleEndian.PutUint32(push[4:8], axisSize)
+		binary.LittleEndian.PutUint32(push[8:12], minFlag)
+		binary.LittleEndian.PutUint32(push[12:16], gx)
+		return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, 1)
+	}
+
+	op := OpReduceMinMaxStridedF32
+	if float16 {
+		op = OpReduceMinMaxStridedF16
+	}
+	totalSlices := outer * inner
+	groups := (totalSlices + 255) / 256
+	gx, gy := grid2D(groups)
+	var push [24]byte
+	binary.LittleEndian.PutUint32(push[0:4], outer)
+	binary.LittleEndian.PutUint32(push[4:8], axisSize)
+	binary.LittleEndian.PutUint32(push[8:12], inner)
+	binary.LittleEndian.PutUint32(push[12:16], minFlag)
+	binary.LittleEndian.PutUint32(push[16:20], totalSlices)
+	binary.LittleEndian.PutUint32(push[20:24], gx)
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, 1)
+}
+
+// EncodeArgMax records a last-axis ArgMax reduction into an Int32 destination buffer.
+func (s *Scope) EncodeArgMax(input, dst *Buffer, rows, cols uint32, float16 bool) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil argmax buffer", ErrInvalid)
+	}
+	if rows == 0 || cols == 0 {
+		return nil
+	}
+	op := OpArgMaxF32
+	if float16 {
+		op = OpArgMaxF16
+	}
+	gx, gy := grid2D(rows)
+	var push [12]byte
+	binary.LittleEndian.PutUint32(push[0:4], rows)
+	binary.LittleEndian.PutUint32(push[4:8], cols)
+	binary.LittleEndian.PutUint32(push[8:12], gx)
+	return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, 1)
+}
+
+// EncodeSwiGLUSplit records fused SiLU(gate) * up from a packed [rows, 2*hiddenDim] tensor.
+func (s *Scope) EncodeSwiGLUSplit(packedGateUp, dst *Buffer, rows, hiddenDim uint32, float16 bool) error {
+	if packedGateUp == nil || dst == nil {
+		return fmt.Errorf("%w: nil swiglu split buffer", ErrInvalid)
+	}
+	total := rows * hiddenDim
+	if total == 0 {
+		return nil
+	}
+	op := OpSwiGLUSplitF32
+	if float16 {
+		op = OpSwiGLUSplitF16
+	}
+	var push [12]byte
+	binary.LittleEndian.PutUint32(push[0:4], rows)
+	binary.LittleEndian.PutUint32(push[4:8], hiddenDim)
+	binary.LittleEndian.PutUint32(push[8:12], total)
+	groups := (total + 255) / 256
+	return s.dispatch(op, []*Buffer{packedGateUp, dst}, push[:], groups, 1, 1)
 }
 
 func (s *Scope) dispatch(op Op, bufs []*Buffer, push []byte, gx, gy, gz uint32) error {
@@ -661,6 +2124,12 @@ func (s *Scope) dispatch(op Op, bufs []*Buffer, push []byte, gx, gy, gz uint32) 
 	if s.committed {
 		return fmt.Errorf("%w: scope already committed", ErrInvalid)
 	}
+	if len(bufs) == 0 || len(bufs) > maxBindings {
+		return fmt.Errorf("%w: invalid binding count %d (max %d)", ErrInvalid, len(bufs), maxBindings)
+	}
+	if len(push) > maxPushConstantBytes {
+		return fmt.Errorf("%w: push constant size %d exceeds %d", ErrInvalid, len(push), maxPushConstantBytes)
+	}
 
 	pipeline, expectedBindings, err := s.runtime.pipelineFor(op)
 	if err != nil {
@@ -671,9 +2140,9 @@ func (s *Scope) dispatch(op Op, bufs []*Buffer, push []byte, gx, gy, gz uint32) 
 	}
 
 	var (
-		cBufs    [3]C.uint64_t
-		cOffsets [3]C.uint64_t
-		cRanges  [3]C.uint64_t
+		cBufs    [maxBindings]C.uint64_t
+		cOffsets [maxBindings]C.uint64_t
+		cRanges  [maxBindings]C.uint64_t
 		errBuf   [errBufLen]C.char
 	)
 	for i, b := range bufs {
@@ -766,8 +2235,8 @@ func (s *Scope) Wait() error {
 // Release destroys the scope's command pool, descriptor pools, and fence.
 func (s *Scope) Release() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.released {
+		s.mu.Unlock()
 		return nil
 	}
 	if s.committed && !s.waited && s.cScope != nil && s.runtime != nil {
@@ -776,12 +2245,21 @@ func (s *Scope) Release() error {
 		s.waited = true
 	}
 	s.released = true
+	scratch := s.scratch
+	s.scratch = nil
 	if s.cScope != nil && s.runtime != nil {
 		C.nn_vk_scope_destroy(s.runtime.ctx, s.cScope)
 		s.cScope = nil
 		s.runtime.mu.Lock()
 		s.runtime.liveScopes--
 		s.runtime.mu.Unlock()
+	}
+	s.mu.Unlock()
+
+	for _, buf := range scratch {
+		if buf != nil {
+			buf.Release()
+		}
 	}
 	return nil
 }

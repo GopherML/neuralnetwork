@@ -54,15 +54,15 @@ func TestVulkanOpenAndUnsupportedOp(t *testing.T) {
 	t.Logf("gpu.OpenVulkan: %s (%s, API %s, isUMA=%t, sharedMem=%d)",
 		info.Name, info.DeviceType, info.APIVersionString(), info.IsUMA, info.MaxComputeSharedMemorySize)
 
-	// Verify unsupported Wave V2+ op returns ErrUnsupported rather than panicking.
+	// Verify unimplemented Wave V2-C+ op returns ErrUnsupported rather than panicking.
 	ctx := context.Background()
 	in := requireTensor(t, d, 4, 8)
 	out := requireTensor(t, d, 4, 8)
 	requireError(t, in.Upload(make([]float32, 32)), nil)
 	scope := requireScope(t, d)
-	err := scope.Softmax(in, out)
+	err := scope.QuantizeDequantize(out, in, 0.1, 0.0, -128.0, 127.0)
 	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for Softmax in Wave V1, got %v", err)
+		t.Fatalf("expected ErrUnsupported for QuantizeDequantize in Wave V2-B, got %v", err)
 	}
 	_ = ctx
 }

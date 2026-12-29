@@ -1,0 +1,40 @@
+#version 450
+
+#ifdef CACHE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define DST_T uint16_t
+#define STORE_DST(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define DST_T float
+#define STORE_DST(v) (v)
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer KeysBuf {
+    float keys[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ValuesBuf {
+    float values[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer TargetBuf {
+    DST_T target[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint plane;
+    uint prefix;
+    uint count;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    target[pc.prefix + idx] = STORE_DST(keys[idx]);
+    target[pc.plane + pc.prefix + idx] = STORE_DST(values[idx]);
+}

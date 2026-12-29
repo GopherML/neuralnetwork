@@ -1,0 +1,41 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// NaN-preserving LeakyReLU: x > 0 ? x : x * alpha.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    IO_T src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    IO_T dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint count;
+    float alpha;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    float x = LOAD_IO(src[idx]);
+    if (!isnan(x)) {
+        x = (x > 0.0) ? x : (x * pc.alpha);
+    }
+    dst[idx] = STORE_IO(x);
+}

@@ -1,16 +1,28 @@
 #version 450
 
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_T uint16_t
+#define LOAD_F32(v) unpackHalf2x16(uint(v)).x
+#define STORE_F32(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define STORAGE_T float
+#define LOAD_F32(v) (v)
+#define STORE_F32(v) (v)
+#endif
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
-    float src[];
+    STORAGE_T src[];
 };
 
 layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
-    float dst[];
+    STORAGE_T dst[];
 };
 
-layout(push_constant) uniform Push {
+layout(std430, push_constant) uniform Push {
     uint count;
 } pc;
 
@@ -121,32 +133,34 @@ void main() {
     if (idx >= pc.count) {
         return;
     }
-    float x = src[idx];
+    float x = LOAD_F32(src[idx]);
+    float outVal;
 #if defined(OP_RELU)
-    dst[idx] = nn_relu(x);
+    outVal = nn_relu(x);
 #elif defined(OP_SIGMOID)
-    dst[idx] = nn_sigmoid(x);
+    outVal = nn_sigmoid(x);
 #elif defined(OP_GELU)
-    dst[idx] = nn_gelu(x);
+    outVal = nn_gelu(x);
 #elif defined(OP_GELU_TANH)
-    dst[idx] = nn_gelu_tanh(x);
+    outVal = nn_gelu_tanh(x);
 #elif defined(OP_ERF)
-    dst[idx] = nn_erf(x);
+    outVal = nn_erf(x);
 #elif defined(OP_EXP)
-    dst[idx] = exp(x);
+    outVal = exp(x);
 #elif defined(OP_SQRT)
-    dst[idx] = sqrt(x);
+    outVal = sqrt(x);
 #elif defined(OP_SILU)
-    dst[idx] = nn_silu(x);
+    outVal = nn_silu(x);
 #elif defined(OP_TANH)
-    dst[idx] = nn_tanh(x);
+    outVal = nn_tanh(x);
 #elif defined(OP_ABS)
-    dst[idx] = abs(x);
+    outVal = abs(x);
 #elif defined(OP_SIN)
-    dst[idx] = sin(x);
+    outVal = sin(x);
 #elif defined(OP_COS)
-    dst[idx] = cos(x);
+    outVal = cos(x);
 #else
 #error "unary_f32.comp requires a valid OP_* macro"
 #endif
+    dst[idx] = STORE_F32(outVal);
 }

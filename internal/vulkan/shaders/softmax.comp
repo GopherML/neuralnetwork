@@ -1,0 +1,127 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    IO_T src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    IO_T dst[];
+};
+
+#if defined(MODE_LAST_AXIS)
+// Numerically stable max-subtracted last-axis softmax.
+// Shared memory: 256 * 4 = 1024 bytes.
+layout(std430, push_constant) uniform Push {
+    uint outer;
+    uint axisSize;
+} pc;
+
+shared float sdata[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.outer) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint start = row * pc.axisSize;
+    float negInf = uintBitsToFloat(0xff800000u);
+
+    float localMax = negInf;
+    for (uint i = tid; i < pc.axisSize; i += 256u) {
+        float v = LOAD_IO(src[start + i]);
+        if (v > localMax) {
+            localMax = v;
+        }
+    }
+    sdata[tid] = localMax;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float other = sdata[tid + stride];
+            if (other > sdata[tid]) {
+                sdata[tid] = other;
+            }
+        }
+        barrier();
+    }
+    float rowMax = sdata[0];
+
+    float localSum = 0.0;
+    for (uint i = tid; i < pc.axisSize; i += 256u) {
+        float v = LOAD_IO(src[start + i]);
+        float e = (v == negInf && rowMax == negInf) ? 0.0 : exp(v - rowMax);
+        localSum += e;
+    }
+    sdata[tid] = localSum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float rowSum = sdata[0];
+    float invSum = (rowSum > 0.0) ? (1.0 / rowSum) : 0.0;
+
+    for (uint i = tid; i < pc.axisSize; i += 256u) {
+        float v = LOAD_IO(src[start + i]);
+        float e = (v == negInf && rowMax == negInf) ? 0.0 : exp(v - rowMax);
+        dst[start + i] = STORE_IO(e * invSum);
+    }
+}
+#else
+// General strided axis softmax over [outer, axisSize, inner].
+layout(std430, push_constant) uniform Push {
+    uint outer;
+    uint axisSize;
+    uint inner;
+} pc;
+
+void main() {
+    uint slice = gl_GlobalInvocationID.x;
+    uint totalSlices = pc.outer * pc.inner;
+    if (slice >= totalSlices) {
+        return;
+    }
+    uint o = slice / pc.inner;
+    uint inIdx = slice % pc.inner;
+    uint base = o * pc.axisSize * pc.inner + inIdx;
+    uint stride = pc.inner;
+    float negInf = uintBitsToFloat(0xff800000u);
+
+    float rowMax = negInf;
+    for (uint a = 0u; a < pc.axisSize; ++a) {
+        float v = LOAD_IO(src[base + a * stride]);
+        if (v > rowMax) {
+            rowMax = v;
+        }
+    }
+    float rowSum = 0.0;
+    for (uint a = 0u; a < pc.axisSize; ++a) {
+        float v = LOAD_IO(src[base + a * stride]);
+        float e = (v == negInf && rowMax == negInf) ? 0.0 : exp(v - rowMax);
+        rowSum += e;
+    }
+    float invSum = (rowSum > 0.0) ? (1.0 / rowSum) : 0.0;
+    for (uint a = 0u; a < pc.axisSize; ++a) {
+        float v = LOAD_IO(src[base + a * stride]);
+        float e = (v == negInf && rowMax == negInf) ? 0.0 : exp(v - rowMax);
+        dst[base + a * stride] = STORE_IO(e * invSum);
+    }
+}
+#endif

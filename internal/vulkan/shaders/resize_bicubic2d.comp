@@ -1,0 +1,129 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// NCHW 2D Keys bicubic spatial resize (align_corners or half_pixel, excludeOutside) with FP32 math.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint outer;
+    uint inH;
+    uint inW;
+    uint outH;
+    uint outW;
+    uint count;
+    uint alignCorners;
+    float cubicCoeffA;
+    uint excludeOutside;
+} pc;
+
+float resizeCoord(uint outCoord, uint inDim, uint outDim, uint alignCorners) {
+    if (alignCorners != 0u) {
+        if (outDim <= 1u) {
+            return 0.0;
+        }
+        return float(outCoord) * float(inDim - 1u) / float(outDim - 1u);
+    }
+    return (float(outCoord) + 0.5) * (float(inDim) / float(outDim)) - 0.5;
+}
+
+float bicubicWeight(float t, float a) {
+    if (t <= 1.0) {
+        return ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0;
+    }
+    if (t < 2.0) {
+        return ((a * t - 5.0 * a) * t + 8.0 * a) * t - 4.0 * a;
+    }
+    return 0.0;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    uint outX = idx % pc.outW;
+    uint tmp = idx / pc.outW;
+    uint outY = tmp % pc.outH;
+    uint oc = tmp / pc.outH;
+
+    float inY = resizeCoord(outY, pc.inH, pc.outH, pc.alignCorners);
+    float inX = resizeCoord(outX, pc.inW, pc.outW, pc.alignCorners);
+
+    int baseY = int(floor(inY));
+    float sy = inY - float(baseY);
+    int baseX = int(floor(inX));
+    float sx = inX - float(baseX);
+
+    float wy[4];
+    int iy[4];
+    float wSumY = 0.0;
+    int maxY = int(pc.inH) - 1;
+    for (int k = 0; k < 4; ++k) {
+        int off = k - 1;
+        int coord = baseY + off;
+        float w = bicubicWeight(abs(float(off) - sy), pc.cubicCoeffA);
+        if (pc.excludeOutside != 0u && (coord < 0 || coord > maxY)) {
+            w = 0.0;
+        }
+        wy[k] = w;
+        wSumY += w;
+        iy[k] = clamp(coord, 0, maxY);
+    }
+    if (pc.excludeOutside != 0u && wSumY != 0.0) {
+        for (int k = 0; k < 4; ++k) {
+            wy[k] /= wSumY;
+        }
+    }
+
+    float wx[4];
+    int ix[4];
+    float wSumX = 0.0;
+    int maxX = int(pc.inW) - 1;
+    for (int k = 0; k < 4; ++k) {
+        int off = k - 1;
+        int coord = baseX + off;
+        float w = bicubicWeight(abs(float(off) - sx), pc.cubicCoeffA);
+        if (pc.excludeOutside != 0u && (coord < 0 || coord > maxX)) {
+            w = 0.0;
+        }
+        wx[k] = w;
+        wSumX += w;
+        ix[k] = clamp(coord, 0, maxX);
+    }
+    if (pc.excludeOutside != 0u && wSumX != 0.0) {
+        for (int k = 0; k < 4; ++k) {
+            wx[k] /= wSumX;
+        }
+    }
+
+    uint chanBase = oc * pc.inH * pc.inW;
+    float acc = 0.0;
+    for (int ky = 0; ky < 4; ++ky) {
+        uint rowBase = chanBase + uint(iy[ky]) * pc.inW;
+        float rowSum = 0.0;
+        for (int kx = 0; kx < 4; ++kx) {
+            rowSum += wx[kx] * LOAD_IO(inData[rowBase + uint(ix[kx])]);
+        }
+        acc += wy[ky] * rowSum;
+    }
+    outData[idx] = STORE_IO(acc);
+}

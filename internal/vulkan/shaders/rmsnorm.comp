@@ -1,0 +1,98 @@
+#version 450
+
+#ifdef WEIGHT_16BIT
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+// Max-scaled numerically stable RMSNorm along last axis [rows, width].
+// Matches Metal AttentionMath TensorRMSNorm / Float16 / BFloat16 weight semantics.
+// Shared memory: 256 * 4 = 1024 bytes.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    float inData[];
+};
+
+#ifdef WEIGHT_16BIT
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    uint16_t weightRaw[];
+};
+
+float loadWeight(uint idx, uint weightDType) {
+    if (weightDType == 2u) {
+        return uintBitsToFloat(uint(weightRaw[idx]) << 16u);
+    }
+    return unpackHalf2x16(uint(weightRaw[idx])).x;
+}
+#else
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    float weightData[];
+};
+
+float loadWeight(uint idx, uint weightDType) {
+    return weightData[idx];
+}
+#endif
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    float outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint width;
+    float rootEpsilon;
+    uint weightDType;
+} pc;
+
+shared float sdata[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint start = row * pc.width;
+
+    float localMax = 0.0;
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float a = abs(inData[start + i]);
+        if (a > localMax) {
+            localMax = a;
+        }
+    }
+    sdata[tid] = localMax;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float other = sdata[tid + stride];
+            if (other > sdata[tid]) {
+                sdata[tid] = other;
+            }
+        }
+        barrier();
+    }
+    float scale = max(pc.rootEpsilon, sdata[0]);
+
+    float localSum = 0.0;
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float v = inData[start + i] / scale;
+        localSum += v * v;
+    }
+    sdata[tid] = localSum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float scaledEps = pc.rootEpsilon / scale;
+    float inv = inversesqrt(sdata[0] / float(pc.width) + scaledEps * scaledEps);
+
+    for (uint i = tid; i < pc.width; i += 256u) {
+        outData[start + i] = ((inData[start + i] / scale) * inv) * loadWeight(i, pc.weightDType);
+    }
+}

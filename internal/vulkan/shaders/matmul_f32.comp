@@ -1,22 +1,54 @@
 #version 450
 
+#if defined(A_F16) || defined(B_F16) || defined(B_BF16) || defined(C_F16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+#ifdef A_F16
+#define A_T uint16_t
+#define LOAD_A(v) unpackHalf2x16(uint(v)).x
+#else
+#define A_T float
+#define LOAD_A(v) (v)
+#endif
+
+#if defined(B_F16)
+#define B_T uint16_t
+#define LOAD_B(v) unpackHalf2x16(uint(v)).x
+#elif defined(B_BF16)
+#define B_T uint16_t
+#define LOAD_B(v) uintBitsToFloat(uint(v) << 16u)
+#else
+#define B_T float
+#define LOAD_B(v) (v)
+#endif
+
+#ifdef C_F16
+#define C_T uint16_t
+#define STORE_C(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define C_T float
+#define STORE_C(v) (v)
+#endif
+
 // 32x32 output tile computed by a 16x16 workgroup (2x2 per thread), K tile = 16.
-// Shared memory: (32*17 + 16*33) * 4 = 4288 bytes (well under 32 KiB / 48 KiB limits).
+// Shared memory: (32*17 + 16*33) * 4 = 4288 bytes (well under 32 KiB limit).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ABuf {
-    float A[];
+    A_T A[];
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer BBuf {
-    float B[];
+    B_T B[];
 };
 
 layout(std430, set = 0, binding = 2) writeonly buffer CBuf {
-    float C[];
+    C_T C[];
 };
 
-layout(push_constant) uniform Push {
+layout(std430, push_constant) uniform Push {
     uint M;
     uint N;
     uint K;
@@ -43,16 +75,16 @@ void main() {
 
     for (uint kTile = 0u; kTile < pc.K; kTile += 16u) {
         uint ak = kTile + lx;
-        tileA[ly][lx] = (row0 < pc.M && ak < pc.K) ? A[row0 * pc.K + ak] : 0.0;
-        tileA[ly + 16u][lx] = (row1 < pc.M && ak < pc.K) ? A[row1 * pc.K + ak] : 0.0;
+        tileA[ly][lx] = (row0 < pc.M && ak < pc.K) ? LOAD_A(A[row0 * pc.K + ak]) : 0.0;
+        tileA[ly + 16u][lx] = (row1 < pc.M && ak < pc.K) ? LOAD_A(A[row1 * pc.K + ak]) : 0.0;
 
         uint bk = kTile + ly;
 #if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
-        tileB[ly][lx] = (bk < pc.K && col0 < pc.N) ? B[col0 * pc.K + bk] : 0.0;
-        tileB[ly][lx + 16u] = (bk < pc.K && col1 < pc.N) ? B[col1 * pc.K + bk] : 0.0;
+        tileB[ly][lx] = (bk < pc.K && col0 < pc.N) ? LOAD_B(B[col0 * pc.K + bk]) : 0.0;
+        tileB[ly][lx + 16u] = (bk < pc.K && col1 < pc.N) ? LOAD_B(B[col1 * pc.K + bk]) : 0.0;
 #else
-        tileB[ly][lx] = (bk < pc.K && col0 < pc.N) ? B[bk * pc.N + col0] : 0.0;
-        tileB[ly][lx + 16u] = (bk < pc.K && col1 < pc.N) ? B[bk * pc.N + col1] : 0.0;
+        tileB[ly][lx] = (bk < pc.K && col0 < pc.N) ? LOAD_B(B[bk * pc.N + col0]) : 0.0;
+        tileB[ly][lx + 16u] = (bk < pc.K && col1 < pc.N) ? LOAD_B(B[bk * pc.N + col1]) : 0.0;
 #endif
 
         barrier();
@@ -72,15 +104,15 @@ void main() {
     }
 
     if (row0 < pc.M && col0 < pc.N) {
-        C[row0 * pc.N + col0] = acc00;
+        C[row0 * pc.N + col0] = STORE_C(acc00);
     }
     if (row0 < pc.M && col1 < pc.N) {
-        C[row0 * pc.N + col1] = acc01;
+        C[row0 * pc.N + col1] = STORE_C(acc01);
     }
     if (row1 < pc.M && col0 < pc.N) {
-        C[row1 * pc.N + col0] = acc10;
+        C[row1 * pc.N + col0] = STORE_C(acc10);
     }
     if (row1 < pc.M && col1 < pc.N) {
-        C[row1 * pc.N + col1] = acc11;
+        C[row1 * pc.N + col1] = STORE_C(acc11);
     }
 }

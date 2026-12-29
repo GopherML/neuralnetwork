@@ -1,0 +1,89 @@
+#version 450
+
+#ifdef USE_U16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define ELEM_T uint16_t
+#define LOAD_RAW(v) uint(v)
+#define STORE_RAW(v) uint16_t(v)
+#else
+#define ELEM_T uint
+#define LOAD_RAW(v) (v)
+#define STORE_RAW(v) (v)
+#endif
+
+// N-D tensor padding (up to rank 6) for constant, reflect, and edge modes.
+// Uses raw 32-bit (FP32 / Int32) or 16-bit (FP16) bit-exact copies.
+// Push constants: 112 bytes (<= 128).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    ELEM_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    ELEM_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint rank;
+    uint count;
+    uint mode;
+    uint constantBits;
+    uint inDims[6];
+    uint inStrides[6];
+    uint outStrides[6];
+    int padBegin[6];
+} pc;
+
+bool mapCoord(int coord, int dim, uint mode, out int outCoord) {
+    if (coord >= 0 && coord < dim) {
+        outCoord = coord;
+        return true;
+    }
+    if (mode == 0u) {
+        return false;
+    }
+    if (mode == 2u) {
+        outCoord = (coord < 0) ? 0 : (dim - 1);
+        return true;
+    }
+    if (dim <= 1) {
+        outCoord = 0;
+        return true;
+    }
+    int period = 2 * (dim - 1);
+    int m;
+    if (coord < 0) {
+        int neg = (-coord) % period;
+        m = (neg == 0) ? 0 : (period - neg);
+    } else {
+        m = coord % period;
+    }
+    if (m >= dim) {
+        m = period - m;
+    }
+    outCoord = m;
+    return true;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    uint rem = idx;
+    uint srcIdx = 0u;
+    for (uint d = 0u; d < pc.rank; ++d) {
+        uint outStride = pc.outStrides[d];
+        int outCoord = int(rem / outStride);
+        rem -= uint(outCoord) * outStride;
+        int inCoord = 0;
+        if (!mapCoord(outCoord - pc.padBegin[d], int(pc.inDims[d]), pc.mode, inCoord)) {
+            outData[idx] = STORE_RAW(pc.constantBits);
+            return;
+        }
+        srcIdx += uint(inCoord) * pc.inStrides[d];
+    }
+    outData[idx] = STORE_RAW(LOAD_RAW(inData[srcIdx]));
+}

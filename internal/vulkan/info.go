@@ -1,6 +1,9 @@
 package vulkan
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // DeviceType mirrors VkPhysicalDeviceType.
 type DeviceType uint32
@@ -27,6 +30,14 @@ func (t DeviceType) String() string {
 		return "Other"
 	}
 }
+
+// DType tag constants shared between internal/vulkan and gpu/vulkan.go.
+const (
+	DTypeFloat32  uint32 = 0
+	DTypeFloat16  uint32 = 1
+	DTypeBFloat16 uint32 = 2
+	DTypeInt32    uint32 = 3
+)
 
 // DeviceInfo describes the probed physical Vulkan device capabilities.
 type DeviceInfo struct {
@@ -70,16 +81,29 @@ type ResourceSnapshot struct {
 	DirectDownloads   uint64
 }
 
-// Op identifies a compiled SPIR-V compute pipeline in Wave V1.
-type Op uint8
+// Op identifies a compiled SPIR-V compute pipeline.
+type Op uint16
 
 const (
+	// Fill
 	OpFill Op = iota
+	OpFillF16
+
+	// Binary elementwise (FP32)
 	OpAdd
 	OpSub
 	OpMul
 	OpDiv
 	OpSwiGLU
+
+	// Binary elementwise (FP16)
+	OpAddF16
+	OpSubF16
+	OpMulF16
+	OpDivF16
+	OpSwiGLUF16
+
+	// Unary elementwise (FP32)
 	OpReLU
 	OpSigmoid
 	OpGELU
@@ -92,8 +116,164 @@ const (
 	OpAbs
 	OpSin
 	OpCos
+
+	// Unary elementwise (FP16)
+	OpReLUF16
+	OpSigmoidF16
+	OpGELUF16
+	OpGELUTanhF16
+	OpErfF16
+	OpExpF16
+	OpSqrtF16
+	OpSiLUF16
+	OpTanhF16
+	OpAbsF16
+	OpSinF16
+	OpCosF16
+
+	// MatMul (2D)
 	OpMatMul
 	OpMatMulNT
+	OpMatMulF16
+	OpMatMulNTF16
+	OpMatMulF16F32
+	OpMatMulNTF16F32
+	OpMatMulF32F16
+	OpMatMulNTF32F16
+	OpMatMulF32BF16
+	OpMatMulNTF32BF16
+
+	// MatMulLeftTranspose
+	OpMatMulLTF32
+	OpMatMulLTF32F16
+	OpMatMulLTF32BF16
+	OpMatMulLTF16
+
+	// BatchedMatMul
+	OpBatchedMatMulF32
+	OpBatchedMatMulF16
+	OpBatchedMatMulF32F16
+	OpBatchedMatMulF32BF16
+
+	// Transpose
+	OpTranspose2DU32
+	OpTranspose2DU16
+	OpTransposeGeneralU32
+	OpTransposeGeneralU16
+
+	// LayerNorm & LayerNormChannelFirst
+	OpLayerNormF32
+	OpLayerNormF32Mixed
+	OpLayerNormF16
+	OpLayerNormCFF32
+	OpLayerNormCFF32Mixed
+	OpLayerNormCFF16
+
+	// Softmax
+	OpSoftmaxLastF32
+	OpSoftmaxLastF16
+	OpSoftmaxStridedF32
+	OpSoftmaxStridedF16
+
+	// SDPA & AttentionMath & KVAppend
+	OpSDPAF32
+	OpSDPAF16
+	OpRMSNormF32
+	OpRMSNormW16
+	OpRotatePairsF32
+	OpCausalAttentionF32
+	OpCausalAttentionF16
+	OpKVAppendF32
+	OpKVAppendF16
+
+	// Broadcast, AddRowVector, Scale, Concat, SliceAxis, Clip, Where, Cast
+	OpBroadcastF32
+	OpBroadcastF16
+	OpAddRowVectorF32
+	OpAddRowVectorF16
+	OpScaleF32
+	OpScaleF16
+	OpConcatU32
+	OpConcatU16
+	OpSliceAxisU32
+	OpSliceAxisU16
+	OpClipF32
+	OpClipF16
+	OpWhereF32
+	OpWhereF16
+	OpCastF32ToF16
+	OpCastF16ToF32
+	OpCastF32ToBF16
+	OpCastBF16ToF32
+	OpCastF16ToBF16
+	OpCastBF16ToF16
+	OpCastI32ToF32
+	OpCastF32ToI32
+
+	// Wave V2-B: Vision & Convolution Suite
+	OpConv2DGemmF32
+	OpConv2DGemmF32Mixed
+	OpConv2DGemmF16
+	OpConv2DGemmF16OutF32
+	OpConv2DDirectF32
+	OpConv2DDirectF32Mixed
+	OpConv2DDirectF16
+	OpConv2DDirectF16OutF32
+	OpConvTranspose2DF32
+	OpConvTranspose2DF16
+	OpMaxPool2DF32
+	OpMaxPool2DF16
+	OpAvgPool2DF32
+	OpAvgPool2DF16
+	OpBatchNormF32
+	OpBatchNormF16
+	OpResizeNearest2DU32
+	OpResizeNearest2DU16
+	OpResizeBilinear2DF32
+	OpResizeBilinear2DF16
+	OpResizeBicubic2DF32
+	OpResizeBicubic2DF16
+	OpPadU32
+	OpPadU16
+	OpLeakyReLUF32
+	OpLeakyReLUF16
+
+	// Wave V2-C: RF-DETR Deformable Decoder & Proposal Kernels
+	OpGridSample2DF32
+	OpGridSample2DF16
+	OpTopKStreamF32
+	OpTopKStreamF16
+	OpTopKFullF32
+	OpTopKFullF16
+	OpTopKGlobalInitF32
+	OpTopKGlobalInitF16
+	OpTopKGlobalStep
+	OpTopKGlobalMerge
+	OpTopKGlobalExtractF32
+	OpTopKGlobalExtractF16
+	OpGatherElements3DU32
+	OpGatherElements3DU16
+	OpGatherElementsNDU32
+	OpGatherElementsNDU16
+	OpGatherRowsU32
+	OpGatherRowsU16
+	OpGatherRowsF16ToF32
+	OpGatherRowsBF16ToF32
+	OpTileU32
+	OpTileU16
+	OpReduceSumLastF32
+	OpReduceSumLastF16
+	OpReduceSumStridedF32
+	OpReduceSumStridedF16
+	OpReduceMinMaxLastF32
+	OpReduceMinMaxLastF16
+	OpReduceMinMaxStridedF32
+	OpReduceMinMaxStridedF16
+	OpArgMaxF32
+	OpArgMaxF16
+	OpSwiGLUSplitF32
+	OpSwiGLUSplitF16
+
 	opCount
 )
 
@@ -118,4 +298,53 @@ func WithSlabSize(bytes uint64) Option {
 	return func(cfg *openConfig) {
 		cfg.slabSize = bytes
 	}
+}
+
+// float32ToFloat16Bits converts a float32 to IEEE-754 binary16 bits (RNE).
+func float32ToFloat16Bits(value float32) uint16 {
+	raw := math.Float32bits(value)
+	sign := uint16((raw >> 16) & 0x8000)
+	exp := int((raw >> 23) & 0xff)
+	mant := raw & 0x007fffff
+
+	if exp == 0xff {
+		if mant == 0 {
+			return sign | 0x7c00
+		}
+		return sign | 0x7e00 | uint16(mant>>13)
+	}
+	if exp == 0 {
+		return sign
+	}
+
+	halfExp := exp - 112
+	if halfExp >= 31 {
+		return sign | 0x7c00
+	}
+	if halfExp >= 1 {
+		roundBit := (mant >> 13) & 1
+		rounded := mant + 0x0fff + roundBit
+		if rounded&0x00800000 != 0 {
+			rounded = 0
+			halfExp++
+			if halfExp >= 31 {
+				return sign | 0x7c00
+			}
+		}
+		return sign | uint16(halfExp<<10) | uint16(rounded>>13)
+	}
+	if halfExp < -10 {
+		return sign
+	}
+
+	sig := uint32(0x00800000) | mant
+	shift := uint(14 - halfExp)
+	half := uint32(1) << (shift - 1)
+	mask := (uint32(1) << shift) - 1
+	rem := sig & mask
+	quot := sig >> shift
+	if rem > half || (rem == half && (quot&1) != 0) {
+		quot++
+	}
+	return sign | uint16(quot)
 }

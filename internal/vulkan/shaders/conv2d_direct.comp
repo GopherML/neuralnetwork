@@ -1,0 +1,191 @@
+#version 450
+
+#if defined(IN_F16) || defined(OUT_F16) || defined(MIXED_WB)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+#ifdef IN_F16
+#define IN_T uint16_t
+#define LOAD_IN(v) unpackHalf2x16(uint(v)).x
+#else
+#define IN_T float
+#define LOAD_IN(v) (v)
+#endif
+
+#ifdef OUT_F16
+#define OUT_T uint16_t
+#define STORE_OUT(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define OUT_T float
+#define STORE_OUT(v) (v)
+#endif
+
+// Direct NCHW 2D cross-correlation (used for depthwise and small-channel convs).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IN_T inData[];
+};
+
+#if defined(IN_F16) || defined(MIXED_WB)
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    uint16_t weightRaw[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    uint16_t biasRaw[];
+};
+
+float loadWeight(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(weightRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(weightRaw[idx]) << 16u);
+    }
+    uint lo = uint(weightRaw[2u * idx]);
+    uint hi = uint(weightRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+
+float loadBias(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(biasRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(biasRaw[idx]) << 16u);
+    }
+    uint lo = uint(biasRaw[2u * idx]);
+    uint hi = uint(biasRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+#else
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    float weightData[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float biasData[];
+};
+
+float loadWeight(uint idx, uint dtype) {
+    return weightData[idx];
+}
+
+float loadBias(uint idx, uint dtype) {
+    return biasData[idx];
+}
+#endif
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    OUT_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint batch;
+    uint inChannels;
+    uint inH;
+    uint inW;
+    uint outChannels;
+    uint outH;
+    uint outW;
+    uint kernelH;
+    uint kernelW;
+    uint strideH;
+    uint strideW;
+    uint padTop;
+    uint padLeft;
+    uint dilationH;
+    uint dilationW;
+    uint groups;
+    uint weightDType;
+    uint biasDType;
+    uint hasBias;
+    uint activation;
+} pc;
+
+float activate(float x, uint act) {
+    if (act == 1u) {
+        return isnan(x) ? x : (x > 0.0 ? x : 0.0);
+    }
+    if (act == 2u) {
+        if (isnan(x)) {
+            return x;
+        }
+        float e = exp(-abs(x));
+        float sig = (x < 0.0 ? e : 1.0) / (1.0 + e);
+        return x * sig;
+    }
+    return x;
+}
+
+void main() {
+    uint ow = gl_GlobalInvocationID.x;
+    uint oh = gl_GlobalInvocationID.y;
+    uint nm = gl_GlobalInvocationID.z;
+    if (ow >= pc.outW || oh >= pc.outH || nm >= pc.batch * pc.outChannels) {
+        return;
+    }
+
+    uint n = nm / pc.outChannels;
+    uint oc = nm - n * pc.outChannels;
+    uint outChannelsPerGroup = pc.outChannels / pc.groups;
+    uint inChannelsPerGroup = pc.inChannels / pc.groups;
+    uint g = oc / outChannelsPerGroup;
+    uint icStart = g * inChannelsPerGroup;
+
+    int inH = int(pc.inH);
+    int inW = int(pc.inW);
+    int startH = int(oh) * int(pc.strideH) - int(pc.padTop);
+    int startW = int(ow) * int(pc.strideW) - int(pc.padLeft);
+    int dilH = int(pc.dilationH);
+    int dilW = int(pc.dilationW);
+    int kH = int(pc.kernelH);
+    int kW = int(pc.kernelW);
+
+    int firstH = 0;
+    if (startH < 0) {
+        firstH = (-startH + dilH - 1) / dilH;
+    }
+    int endH = 0;
+    if (startH < inH) {
+        int limH = (inH - 1 - startH) / dilH + 1;
+        endH = (limH < kH) ? limH : kH;
+    }
+
+    int firstW = 0;
+    if (startW < 0) {
+        firstW = (-startW + dilW - 1) / dilW;
+    }
+    int endW = 0;
+    if (startW < inW) {
+        int limW = (inW - 1 - startW) / dilW + 1;
+        endW = (limW < kW) ? limW : kW;
+    }
+
+    uint inSpatial = pc.inH * pc.inW;
+    uint kernelSpatial = pc.kernelH * pc.kernelW;
+    uint inBatchBase = (n * pc.inChannels + icStart) * inSpatial;
+    uint wOutBase = oc * inChannelsPerGroup * kernelSpatial;
+
+    float sum = 0.0;
+    if (firstH < endH && firstW < endW) {
+        for (uint ic = 0u; ic < inChannelsPerGroup; ++ic) {
+            uint inChanBase = inBatchBase + ic * inSpatial;
+            uint wChanBase = wOutBase + ic * kernelSpatial;
+            for (int kh = firstH; kh < endH; ++kh) {
+                uint inRowBase = inChanBase + uint(startH + kh * dilH) * pc.inW;
+                uint wRowBase = wChanBase + uint(kh) * pc.kernelW;
+                for (int kw = firstW; kw < endW; ++kw) {
+                    sum += LOAD_IN(inData[inRowBase + uint(startW + kw * dilW)])
+                         * loadWeight(wRowBase + uint(kw), pc.weightDType);
+                }
+            }
+        }
+    }
+    if (pc.hasBias != 0u) {
+        sum += loadBias(oc, pc.biasDType);
+    }
+    outData[(nm * pc.outH + oh) * pc.outW + ow] = STORE_OUT(activate(sum, pc.activation));
+}

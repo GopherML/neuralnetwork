@@ -1,0 +1,60 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// Channel-first BatchNorm: dst[n,c,s] = scale[c] * (input[n,c,s] - mean[c]) / sqrt(var[c] + eps) + bias[c].
+// scale, bias, mean, variance are always Float32; input and dst are matching Float32 or Float16.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ScaleBuf {
+    float scaleData[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float biasData[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer MeanBuf {
+    float meanData[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer VarianceBuf {
+    float varData[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer DstBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint count;
+    uint channels;
+    uint spatial;
+    float epsilon;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    uint c = (idx / pc.spatial) % pc.channels;
+    float denom = sqrt(varData[c] + pc.epsilon);
+    float x = LOAD_IO(inData[idx]);
+    float y = scaleData[c] * (x - meanData[c]) / denom + biasData[c];
+    outData[idx] = STORE_IO(y);
+}

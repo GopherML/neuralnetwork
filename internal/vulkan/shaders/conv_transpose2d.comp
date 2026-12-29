@@ -1,0 +1,116 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// NCHW 2D transposed convolution (standard and grouped), FP32 accumulation.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    IO_T weightData[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    IO_T biasData[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint batch;
+    uint inChannels;
+    uint inH;
+    uint inW;
+    uint outChannels;
+    uint outH;
+    uint outW;
+    uint kernelH;
+    uint kernelW;
+    uint strideH;
+    uint strideW;
+    uint padTop;
+    uint padLeft;
+    uint dilationH;
+    uint dilationW;
+    uint groups;
+    uint hasBias;
+} pc;
+
+void main() {
+    uint ow = gl_GlobalInvocationID.x;
+    uint oh = gl_GlobalInvocationID.y;
+    uint nm = gl_GlobalInvocationID.z;
+    if (ow >= pc.outW || oh >= pc.outH || nm >= pc.batch * pc.outChannels) {
+        return;
+    }
+
+    uint n = nm / pc.outChannels;
+    uint oc = nm - n * pc.outChannels;
+    uint outChannelsPerGroup = pc.outChannels / pc.groups;
+    uint inChannelsPerGroup = pc.inChannels / pc.groups;
+    uint g = oc / outChannelsPerGroup;
+    uint ocInGroup = oc - g * outChannelsPerGroup;
+    uint cInStart = g * inChannelsPerGroup;
+
+    uint inSpatial = pc.inH * pc.inW;
+    uint kernelSpatial = pc.kernelH * pc.kernelW;
+    uint inBatchGroupBase = (n * pc.inChannels + cInStart) * inSpatial;
+    uint wGroupBase = (cInStart * outChannelsPerGroup + ocInGroup) * kernelSpatial;
+    uint wStepPerCin = outChannelsPerGroup * kernelSpatial;
+
+    float acc = (pc.hasBias != 0u) ? LOAD_IO(biasData[oc]) : 0.0;
+
+    int strideH = int(pc.strideH);
+    int strideW = int(pc.strideW);
+    int dilH = int(pc.dilationH);
+    int dilW = int(pc.dilationW);
+    int padTop = int(pc.padTop);
+    int padLeft = int(pc.padLeft);
+    int kH = int(pc.kernelH);
+    int kW = int(pc.kernelW);
+
+    for (int kh = 0; kh < kH; ++kh) {
+        int ihNum = int(oh) + padTop - kh * dilH;
+        if (ihNum < 0 || (ihNum % strideH) != 0) {
+            continue;
+        }
+        uint ih = uint(ihNum / strideH);
+        if (ih >= pc.inH) {
+            continue;
+        }
+        for (int kw = 0; kw < kW; ++kw) {
+            int iwNum = int(ow) + padLeft - kw * dilW;
+            if (iwNum < 0 || (iwNum % strideW) != 0) {
+                continue;
+            }
+            uint iw = uint(iwNum / strideW);
+            if (iw >= pc.inW) {
+                continue;
+            }
+            uint inOffset = inBatchGroupBase + ih * pc.inW + iw;
+            uint wOffset = wGroupBase + uint(kh) * pc.kernelW + uint(kw);
+            for (uint ci = 0u; ci < inChannelsPerGroup; ++ci) {
+                acc += LOAD_IO(inData[inOffset]) * LOAD_IO(weightData[wOffset]);
+                inOffset += inSpatial;
+                wOffset += wStepPerCin;
+            }
+        }
+    }
+
+    outData[(nm * pc.outH + oh) * pc.outW + ow] = STORE_IO(acc);
+}

@@ -1,0 +1,67 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// Multidirectional broadcast binary ops (Add/Sub/Mul/Div/Equal/Greater), rank 1..6.
+// Push constants: 84 bytes (<= 128).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LeftBuf {
+    IO_T leftData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer RightBuf {
+    IO_T rightData[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    IO_T dstData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint op;
+    uint rank;
+    uint count;
+    uint outStrides[6];
+    uint leftStrides[6];
+    uint rightStrides[6];
+} pc;
+
+float applyOp(uint op, float a, float b) {
+    if (op == 0u) return a + b;
+    if (op == 1u) return a - b;
+    if (op == 2u) return a * b;
+    if (op == 3u) return a / b;
+    if (op == 4u) return (!isnan(a) && !isnan(b) && a == b) ? 1.0 : 0.0;
+    return (!isnan(a) && !isnan(b) && a > b) ? 1.0 : 0.0;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    uint rem = idx;
+    uint leftIdx = 0u;
+    uint rightIdx = 0u;
+    for (uint d = 0u; d < pc.rank; ++d) {
+        uint stride = pc.outStrides[d];
+        uint coord = rem / stride;
+        rem -= coord * stride;
+        leftIdx += coord * pc.leftStrides[d];
+        rightIdx += coord * pc.rightStrides[d];
+    }
+    float a = LOAD_IO(leftData[leftIdx]);
+    float b = LOAD_IO(rightData[rightIdx]);
+    dstData[idx] = STORE_IO(applyOp(pc.op, a, b));
+}

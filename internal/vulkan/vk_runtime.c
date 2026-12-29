@@ -10,8 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NN_VK_MAX_BINDINGS 3U
-#define NN_VK_PUSH_CONSTANT_BYTES 32U
+#define NN_VK_MAX_BINDINGS 8U
+#define NN_VK_PUSH_CONSTANT_BYTES 128U
 #define NN_VK_STAGING_BYTES (16ULL << 20)
 #define NN_VK_DESC_POOL_SETS 256U
 
@@ -509,12 +509,12 @@ int nn_vk_open(
         features2.pNext = &s16Features;
 
         ctx->vkGetPhysicalDeviceFeatures2(chosen, &features2);
-        if (f16Features.shaderFloat16 == VK_TRUE) {
-            hasFloat16 = 1U;
-        }
-        if (s16Features.storageBuffer16BitAccess == VK_TRUE) {
-            has16BitStorage = 1U;
-        }
+        hasFloat16 = (f16Features.shaderFloat16 == VK_TRUE) ? 1U : 0U;
+        has16BitStorage = (s16Features.storageBuffer16BitAccess == VK_TRUE) ? 1U : 0U;
+    }
+
+    if (has16BitStorage != 0U && chosenProps.apiVersion < VK_API_VERSION_1_1 && has16BitExt != 0U) {
+        enabledDevExts[enabledDevExtCount++] = "VK_KHR_16bit_storage";
     }
 
     /* Probe memory types. */
@@ -556,9 +556,17 @@ int nn_vk_open(
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &queuePriority;
 
+    VkPhysicalDevice16BitStorageFeatures enable16Bit;
+    memset(&enable16Bit, 0, sizeof(enable16Bit));
+    enable16Bit.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    enable16Bit.storageBuffer16BitAccess = VK_TRUE;
+
     VkDeviceCreateInfo devInfo;
     memset(&devInfo, 0, sizeof(devInfo));
     devInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    if (has16BitStorage != 0U) {
+        devInfo.pNext = &enable16Bit;
+    }
     devInfo.queueCreateInfoCount = 1;
     devInfo.pQueueCreateInfos = &queueInfo;
     devInfo.enabledExtensionCount = enabledDevExtCount;
@@ -613,7 +621,7 @@ int nn_vk_open(
 
     ctx->vkGetDeviceQueue(ctx->device, chosenFamily, 0, &ctx->computeQueue);
 
-    /* Create descriptor set layouts and pipeline layouts for 1, 2, and 3 storage buffers. */
+    /* Create descriptor set layouts and pipeline layouts for 1..NN_VK_MAX_BINDINGS storage buffers. */
     for (uint32_t i = 0; i < NN_VK_MAX_BINDINGS; i++) {
         uint32_t bindingCount = i + 1U;
         VkDescriptorSetLayoutBinding bindings[NN_VK_MAX_BINDINGS];

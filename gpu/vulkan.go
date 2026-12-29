@@ -51,14 +51,35 @@ type vulkanCommandBuffer struct {
 }
 
 func vulkanUnsupported(op string) error {
-	return fmt.Errorf("%w: vulkan: %s not implemented in Wave V1", ErrUnsupported, op)
+	return fmt.Errorf("%w: vulkan: %s not implemented", ErrUnsupported, op)
+}
+
+func vulkanDTypeTag(dtype DType) (uint32, bool) {
+	switch dtype {
+	case Float32:
+		return vulkan.DTypeFloat32, true
+	case Float16:
+		return vulkan.DTypeFloat16, true
+	case BFloat16:
+		return vulkan.DTypeBFloat16, true
+	case Int32:
+		return vulkan.DTypeInt32, true
+	default:
+		return 0, false
+	}
 }
 
 func (v vulkanCommandBuffer) encodeFill(destination allocation, value float32, dtype DType) error {
-	if dtype != Float32 {
+	switch dtype {
+	case Float32:
+		return v.EncodeFill(destination.(*vulkan.Buffer), value)
+	case Float16:
+		return v.EncodeFillFloat16(destination.(*vulkan.Buffer), value)
+	case Int32:
+		return v.EncodeFillInt32(destination.(*vulkan.Buffer), int32(value))
+	default:
 		return vulkanUnsupported(fmt.Sprintf("Fill(%s)", dtype))
 	}
-	return v.EncodeFill(destination.(*vulkan.Buffer), value)
 }
 
 func (v vulkanCommandBuffer) encodeCopy(source, destination allocation) error {
@@ -66,58 +87,131 @@ func (v vulkanCommandBuffer) encodeCopy(source, destination allocation) error {
 }
 
 func (v vulkanCommandBuffer) encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType) error {
-	if actDType != Float32 || rightDType != Float32 || dstDType != Float32 {
+	actTag, okA := vulkanDTypeTag(actDType)
+	rightTag, okB := vulkanDTypeTag(rightDType)
+	dstTag, okC := vulkanDTypeTag(dstDType)
+	if !okA || !okB || !okC || actDType == Int32 || rightDType == Int32 || dstDType == Int32 {
 		return vulkanUnsupported(fmt.Sprintf("MatMul(%s, %s -> %s)", actDType, rightDType, dstDType))
 	}
-	return v.EncodeMatMul(
+	return v.EncodeMatMulTyped(
 		left.(*vulkan.Buffer),
 		right.(*vulkan.Buffer),
 		destination.(*vulkan.Buffer),
 		m, n, k,
 		rightTransposed,
+		actTag, rightTag, dstTag,
 	)
 }
 
 func (v vulkanCommandBuffer) encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) error {
-	if dtype != Float32 {
+	if dtype != Float32 && dtype != Float16 {
 		return vulkanUnsupported(fmt.Sprintf("Elementwise(%s)", dtype))
 	}
+	f16 := dtype == Float16
 	var op vulkan.Op
 	switch operation {
 	case device.ElementwiseAdd:
-		op = vulkan.OpAdd
+		if f16 {
+			op = vulkan.OpAddF16
+		} else {
+			op = vulkan.OpAdd
+		}
 	case device.ElementwiseSub:
-		op = vulkan.OpSub
+		if f16 {
+			op = vulkan.OpSubF16
+		} else {
+			op = vulkan.OpSub
+		}
 	case device.ElementwiseMul:
-		op = vulkan.OpMul
+		if f16 {
+			op = vulkan.OpMulF16
+		} else {
+			op = vulkan.OpMul
+		}
 	case device.ElementwiseDiv:
-		op = vulkan.OpDiv
+		if f16 {
+			op = vulkan.OpDivF16
+		} else {
+			op = vulkan.OpDiv
+		}
 	case device.ElementwiseSwiGLU:
-		op = vulkan.OpSwiGLU
+		if f16 {
+			op = vulkan.OpSwiGLUF16
+		} else {
+			op = vulkan.OpSwiGLU
+		}
 	case device.ElementwiseReLU:
-		op = vulkan.OpReLU
+		if f16 {
+			op = vulkan.OpReLUF16
+		} else {
+			op = vulkan.OpReLU
+		}
 	case device.ElementwiseSigmoid:
-		op = vulkan.OpSigmoid
+		if f16 {
+			op = vulkan.OpSigmoidF16
+		} else {
+			op = vulkan.OpSigmoid
+		}
 	case device.ElementwiseGELU:
-		op = vulkan.OpGELU
+		if f16 {
+			op = vulkan.OpGELUF16
+		} else {
+			op = vulkan.OpGELU
+		}
 	case device.ElementwiseGELUTanh:
-		op = vulkan.OpGELUTanh
+		if f16 {
+			op = vulkan.OpGELUTanhF16
+		} else {
+			op = vulkan.OpGELUTanh
+		}
 	case device.ElementwiseErf:
-		op = vulkan.OpErf
+		if f16 {
+			op = vulkan.OpErfF16
+		} else {
+			op = vulkan.OpErf
+		}
 	case device.ElementwiseExp:
-		op = vulkan.OpExp
+		if f16 {
+			op = vulkan.OpExpF16
+		} else {
+			op = vulkan.OpExp
+		}
 	case device.ElementwiseSqrt:
-		op = vulkan.OpSqrt
+		if f16 {
+			op = vulkan.OpSqrtF16
+		} else {
+			op = vulkan.OpSqrt
+		}
 	case device.ElementwiseSiLU:
-		op = vulkan.OpSiLU
+		if f16 {
+			op = vulkan.OpSiLUF16
+		} else {
+			op = vulkan.OpSiLU
+		}
 	case device.ElementwiseTanh:
-		op = vulkan.OpTanh
+		if f16 {
+			op = vulkan.OpTanhF16
+		} else {
+			op = vulkan.OpTanh
+		}
 	case device.ElementwiseAbs:
-		op = vulkan.OpAbs
+		if f16 {
+			op = vulkan.OpAbsF16
+		} else {
+			op = vulkan.OpAbs
+		}
 	case device.ElementwiseSin:
-		op = vulkan.OpSin
+		if f16 {
+			op = vulkan.OpSinF16
+		} else {
+			op = vulkan.OpSin
+		}
 	case device.ElementwiseCos:
-		op = vulkan.OpCos
+		if f16 {
+			op = vulkan.OpCosF16
+		} else {
+			op = vulkan.OpCos
+		}
 	default:
 		return vulkanUnsupported(fmt.Sprintf("Elementwise(%d)", operation))
 	}
@@ -129,24 +223,43 @@ func (v vulkanCommandBuffer) encodeElementwise(left, right, destination allocati
 	return v.EncodeElementwise(left.(*vulkan.Buffer), rightBuf, destination.(*vulkan.Buffer), op)
 }
 
-func (v vulkanCommandBuffer) encodeGatherRows(allocation, allocation, uint64, []int64, DType, DType) error {
-	return vulkanUnsupported("GatherRows")
+func (v vulkanCommandBuffer) encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) error {
+	srcTag, okS := vulkanDTypeTag(sourceDType)
+	dstTag, okD := vulkanDTypeTag(destinationDType)
+	if !okS || !okD {
+		return vulkanUnsupported(fmt.Sprintf("GatherRows(%s -> %s)", sourceDType, destinationDType))
+	}
+	return v.EncodeGatherRows(source.(*vulkan.Buffer), destination.(*vulkan.Buffer), columns, rows, srcTag, dstTag)
 }
 
-func (v vulkanCommandBuffer) encodeSwiGLUSplit(allocation, allocation, uint32, uint32, DType) error {
-	return vulkanUnsupported("SwiGLUSplit")
+func (v vulkanCommandBuffer) encodeSwiGLUSplit(packedGateUp, destination allocation, rows, hiddenDim uint32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("SwiGLUSplit(%s)", dtype))
+	}
+	return v.EncodeSwiGLUSplit(packedGateUp.(*vulkan.Buffer), destination.(*vulkan.Buffer), rows, hiddenDim, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeCast(allocation, allocation, uint32, DType, DType) error {
-	return vulkanUnsupported("Cast")
+func (v vulkanCommandBuffer) encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) error {
+	srcTag, okS := vulkanDTypeTag(srcDType)
+	dstTag, okD := vulkanDTypeTag(dstDType)
+	if !okS || !okD {
+		return vulkanUnsupported(fmt.Sprintf("Cast(%s -> %s)", srcDType, dstDType))
+	}
+	return v.EncodeCast(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), count, srcTag, dstTag)
 }
 
-func (v vulkanCommandBuffer) encodeClip(allocation, allocation, float32, float32, DType) error {
-	return vulkanUnsupported("Clip")
+func (v vulkanCommandBuffer) encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("Clip(%s)", dtype))
+	}
+	return v.EncodeClip(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), minVal, maxVal, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeLeakyReLU(allocation, allocation, float32, DType) error {
-	return vulkanUnsupported("LeakyReLU")
+func (v vulkanCommandBuffer) encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("LeakyReLU(%s)", dtype))
+	}
+	return v.EncodeLeakyReLU(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), alpha, dtype == Float16)
 }
 
 func (v vulkanCommandBuffer) encodeQuantizeDequantize(allocation, allocation, float32, float32, float32, float32, DType) error {
@@ -157,130 +270,279 @@ func (v vulkanCommandBuffer) encodeDynamicQuantize(allocation, allocation, alloc
 	return vulkanUnsupported("DynamicQuantize")
 }
 
-func (v vulkanCommandBuffer) encodeScale(allocation, allocation, float32, DType) error {
-	return vulkanUnsupported("Scale")
+func (v vulkanCommandBuffer) encodeScale(input, destination allocation, scale float32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("Scale(%s)", dtype))
+	}
+	return v.EncodeScale(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), scale, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeAddRowVector(allocation, allocation, uint32, uint32, DType) error {
-	return vulkanUnsupported("AddRowVector")
+func (v vulkanCommandBuffer) encodeAddRowVector(values, rowVector allocation, rows, cols uint32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("AddRowVector(%s)", dtype))
+	}
+	return v.EncodeAddRowVector(values.(*vulkan.Buffer), rowVector.(*vulkan.Buffer), rows, cols, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeResizeNearest2D(allocation, allocation, uint32, uint32, uint32, uint32, uint32, DType) error {
-	return vulkanUnsupported("ResizeNearest2D")
+func (v vulkanCommandBuffer) encodeResizeNearest2D(input, destination allocation, outer, inH, inW, outH, outW uint32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("ResizeNearest2D(%s)", dtype))
+	}
+	return v.EncodeResizeNearest2D(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), outer, inH, inW, outH, outW, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeResizeBilinear2D(allocation, allocation, device.Resize2DSpec) error {
-	return vulkanUnsupported("ResizeBilinear2D")
+func (v vulkanCommandBuffer) encodeResizeBilinear2D(input, destination allocation, spec device.Resize2DSpec) error {
+	return v.EncodeResizeBilinear2D(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeResizeBicubic2D(allocation, allocation, device.Resize2DSpec) error {
-	return vulkanUnsupported("ResizeBicubic2D")
+func (v vulkanCommandBuffer) encodeResizeBicubic2D(input, destination allocation, spec device.Resize2DSpec) error {
+	return v.EncodeResizeBicubic2D(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeBroadcast(allocation, allocation, allocation, device.BroadcastOperation, device.BroadcastSpec) error {
-	return vulkanUnsupported("Broadcast")
+func (v vulkanCommandBuffer) encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) error {
+	return v.EncodeBroadcast(left.(*vulkan.Buffer), right.(*vulkan.Buffer), destination.(*vulkan.Buffer), operation, spec)
 }
 
-func (v vulkanCommandBuffer) encodeReduceSum(allocation, allocation, uint32, uint32, uint32, DType) error {
-	return vulkanUnsupported("ReduceSum")
+func (v vulkanCommandBuffer) encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("ReduceSum(%s)", dtype))
+	}
+	return v.EncodeReduceSum(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), outer, axisSize, inner, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeReduceMinMax(allocation, allocation, uint32, uint32, uint32, bool, DType) error {
-	return vulkanUnsupported("ReduceMinMax")
+func (v vulkanCommandBuffer) encodeReduceMinMax(input, destination allocation, outer, axisSize, inner uint32, isMin bool, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("ReduceMinMax(%s)", dtype))
+	}
+	return v.EncodeReduceMinMax(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), outer, axisSize, inner, isMin, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeGridSample2D(allocation, allocation, allocation, device.GridSample2DSpec) error {
-	return vulkanUnsupported("GridSample2D")
+func (v vulkanCommandBuffer) encodeGridSample2D(input, grid, destination allocation, spec device.GridSample2DSpec) error {
+	return v.EncodeGridSample2D(input.(*vulkan.Buffer), grid.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeTopK(allocation, allocation, allocation, device.TopKSpec) error {
-	return vulkanUnsupported("TopK")
+func (v vulkanCommandBuffer) encodeTopK(input, valuesDst, indicesDst allocation, spec device.TopKSpec) error {
+	return v.EncodeTopK(input.(*vulkan.Buffer), valuesDst.(*vulkan.Buffer), indicesDst.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeGatherElements(allocation, allocation, allocation, device.GatherElementsSpec) error {
-	return vulkanUnsupported("GatherElements")
+func (v vulkanCommandBuffer) encodeGatherElements(data, indices, destination allocation, spec device.GatherElementsSpec) error {
+	return v.EncodeGatherElements(data.(*vulkan.Buffer), indices.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeTile(allocation, allocation, device.TileSpec) error {
-	return vulkanUnsupported("Tile")
+func (v vulkanCommandBuffer) encodeTile(input, destination allocation, spec device.TileSpec) error {
+	return v.EncodeTile(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeSliceAxis(allocation, allocation, device.SliceAxisSpec) error {
-	return vulkanUnsupported("SliceAxis")
+func (v vulkanCommandBuffer) encodeSliceAxis(input, destination allocation, spec device.SliceAxisSpec) error {
+	return v.EncodeSliceAxis(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodePad(allocation, allocation, device.PadSpec) error {
-	return vulkanUnsupported("Pad")
+func (v vulkanCommandBuffer) encodePad(input, destination allocation, spec device.PadSpec) error {
+	return v.EncodePad(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeWhere(allocation, allocation, allocation, allocation, device.WhereSpec) error {
-	return vulkanUnsupported("Where")
+func (v vulkanCommandBuffer) encodeWhere(condition, x, y, destination allocation, spec device.WhereSpec) error {
+	return v.EncodeWhere(
+		condition.(*vulkan.Buffer),
+		x.(*vulkan.Buffer),
+		y.(*vulkan.Buffer),
+		destination.(*vulkan.Buffer),
+		spec,
+	)
 }
 
-func (v vulkanCommandBuffer) encodeSoftmax(allocation, allocation, uint32, uint32, uint32, DType) error {
-	return vulkanUnsupported("Softmax")
+func (v vulkanCommandBuffer) encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("Softmax(%s)", dtype))
+	}
+	return v.EncodeSoftmax(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), outer, axisSize, inner, dtype == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeLayerNorm(allocation, allocation, allocation, allocation, uint32, uint32, float32, DType, DType, DType) error {
-	return vulkanUnsupported("LayerNorm")
+func (v vulkanCommandBuffer) encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("LayerNorm(%s)", ioDType))
+	}
+	wTag, okW := vulkanDTypeTag(weightDType)
+	if !okW || weightDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("LayerNorm(weight=%s)", weightDType))
+	}
+	var biasBuf *vulkan.Buffer
+	var bTag uint32
+	if bias != nil {
+		var okB bool
+		bTag, okB = vulkanDTypeTag(biasDType)
+		if !okB || biasDType == Int32 {
+			return vulkanUnsupported(fmt.Sprintf("LayerNorm(bias=%s)", biasDType))
+		}
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	return v.EncodeLayerNorm(
+		input.(*vulkan.Buffer),
+		weight.(*vulkan.Buffer),
+		biasBuf,
+		destination.(*vulkan.Buffer),
+		rows, width, epsilon,
+		ioDType == Float16,
+		wTag, bTag,
+	)
 }
 
-func (v vulkanCommandBuffer) encodeLayerNormChannelFirst(allocation, allocation, allocation, allocation, uint32, uint32, uint32, float32, DType, DType, DType) error {
-	return vulkanUnsupported("LayerNormChannelFirst")
+func (v vulkanCommandBuffer) encodeLayerNormChannelFirst(input, weight, bias, destination allocation, batch, channels, spatial uint32, epsilon float32, ioDType, weightDType, biasDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("LayerNormChannelFirst(%s)", ioDType))
+	}
+	wTag, okW := vulkanDTypeTag(weightDType)
+	if !okW || weightDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("LayerNormChannelFirst(weight=%s)", weightDType))
+	}
+	var biasBuf *vulkan.Buffer
+	var bTag uint32
+	if bias != nil {
+		var okB bool
+		bTag, okB = vulkanDTypeTag(biasDType)
+		if !okB || biasDType == Int32 {
+			return vulkanUnsupported(fmt.Sprintf("LayerNormChannelFirst(bias=%s)", biasDType))
+		}
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	return v.EncodeLayerNormChannelFirst(
+		input.(*vulkan.Buffer),
+		weight.(*vulkan.Buffer),
+		biasBuf,
+		destination.(*vulkan.Buffer),
+		batch, channels, spatial, epsilon,
+		ioDType == Float16,
+		wTag, bTag,
+	)
 }
 
 func (v vulkanCommandBuffer) encodeAddRMSNorm(allocation, allocation, allocation, allocation, allocation, uint32, uint32, float32, DType, DType) error {
 	return vulkanUnsupported("AddRMSNorm")
 }
 
-func (v vulkanCommandBuffer) encodeArgMax(allocation, allocation, uint32, uint32, DType) error {
-	return vulkanUnsupported("ArgMax")
+func (v vulkanCommandBuffer) encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) error {
+	if inputDType != Float32 && inputDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("ArgMax(%s)", inputDType))
+	}
+	return v.EncodeArgMax(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), rows, cols, inputDType == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeBatchNorm(allocation, allocation, allocation, allocation, allocation, allocation, uint32, uint32, uint32, float32, DType) error {
-	return vulkanUnsupported("BatchNorm")
+func (v vulkanCommandBuffer) encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) error {
+	if dtype != Float32 && dtype != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("BatchNorm(%s)", dtype))
+	}
+	return v.EncodeBatchNorm(
+		input.(*vulkan.Buffer),
+		scale.(*vulkan.Buffer),
+		bias.(*vulkan.Buffer),
+		mean.(*vulkan.Buffer),
+		variance.(*vulkan.Buffer),
+		destination.(*vulkan.Buffer),
+		batch, channels, spatial, epsilon,
+		dtype == Float16,
+	)
 }
 
-func (v vulkanCommandBuffer) encodePool2D(allocation, allocation, device.Pool2DSpec) error {
-	return vulkanUnsupported("Pool2D")
+func (v vulkanCommandBuffer) encodePool2D(input, destination allocation, spec device.Pool2DSpec) error {
+	return v.EncodePool2D(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeConv2D(allocation, allocation, allocation, allocation, device.Conv2DSpec) error {
-	return vulkanUnsupported("Conv2D")
+func (v vulkanCommandBuffer) encodeConv2D(input, weights, bias, destination allocation, spec device.Conv2DSpec) error {
+	var biasBuf *vulkan.Buffer
+	if bias != nil {
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	return v.EncodeConv2D(
+		input.(*vulkan.Buffer),
+		weights.(*vulkan.Buffer),
+		biasBuf,
+		destination.(*vulkan.Buffer),
+		spec,
+	)
 }
 
-func (v vulkanCommandBuffer) encodeConvTranspose2D(allocation, allocation, allocation, allocation, device.ConvTranspose2DSpec) error {
-	return vulkanUnsupported("ConvTranspose2D")
+func (v vulkanCommandBuffer) encodeConvTranspose2D(input, weights, bias, destination allocation, spec device.ConvTranspose2DSpec) error {
+	var biasBuf *vulkan.Buffer
+	if bias != nil {
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	return v.EncodeConvTranspose2D(
+		input.(*vulkan.Buffer),
+		weights.(*vulkan.Buffer),
+		biasBuf,
+		destination.(*vulkan.Buffer),
+		spec,
+	)
 }
 
-func (v vulkanCommandBuffer) encodeTranspose(allocation, allocation, device.TransposeSpec) error {
-	return vulkanUnsupported("Transpose")
+func (v vulkanCommandBuffer) encodeTranspose(input, destination allocation, spec device.TransposeSpec) error {
+	return v.EncodeTranspose(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeConcat([]allocation, allocation, device.ConcatSpec) error {
-	return vulkanUnsupported("Concat")
+func (v vulkanCommandBuffer) encodeConcat(inputs []allocation, destination allocation, spec device.ConcatSpec) error {
+	bufs := make([]*vulkan.Buffer, len(inputs))
+	for i, in := range inputs {
+		bufs[i] = in.(*vulkan.Buffer)
+	}
+	return v.EncodeConcat(bufs, destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeMatMulLeftTranspose(allocation, allocation, allocation, uint32, uint32, uint32, DType) error {
-	return vulkanUnsupported("MatMulLeftTranspose")
+func (v vulkanCommandBuffer) encodeMatMulLeftTranspose(left, right, destination allocation, m, n, k uint32, rightDType DType) error {
+	rTag, ok := vulkanDTypeTag(rightDType)
+	if !ok || rightDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("MatMulLeftTranspose(%s)", rightDType))
+	}
+	return v.EncodeMatMulLeftTranspose(
+		left.(*vulkan.Buffer),
+		right.(*vulkan.Buffer),
+		destination.(*vulkan.Buffer),
+		m, n, k,
+		vulkan.DTypeFloat32, rTag, vulkan.DTypeFloat32,
+	)
 }
 
-func (v vulkanCommandBuffer) encodeBatchedMatMul(allocation, allocation, allocation, device.BatchedMatMulSpec) error {
-	return vulkanUnsupported("BatchedMatMul")
+func (v vulkanCommandBuffer) encodeBatchedMatMul(left, right, destination allocation, spec device.BatchedMatMulSpec) error {
+	return v.EncodeBatchedMatMul(left.(*vulkan.Buffer), right.(*vulkan.Buffer), destination.(*vulkan.Buffer), spec)
 }
 
-func (v vulkanCommandBuffer) encodeSDPA(allocation, allocation, allocation, allocation, allocation, device.SDPASpec) error {
-	return vulkanUnsupported("SDPA")
+func (v vulkanCommandBuffer) encodeSDPA(queries, keys, values, mask, destination allocation, spec device.SDPASpec) error {
+	var maskBuf *vulkan.Buffer
+	if mask != nil {
+		maskBuf = mask.(*vulkan.Buffer)
+	}
+	return v.EncodeSDPA(
+		queries.(*vulkan.Buffer),
+		keys.(*vulkan.Buffer),
+		values.(*vulkan.Buffer),
+		maskBuf,
+		destination.(*vulkan.Buffer),
+		spec,
+	)
 }
 
-func (v vulkanCommandBuffer) encodeKVAppend(allocation, allocation, allocation, uint32, uint32, DType) error {
-	return vulkanUnsupported("KVAppend")
+func (v vulkanCommandBuffer) encodeKVAppend(keys, values, target allocation, plane, prefix uint32, cacheDType DType) error {
+	if cacheDType != Float32 && cacheDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("KVAppend(%s)", cacheDType))
+	}
+	return v.EncodeKVAppend(keys.(*vulkan.Buffer), values.(*vulkan.Buffer), target.(*vulkan.Buffer), plane, prefix, cacheDType == Float16)
 }
 
 func (v vulkanCommandBuffer) encodeQKVRoPEAppendKV(allocation, allocation, allocation, allocation, allocation, device.QKVRoPEAppendKVSpec) error {
 	return vulkanUnsupported("QKVRoPEAppendKV")
 }
 
-func (v vulkanCommandBuffer) encodeAttentionMath(device.AttentionMathOperation, allocation, allocation, allocation, allocation, [6]uint32, uint32) error {
-	return vulkanUnsupported("AttentionMath")
+func (v vulkanCommandBuffer) encodeAttentionMath(operation device.AttentionMathOperation, first, second, target, extra allocation, params [6]uint32, threads uint32) error {
+	var extraBuf *vulkan.Buffer
+	if extra != nil {
+		extraBuf = extra.(*vulkan.Buffer)
+	}
+	return v.EncodeAttentionMath(
+		operation,
+		first.(*vulkan.Buffer),
+		second.(*vulkan.Buffer),
+		target.(*vulkan.Buffer),
+		extraBuf,
+		params,
+		threads,
+	)
 }

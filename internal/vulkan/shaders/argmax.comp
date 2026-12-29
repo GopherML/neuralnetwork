@@ -1,0 +1,80 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#endif
+
+// Last-axis ArgMax for Float32 and Float16 inputs producing Int32 indices.
+// Deterministic lowest-index tie-breaking; NaN elements are ignored when
+// non-NaN elements are present; all-NaN rows yield index 0.
+// Shared memory: 256 * (4 + 4) = 2048 bytes.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    IO_T src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    int dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint gridX;
+} pc;
+
+shared float sVal[256];
+shared uint sIdx[256];
+
+void main() {
+    uint row = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint rowBase = row * pc.cols;
+
+    float localVal = uintBitsToFloat(0xff800000u); // -INFINITY
+    uint localIdx = 0xFFFFFFFFu;
+    for (uint c = tid; c < pc.cols; c += 256u) {
+        float v = LOAD_IO(src[rowBase + c]);
+        if (!isnan(v)) {
+            if (localIdx == 0xFFFFFFFFu || v > localVal) {
+                localVal = v;
+                localIdx = c;
+            }
+        }
+    }
+
+    sVal[tid] = localVal;
+    sIdx[tid] = localIdx;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint otherIdx = sIdx[tid + stride];
+            if (otherIdx != 0xFFFFFFFFu) {
+                uint curIdx = sIdx[tid];
+                float otherVal = sVal[tid + stride];
+                float curVal = sVal[tid];
+                if (curIdx == 0xFFFFFFFFu || otherVal > curVal || (otherVal == curVal && otherIdx < curIdx)) {
+                    sVal[tid] = otherVal;
+                    sIdx[tid] = otherIdx;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint best = sIdx[0];
+        dst[row] = (best == 0xFFFFFFFFu) ? 0 : int(best);
+    }
+}

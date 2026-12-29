@@ -1,0 +1,137 @@
+#version 450
+
+#if defined(USE_F16) || defined(MIXED_WB)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+#ifdef USE_F16
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// LayerNorm along last axis [rows, width] with two-pass shifted mean/variance in FP32.
+// Shared memory: 256 * 4 = 1024 bytes.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+#if defined(USE_F16) || defined(MIXED_WB)
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    uint16_t weightRaw[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    uint16_t biasRaw[];
+};
+
+float loadWeight(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(weightRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(weightRaw[idx]) << 16u);
+    }
+    uint lo = uint(weightRaw[2u * idx]);
+    uint hi = uint(weightRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+
+float loadBias(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(biasRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(biasRaw[idx]) << 16u);
+    }
+    uint lo = uint(biasRaw[2u * idx]);
+    uint hi = uint(biasRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+#else
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    float weightData[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    float biasData[];
+};
+
+float loadWeight(uint idx, uint dtype) {
+    return weightData[idx];
+}
+
+float loadBias(uint idx, uint dtype) {
+    return biasData[idx];
+}
+#endif
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint width;
+    float epsilon;
+    uint weightDType;
+    uint biasDType;
+    uint hasBias;
+} pc;
+
+shared float sdata[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint start = row * pc.width;
+    float x0 = LOAD_IO(inData[start]);
+
+    float localSum = 0.0;
+    for (uint i = tid; i < pc.width; i += 256u) {
+        localSum += LOAD_IO(inData[start + i]) - x0;
+    }
+    sdata[tid] = localSum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float shiftedMean = sdata[0] / float(pc.width);
+
+    float localVar = 0.0;
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float d = (LOAD_IO(inData[start + i]) - x0) - shiftedMean;
+        localVar += d * d;
+    }
+    sdata[tid] = localVar;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float invStd = 1.0 / sqrt(sdata[0] / float(pc.width) + pc.epsilon);
+
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float norm = ((LOAD_IO(inData[start + i]) - x0) - shiftedMean) * invStd;
+        float outVal = norm * loadWeight(i, pc.weightDType);
+        if (pc.hasBias != 0u) {
+            outVal += loadBias(i, pc.biasDType);
+        }
+        outData[start + i] = STORE_IO(outVal);
+    }
+}
