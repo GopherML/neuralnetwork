@@ -452,8 +452,24 @@ func (v vulkanCommandBuffer) encodeLayerNormChannelFirst(input, weight, bias, de
 	)
 }
 
-func (v vulkanCommandBuffer) encodeAddRMSNorm(allocation, allocation, allocation, allocation, allocation, uint32, uint32, float32, DType, DType) error {
-	return vulkanUnsupported("AddRMSNorm")
+func (v vulkanCommandBuffer) encodeAddRMSNorm(residualOut, normOut, residual, x, weight allocation, rows, width uint32, epsilon float32, ioDType, weightDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("AddRMSNorm(%s)", ioDType))
+	}
+	wTag, ok := vulkanDTypeTag(weightDType)
+	if !ok || weightDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("AddRMSNorm(weight=%s)", weightDType))
+	}
+	return v.EncodeAddRMSNorm(
+		residualOut.(*vulkan.Buffer),
+		normOut.(*vulkan.Buffer),
+		residual.(*vulkan.Buffer),
+		x.(*vulkan.Buffer),
+		weight.(*vulkan.Buffer),
+		rows, width, epsilon,
+		ioDType == Float16,
+		wTag,
+	)
 }
 
 func (v vulkanCommandBuffer) encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) error {
@@ -563,8 +579,15 @@ func (v vulkanCommandBuffer) encodeKVAppend(keys, values, target allocation, pla
 	return v.EncodeKVAppend(keys.(*vulkan.Buffer), values.(*vulkan.Buffer), target.(*vulkan.Buffer), plane, prefix, cacheDType == Float16)
 }
 
-func (v vulkanCommandBuffer) encodeQKVRoPEAppendKV(allocation, allocation, allocation, allocation, allocation, device.QKVRoPEAppendKVSpec) error {
-	return vulkanUnsupported("QKVRoPEAppendKV")
+func (v vulkanCommandBuffer) encodeQKVRoPEAppendKV(packedQKV, cosine, sine, qDestination, kvCache allocation, spec device.QKVRoPEAppendKVSpec) error {
+	return v.EncodeQKVRoPEAppendKV(
+		packedQKV.(*vulkan.Buffer),
+		cosine.(*vulkan.Buffer),
+		sine.(*vulkan.Buffer),
+		qDestination.(*vulkan.Buffer),
+		kvCache.(*vulkan.Buffer),
+		spec,
+	)
 }
 
 func (v vulkanCommandBuffer) encodeAttentionMath(operation device.AttentionMathOperation, first, second, target, extra allocation, params [6]uint32, threads uint32) error {

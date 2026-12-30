@@ -72,6 +72,7 @@ struct nn_vk_context {
     PFN_vkCmdPushConstants vkCmdPushConstants;
     PFN_vkCmdDispatch vkCmdDispatch;
     PFN_vkCmdCopyBuffer vkCmdCopyBuffer;
+    PFN_vkCmdUpdateBuffer vkCmdUpdateBuffer;
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
     PFN_vkCreateFence vkCreateFence;
     PFN_vkDestroyFence vkDestroyFence;
@@ -81,7 +82,13 @@ struct nn_vk_context {
     VkInstance instance;
     VkPhysicalDevice physicalDevice;
     VkDevice device;
-    VkQueue computeQueue;
+    VkQueue queues[8];
+    pthread_mutex_t queueMu[8];
+    uint32_t totalQueueCount;
+    uint32_t computeQueueCount;
+    uint32_t transferQueueStart;
+    uint32_t transferQueueCount;
+    uint32_t nextComputeQueue;
     uint32_t computeQueueFamily;
 
     VkPhysicalDeviceMemoryProperties memProps;
@@ -620,15 +627,24 @@ int nn_vk_open(
         }
     }
 
-    /* Probe memory types. */
+    /* Probe memory types.
+     * Discrete GPUs (e.g. NVIDIA Tesla T4/L4/RTX) expose a small (~256 MiB) PCIe
+     * BAR1 heap with DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT alongside main GDDR6.
+     * Treating BAR1 as UMA causes slab allocations to OOM at 256 MiB and forces
+     * uncached write-combining host reads on Download. Only classify non-discrete
+     * (integrated/CPU) devices as UMA. */
     ctx->vkGetPhysicalDeviceMemoryProperties(chosen, &ctx->memProps);
-    ctx->umaMemType = find_memory_type(
-        &ctx->memProps,
-        ~0U,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-        0
-    );
+    if (chosenProps.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        ctx->umaMemType = find_memory_type(
+            &ctx->memProps,
+            ~0U,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            0
+        );
+    } else {
+        ctx->umaMemType = -1;
+    }
     ctx->deviceLocalMemType = find_memory_type(
         &ctx->memProps,
         ~0U,
@@ -650,14 +666,31 @@ int nn_vk_open(
         goto fail;
     }
 
-    /* Create logical VkDevice. */
-    float queuePriority = 1.0f;
+    /* Create logical VkDevice with up to 8 queues from chosenFamily so multi-worker
+     * compute scopes and PCIe transfer slots submit to independent hardware queues
+     * (4 compute + 4 dedicated transfer on NVIDIA Turing/Ampere/Ada) without FIFO
+     * head-of-line blocking, while falling back cleanly to 1 queue on MoltenVK/iGPU. */
+    uint32_t qFamCount = 0;
+    ctx->vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qFamCount, NULL);
+    uint32_t availQueues = 1U;
+    if (qFamCount > chosenFamily) {
+        VkQueueFamilyProperties* qFams = (VkQueueFamilyProperties*)calloc(qFamCount, sizeof(VkQueueFamilyProperties));
+        if (qFams != NULL) {
+            ctx->vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qFamCount, qFams);
+            if (qFams[chosenFamily].queueCount > 0U) {
+                availQueues = qFams[chosenFamily].queueCount;
+            }
+            free(qFams);
+        }
+    }
+    uint32_t totalQueues = availQueues > 8U ? 8U : availQueues;
+    float queuePriorities[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo queueInfo;
     memset(&queueInfo, 0, sizeof(queueInfo));
     queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queueInfo.queueFamilyIndex = chosenFamily;
-    queueInfo.queueCount = 1;
-    queueInfo.pQueuePriorities = &queuePriority;
+    queueInfo.queueCount = totalQueues;
+    queueInfo.pQueuePriorities = queuePriorities;
 
     VkPhysicalDevice16BitStorageFeatures enable16Bit;
     memset(&enable16Bit, 0, sizeof(enable16Bit));
@@ -750,13 +783,31 @@ int nn_vk_open(
     LOAD_DEV_FN(ctx, vkCmdPushConstants);
     LOAD_DEV_FN(ctx, vkCmdDispatch);
     LOAD_DEV_FN(ctx, vkCmdCopyBuffer);
+    LOAD_DEV_FN(ctx, vkCmdUpdateBuffer);
     LOAD_DEV_FN(ctx, vkCmdPipelineBarrier);
     LOAD_DEV_FN(ctx, vkCreateFence);
     LOAD_DEV_FN(ctx, vkDestroyFence);
     LOAD_DEV_FN(ctx, vkWaitForFences);
     LOAD_DEV_FN(ctx, vkResetFences);
 
-    ctx->vkGetDeviceQueue(ctx->device, chosenFamily, 0, &ctx->computeQueue);
+    ctx->totalQueueCount = totalQueues;
+    for (uint32_t i = 0; i < totalQueues; i++) {
+        ctx->vkGetDeviceQueue(ctx->device, chosenFamily, i, &ctx->queues[i]);
+        pthread_mutex_init(&ctx->queueMu[i], NULL);
+    }
+    if (totalQueues >= 8U) {
+        ctx->computeQueueCount = 4U;
+        ctx->transferQueueStart = 4U;
+        ctx->transferQueueCount = 4U;
+    } else if (totalQueues >= 2U) {
+        ctx->computeQueueCount = totalQueues / 2U;
+        ctx->transferQueueStart = ctx->computeQueueCount;
+        ctx->transferQueueCount = totalQueues - ctx->computeQueueCount;
+    } else {
+        ctx->computeQueueCount = 1U;
+        ctx->transferQueueStart = 0U;
+        ctx->transferQueueCount = 1U;
+    }
 
     /* Create descriptor set layouts and pipeline layouts for 1..NN_VK_MAX_BINDINGS storage buffers. */
     for (uint32_t i = 0; i < NN_VK_MAX_BINDINGS; i++) {
@@ -901,6 +952,9 @@ void nn_vk_close(nn_vk_context* ctx) {
         if (ctx->vkDestroyDevice != NULL) {
             ctx->vkDestroyDevice(ctx->device, NULL);
         }
+    }
+    for (uint32_t i = 0; i < ctx->totalQueueCount; i++) {
+        pthread_mutex_destroy(&ctx->queueMu[i]);
     }
     if (ctx->instance != NULL && ctx->vkDestroyInstance != NULL) {
         ctx->vkDestroyInstance(ctx->instance, NULL);
@@ -1092,6 +1146,22 @@ int nn_vk_alloc_slab(
 
     VkDeviceMemory memory = VK_NULL_HANDLE;
     res = ctx->vkAllocateMemory(ctx->device, &allocInfo, NULL, &memory);
+    if (res != VK_SUCCESS && doMap) {
+        /* If host-visible DEVICE_LOCAL (e.g. small BAR1) is exhausted, fall back
+         * cleanly to pure DEVICE_LOCAL VRAM with staging transfers. */
+        int32_t fallbackType = find_memory_type(
+            &ctx->memProps,
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            0,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+        );
+        if (fallbackType >= 0 && fallbackType != memType) {
+            doMap = 0;
+            allocInfo.memoryTypeIndex = (uint32_t)fallbackType;
+            res = ctx->vkAllocateMemory(ctx->device, &allocInfo, NULL, &memory);
+        }
+    }
     if (res != VK_SUCCESS) {
         ctx->vkDestroyBuffer(ctx->device, buffer, NULL);
         set_err(errBuf, errBufCap, "vkAllocateMemory(slab %llu) failed (VkResult=%d)", (unsigned long long)req.size, (int)res);
@@ -1416,7 +1486,10 @@ int nn_vk_transfer_submit(
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &ctx->transferSlots[slotIdx].cmdBuf;
-    VkResult res = ctx->vkQueueSubmit(ctx->computeQueue, 1, &submitInfo, ctx->transferSlots[slotIdx].fence);
+    uint32_t qIdx = ctx->transferQueueStart + (slotIdx % ctx->transferQueueCount);
+    pthread_mutex_lock(&ctx->queueMu[qIdx]);
+    VkResult res = ctx->vkQueueSubmit(ctx->queues[qIdx], 1, &submitInfo, ctx->transferSlots[slotIdx].fence);
+    pthread_mutex_unlock(&ctx->queueMu[qIdx]);
     if (res != VK_SUCCESS) {
         set_err(errBuf, errBufCap, "vkQueueSubmit(transfer slot %u) failed (VkResult=%d)", slotIdx, (int)res);
         return -1;
@@ -1700,6 +1773,30 @@ int nn_vk_scope_copy(
     return 0;
 }
 
+int nn_vk_scope_update_buffer(
+    nn_vk_context* ctx,
+    nn_vk_scope* scope,
+    uint64_t dstBuffer,
+    uint64_t dstOffset,
+    const void* data,
+    uint64_t size,
+    char* errBuf,
+    size_t errBufCap
+) {
+    if (size == 0) {
+        return 0;
+    }
+    if (data == NULL || (dstOffset & 3ULL) != 0ULL || (size & 3ULL) != 0ULL || size > 65536ULL) {
+        set_err(errBuf, errBufCap, "invalid vkCmdUpdateBuffer args (offset=%llu size=%llu)", (unsigned long long)dstOffset, (unsigned long long)size);
+        return -1;
+    }
+    scope_emit_transfer_barrier(ctx, scope);
+    ctx->vkCmdUpdateBuffer(scope->cmdBuf, (VkBuffer)dstBuffer, (VkDeviceSize)dstOffset, (VkDeviceSize)size, data);
+    scope->hasOps = 1;
+    scope->lastOpKind = 2;
+    return 0;
+}
+
 int nn_vk_scope_dispatch(
     nn_vk_context* ctx,
     nn_vk_scope* scope,
@@ -1825,7 +1922,10 @@ int nn_vk_scope_submit(
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &scope->cmdBuf;
 
-    VkResult res = ctx->vkQueueSubmit(ctx->computeQueue, 1, &submitInfo, scope->fence);
+    uint32_t qIdx = __sync_fetch_and_add(&ctx->nextComputeQueue, 1U) % ctx->computeQueueCount;
+    pthread_mutex_lock(&ctx->queueMu[qIdx]);
+    VkResult res = ctx->vkQueueSubmit(ctx->queues[qIdx], 1, &submitInfo, scope->fence);
+    pthread_mutex_unlock(&ctx->queueMu[qIdx]);
     if (res != VK_SUCCESS) {
         set_err(errBuf, errBufCap, "vkQueueSubmit(scope) failed (VkResult=%d)", (int)res);
         return -1;

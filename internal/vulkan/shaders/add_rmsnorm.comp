@@ -1,0 +1,160 @@
+#version 450
+
+#if defined(IO_F16) || defined(WEIGHT_16BIT)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+// Fused residual addition + last-axis RMSNorm:
+//   residualOut = residual + x
+//   normOut     = (residualOut / sqrt(mean(residualOut^2) + epsilon)) * weight
+// Supports in-place aliasing (residualOut == residual), FP32/FP16 activations,
+// FP32/FP16/BF16 weights, and overflow/underflow max-scaled fallback matching Metal.
+// Pure Tier-A Vulkan 1.2: zero Float16/Int16 arithmetic capability required.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef IO_F16
+#define IO_T uint16_t
+#define LOAD_IO(arr, idx) unpackHalf2x16(uint((arr)[idx])).x
+#define STORE_IO(arr, idx, v) ((arr)[idx] = uint16_t(packHalf2x16(vec2((v), 0.0))))
+#else
+#define IO_T float
+#define LOAD_IO(arr, idx) ((arr)[idx])
+#define STORE_IO(arr, idx, v) ((arr)[idx] = (v))
+#endif
+
+layout(std430, set = 0, binding = 0) readonly buffer ResidualBuf {
+    IO_T resIn[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    IO_T xIn[];
+};
+
+#ifdef WEIGHT_16BIT
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    uint16_t weightRaw[];
+};
+float loadWeight(uint idx, uint weightDType) {
+    if (weightDType == 2u) {
+        return uintBitsToFloat(uint(weightRaw[idx]) << 16u);
+    }
+    return unpackHalf2x16(uint(weightRaw[idx])).x;
+}
+#else
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    float weightData[];
+};
+float loadWeight(uint idx, uint weightDType) {
+    return weightData[idx];
+}
+#endif
+
+layout(std430, set = 0, binding = 3) buffer ResidualOutBuf {
+    IO_T resOut[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer NormOutBuf {
+    IO_T normOut[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint width;
+    float epsilon;
+    uint weightDType;
+} pc;
+
+shared float sdata[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint start = row * pc.width;
+
+    // 1. Write residualOut = residual + x and accumulate FP32 sum of squares.
+    float localSumSq = 0.0;
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float sumVal = LOAD_IO(resIn, start + i) + LOAD_IO(xIn, start + i);
+#ifdef IO_F16
+        uint packed = packHalf2x16(vec2(sumVal, 0.0));
+        resOut[start + i] = uint16_t(packed);
+        float s = unpackHalf2x16(packed).x;
+#else
+        resOut[start + i] = sumVal;
+        float s = sumVal;
+#endif
+        localSumSq += s * s;
+    }
+
+    sdata[tid] = localSumSq;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+
+    float meanSq = sdata[0] / float(pc.width);
+    float invRms = inversesqrt(meanSq + pc.epsilon);
+    float scale = 1.0;
+
+    // 2. Overflow / subnormal underflow fallback using max-scaled reduction.
+    if (isinf(meanSq) || (meanSq == 0.0 && pc.epsilon < 1e-30)) {
+        barrier();
+        float rootEps = sqrt(pc.epsilon);
+        float localMax = 0.0;
+        for (uint i = tid; i < pc.width; i += 256u) {
+            float a = abs(LOAD_IO(resOut, start + i));
+            if (a > localMax) {
+                localMax = a;
+            }
+        }
+        sdata[tid] = localMax;
+        barrier();
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                float other = sdata[tid + stride];
+                if (other > sdata[tid]) {
+                    sdata[tid] = other;
+                }
+            }
+            barrier();
+        }
+        scale = max(rootEps, sdata[0]);
+        barrier();
+
+        float scaledSum = 0.0;
+        for (uint i = tid; i < pc.width; i += 256u) {
+            float v = LOAD_IO(resOut, start + i) / scale;
+            scaledSum += v * v;
+        }
+        sdata[tid] = scaledSum;
+        barrier();
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                sdata[tid] += sdata[tid + stride];
+            }
+            barrier();
+        }
+        float scaledEps = rootEps / scale;
+        invRms = inversesqrt(sdata[0] / float(pc.width) + scaledEps * scaledEps);
+    }
+
+    // 3. Emit normOut.
+    if (scale == 1.0) {
+        for (uint i = tid; i < pc.width; i += 256u) {
+            float outVal = (LOAD_IO(resOut, start + i) * invRms) * loadWeight(i, pc.weightDType);
+            STORE_IO(normOut, start + i, outVal);
+        }
+    } else {
+        for (uint i = tid; i < pc.width; i += 256u) {
+            float outVal = ((LOAD_IO(resOut, start + i) / scale) * invRms) * loadWeight(i, pc.weightDType);
+            STORE_IO(normOut, start + i, outVal);
+        }
+    }
+}

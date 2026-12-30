@@ -64,7 +64,6 @@ func DefaultRuntime() (*Runtime, error) {
 // scopes, and lock-free compiled SPIR-V pipeline cache.
 type Runtime struct {
 	mu             sync.Mutex
-	queueMu        sync.Mutex // guards ONLY vkQueueSubmit (never vkWaitForFences or memcpy)
 	scopePoolMu    sync.Mutex
 	ctx            *C.nn_vk_context
 	info           DeviceInfo
@@ -576,9 +575,7 @@ func (b *Buffer) UploadBytes(values []byte) error {
 			return fmt.Errorf("vulkan: staging upload record: %s", C.GoString(&st.errBuf[0]))
 		}
 
-		r.queueMu.Lock()
 		rc = C.nn_vk_transfer_submit(r.ctx, C.uint32_t(slotIdx), &st.errBuf[0], errBufLen)
-		r.queueMu.Unlock()
 		if rc != 0 {
 			return fmt.Errorf("vulkan: staging upload submit: %s", C.GoString(&st.errBuf[0]))
 		}
@@ -646,9 +643,7 @@ func (b *Buffer) DownloadBytes(dst []byte) error {
 			return fmt.Errorf("vulkan: staging download record: %s", C.GoString(&st.errBuf[0]))
 		}
 
-		r.queueMu.Lock()
 		rc = C.nn_vk_transfer_submit(r.ctx, C.uint32_t(slotIdx), &st.errBuf[0], errBufLen)
-		r.queueMu.Unlock()
 		if rc != 0 {
 			return fmt.Errorf("vulkan: staging download submit: %s", C.GoString(&st.errBuf[0]))
 		}
@@ -1084,6 +1079,25 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	if err != nil {
 		return err
 	}
+	// Upgrade aligned Tier-B CoopMat MatMul shapes (K%8==0, N%8==0) to the 128-bit
+	// vectorized + software-pipelined uvec4/vec4 Tensor Core fast-path.
+	if s.runtime.hasCoopMatFP16 && k%8 == 0 && n%8 == 0 &&
+		left.offset%16 == 0 && right.offset%16 == 0 && dst.offset%16 == 0 {
+		switch op {
+		case OpMatMulCoopMatF16:
+			op = OpMatMulCoopMatV4F16
+		case OpMatMulNTCoopMatF16:
+			op = OpMatMulNTCoopMatV4F16
+		case OpMatMulCoopMatF16F32:
+			op = OpMatMulCoopMatV4F16F32
+		case OpMatMulNTCoopMatF16F32:
+			op = OpMatMulNTCoopMatV4F16F32
+		case OpMatMulCoopMatF32F16F32:
+			op = OpMatMulCoopMatV4F32F16F32
+		case OpMatMulNTCoopMatF32F16F32:
+			op = OpMatMulNTCoopMatV4F32F16F32
+		}
+	}
 
 	var push [12]byte
 	binary.LittleEndian.PutUint32(push[0:4], m)
@@ -1477,7 +1491,13 @@ func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device
 	qTile := uint32(16)
 	smallHead := spec.SeqQ > 16 && spec.HeadDim <= 64 && spec.ValueDim <= 64
 	if spec.Float16 {
-		if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 128 && spec.ValueDim <= 128 {
+		if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 32 && spec.ValueDim <= 32 {
+			op = OpSDPACoopMatD32F16
+			qTile = 64
+		} else if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 64 && spec.ValueDim <= 64 {
+			op = OpSDPACoopMatD64F16
+			qTile = 64
+		} else if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 128 && spec.ValueDim <= 128 {
 			op = OpSDPACoopMatF16
 			qTile = 32
 		} else if smallHead {
@@ -1605,6 +1625,65 @@ func (s *Scope) EncodeKVAppend(keys, values, target *Buffer, plane, prefix uint3
 	binary.LittleEndian.PutUint32(push[8:12], count)
 	groups := (count + 255) / 256
 	return s.dispatch(op, []*Buffer{keys, values, target}, push[:], groups, 1, 1)
+}
+
+// EncodeAddRMSNorm records fused residual addition + last-axis RMSNorm in a single dispatch.
+func (s *Scope) EncodeAddRMSNorm(residualOut, normOut, residual, x, weight *Buffer, rows, width uint32, epsilon float32, ioF16 bool, weightDType uint32) error {
+	if residualOut == nil || normOut == nil || residual == nil || x == nil || weight == nil {
+		return fmt.Errorf("%w: nil AddRMSNorm buffer", ErrInvalid)
+	}
+	if rows == 0 || width == 0 {
+		return nil
+	}
+	w16 := weightDType == DTypeFloat16 || weightDType == DTypeBFloat16
+	var op Op
+	switch {
+	case ioF16 && w16:
+		op = OpAddRMSNormF16W16
+	case ioF16:
+		op = OpAddRMSNormF16
+	case w16:
+		op = OpAddRMSNormF32W16
+	default:
+		op = OpAddRMSNormF32
+	}
+	var push [16]byte
+	binary.LittleEndian.PutUint32(push[0:4], rows)
+	binary.LittleEndian.PutUint32(push[4:8], width)
+	binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(epsilon))
+	binary.LittleEndian.PutUint32(push[12:16], weightDType)
+	return s.dispatch(op, []*Buffer{residual, x, weight, residualOut, normOut}, push[:], rows, 1, 1)
+}
+
+// EncodeQKVRoPEAppendKV records fused packed-QKV split, pairwise RoPE, and KV cache append.
+func (s *Scope) EncodeQKVRoPEAppendKV(packedQKV, cosine, sine, qDestination, kvCache *Buffer, spec device.QKVRoPEAppendKVSpec) error {
+	if packedQKV == nil || cosine == nil || sine == nil || qDestination == nil || kvCache == nil {
+		return fmt.Errorf("%w: nil QKVRoPEAppendKV buffer", ErrInvalid)
+	}
+	if spec.Rows == 0 || spec.HeadWidth == 0 {
+		return nil
+	}
+	if spec.HeadWidth%2 != 0 || spec.Plane%2 != 0 {
+		return fmt.Errorf("%w: QKVRoPEAppendKV requires even headWidth=%d and plane=%d", ErrInvalid, spec.HeadWidth, spec.Plane)
+	}
+	halfHead := spec.HeadWidth / 2
+	totalHeads := spec.QHeads + 2*spec.KVHeads
+	op := OpQKVRoPEAppendKVF32
+	if spec.CacheFloat16 {
+		op = OpQKVRoPEAppendKVF16
+	}
+	var push [28]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Rows)
+	binary.LittleEndian.PutUint32(push[4:8], spec.QHeads)
+	binary.LittleEndian.PutUint32(push[8:12], spec.KVHeads)
+	binary.LittleEndian.PutUint32(push[12:16], halfHead)
+	binary.LittleEndian.PutUint32(push[16:20], spec.Position)
+	binary.LittleEndian.PutUint32(push[20:24], spec.TableOffset)
+	binary.LittleEndian.PutUint32(push[24:28], spec.Plane/2)
+	gx := (halfHead + 15) / 16
+	gy := (totalHeads + 3) / 4
+	gz := spec.Rows
+	return s.dispatch(op, []*Buffer{packedQKV, cosine, sine, qDestination, kvCache}, push[:], gx, gy, gz)
 }
 
 // EncodeBroadcast records a multidirectional rank 1..6 binary broadcast dispatch.
@@ -2068,6 +2147,9 @@ func (s *Scope) EncodeConv2D(input, weights, bias, dst *Buffer, spec device.Conv
 	} else {
 		if useDirect {
 			op = OpConv2DDirectF32Mixed
+		} else if s.runtime.hasCoopMatFP16 && weightDType == DTypeFloat16 && spec.Groups == 1 {
+			op = OpConv2DGemmCoopMatF32F16F32
+			gemmTileSize = 64
 		} else {
 			op = OpConv2DGemmF32Mixed
 		}
@@ -2627,18 +2709,100 @@ func (s *Scope) EncodeGatherRows(src, dst *Buffer, columns uint64, rows []int64,
 		return fmt.Errorf("%w: gather rows dtype conversion (%d -> %d)", ErrUnsupported, srcDType, dstDType)
 	}
 
-	raw := make([]byte, len(rows)*4)
+	// Fast path A: contiguous row slice with matching dtype lowers to a single
+	// inline vkCmdCopyBuffer region copy (zero scratch alloc, zero shader dispatch,
+	// zero PCIe staging transfer).
+	contiguous := true
+	firstRow := rows[0]
 	for i, r := range rows {
 		if r < 0 || r > math.MaxUint32 {
 			return fmt.Errorf("%w: gather row index %d out of uint32 range", ErrInvalid, r)
 		}
+		if r != firstRow+int64(i) {
+			contiguous = false
+		}
+	}
+	if contiguous && srcDType == dstDType {
+		var elemBytes uint64 = 4
+		if srcDType == DTypeFloat16 || srcDType == DTypeBFloat16 {
+			elemBytes = 2
+		}
+		rowBytes := columns * elemBytes
+		srcByteOff := uint64(firstRow) * rowBytes
+		copyBytes := uint64(len(rows)) * rowBytes
+		if srcByteOff+copyBytes <= src.byteSize && copyBytes <= dst.byteSize {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.released || s.cScope == nil {
+				return ErrClosed
+			}
+			if s.committed {
+				return fmt.Errorf("%w: scope already committed", ErrInvalid)
+			}
+			if src.slab == nil || dst.slab == nil {
+				return ErrClosed
+			}
+			rc := C.nn_vk_scope_copy(
+				s.runtime.ctx,
+				s.cScope,
+				C.uint64_t(src.slab.buffer),
+				C.uint64_t(src.offset+srcByteOff),
+				C.uint64_t(dst.slab.buffer),
+				C.uint64_t(dst.offset),
+				C.uint64_t(copyBytes),
+				&s.cgo.errBuf[0],
+				errBufLen,
+			)
+			if rc != 0 {
+				return fmt.Errorf("vulkan: gather rows copy: %s", C.GoString(&s.cgo.errBuf[0]))
+			}
+			return nil
+		}
+	}
+
+	raw := make([]byte, len(rows)*4)
+	for i, r := range rows {
 		binary.LittleEndian.PutUint32(raw[i*4:i*4+4], uint32(r))
 	}
 	rowBuf, err := s.runtime.NewByteBuffer(uint64(len(raw)))
 	if err != nil {
 		return err
 	}
-	if err := rowBuf.UploadBytes(raw); err != nil {
+	if len(raw) <= 65536 {
+		// Fast path B: inline vkCmdUpdateBuffer directly in the scope command buffer
+		// (zero PCIe transfer slot acquisition, zero extra queue submit or fence wait).
+		s.mu.Lock()
+		if s.released || s.cScope == nil {
+			s.mu.Unlock()
+			rowBuf.Release()
+			return ErrClosed
+		}
+		if s.committed {
+			s.mu.Unlock()
+			rowBuf.Release()
+			return fmt.Errorf("%w: scope already committed", ErrInvalid)
+		}
+		if rowBuf.slab == nil {
+			s.mu.Unlock()
+			rowBuf.Release()
+			return ErrClosed
+		}
+		rc := C.nn_vk_scope_update_buffer(
+			s.runtime.ctx,
+			s.cScope,
+			C.uint64_t(rowBuf.slab.buffer),
+			C.uint64_t(rowBuf.offset),
+			unsafe.Pointer(&raw[0]),
+			C.uint64_t(len(raw)),
+			&s.cgo.errBuf[0],
+			errBufLen,
+		)
+		s.mu.Unlock()
+		if rc != 0 {
+			rowBuf.Release()
+			return fmt.Errorf("vulkan: gather rows update buffer: %s", C.GoString(&s.cgo.errBuf[0]))
+		}
+	} else if err := rowBuf.UploadBytes(raw); err != nil {
 		rowBuf.Release()
 		return err
 	}
@@ -2894,8 +3058,8 @@ func (s *Scope) dispatch(op Op, bufs []*Buffer, push []byte, gx, gy, gz uint32) 
 	return nil
 }
 
-// Commit ends command buffer recording outside queueMu and submits the scope
-// once to the compute queue with queueMu guarding ONLY vkQueueSubmit.
+// Commit ends command buffer recording and submits the scope once to the next
+// compute queue (per-queue mutex in C guards ONLY vkQueueSubmit).
 func (s *Scope) Commit() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2911,9 +3075,7 @@ func (s *Scope) Commit() error {
 		return fmt.Errorf("vulkan: commit end: %s", C.GoString(&s.cgo.errBuf[0]))
 	}
 
-	s.runtime.queueMu.Lock()
 	rc = C.nn_vk_scope_submit(s.runtime.ctx, s.cScope, &s.cgo.errBuf[0], errBufLen)
-	s.runtime.queueMu.Unlock()
 	if rc != 0 {
 		return fmt.Errorf("vulkan: commit submit: %s", C.GoString(&s.cgo.errBuf[0]))
 	}

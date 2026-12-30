@@ -1,0 +1,82 @@
+#version 450
+
+// Fused packed-QKV split + pairwise RoPE (Q and K) + KV cache append (K and V).
+// Matches Metal nn_qkv_rope_append_kv_impl semantics exactly.
+// Pure Tier-A Vulkan 1.2: operates on float2 pairs (and packed half2 uint for CACHE_F16).
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PackedQKVBuf {
+    vec2 packedQKV[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer CosineBuf {
+    float cosine[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer SineBuf {
+    float sine[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer QDestBuf {
+    vec2 qDest[];
+};
+
+#ifdef CACHE_F16
+layout(std430, set = 0, binding = 4) writeonly buffer KVCacheBuf {
+    uint kvCache[];
+};
+uint storeKV2(vec2 v) {
+    return packHalf2x16(v);
+}
+#else
+layout(std430, set = 0, binding = 4) writeonly buffer KVCacheBuf {
+    vec2 kvCache[];
+};
+vec2 storeKV2(vec2 v) {
+    return v;
+}
+#endif
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint qHeads;
+    uint kvHeads;
+    uint halfHead;
+    uint position;
+    uint tableOffset;
+    uint planePairs;
+} pc;
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    uint h = gl_GlobalInvocationID.y;
+    uint row = gl_GlobalInvocationID.z;
+    uint totalHeads = pc.qHeads + 2u * pc.kvHeads;
+    if (p >= pc.halfHead || h >= totalHeads || row >= pc.rows) {
+        return;
+    }
+
+    uint srcPairIdx = (row * totalHeads + h) * pc.halfHead + p;
+    vec2 x = packedQKV[srcPairIdx];
+
+    if (h < pc.qHeads) {
+        uint coefIdx = (pc.tableOffset + row) * pc.halfHead + p;
+        float c = cosine[coefIdx];
+        float s = sine[coefIdx];
+        vec2 rot = vec2(x.x * c - x.y * s, x.y * c + x.x * s);
+        uint qPairIdx = (row * pc.qHeads + h) * pc.halfHead + p;
+        qDest[qPairIdx] = rot;
+    } else if (h < pc.qHeads + pc.kvHeads) {
+        uint kHead = h - pc.qHeads;
+        uint coefIdx = (pc.tableOffset + row) * pc.halfHead + p;
+        float c = cosine[coefIdx];
+        float s = sine[coefIdx];
+        vec2 rot = vec2(x.x * c - x.y * s, x.y * c + x.x * s);
+        uint kPairIdx = ((pc.position + row) * pc.kvHeads + kHead) * pc.halfHead + p;
+        kvCache[kPairIdx] = storeKV2(rot);
+    } else {
+        uint vHead = h - pc.qHeads - pc.kvHeads;
+        uint vPairIdx = pc.planePairs + ((pc.position + row) * pc.kvHeads + vHead) * pc.halfHead + p;
+        kvCache[vPairIdx] = storeKV2(x);
+    }
+}

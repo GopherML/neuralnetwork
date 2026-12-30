@@ -409,6 +409,13 @@ const (
 	OpDynamicQuantizeApplyF32
 	OpDynamicQuantizeApplyF16
 
+	OpAddRMSNormF32
+	OpAddRMSNormF32W16
+	OpAddRMSNormF16
+	OpAddRMSNormF16W16
+	OpQKVRoPEAppendKVF32
+	OpQKVRoPEAppendKVF16
+
 	// Wave V3 Tier-B: VK_KHR_cooperative_matrix FP16->FP32 Tensor Core Kernels
 	OpMatMulCoopMatF16
 	OpMatMulNTCoopMatF16
@@ -416,11 +423,20 @@ const (
 	OpMatMulNTCoopMatF16F32
 	OpMatMulCoopMatF32F16F32
 	OpMatMulNTCoopMatF32F16F32
+	OpMatMulCoopMatV4F16
+	OpMatMulNTCoopMatV4F16
+	OpMatMulCoopMatV4F16F32
+	OpMatMulNTCoopMatV4F16F32
+	OpMatMulCoopMatV4F32F16F32
+	OpMatMulNTCoopMatV4F32F16F32
 	OpBatchedMatMulCoopMatF16
 	OpBatchedMatMulCoopMatF16F32
 	OpBatchedMatMulCoopMatF32F16F32
 	OpConv2DGemmCoopMatF16
 	OpConv2DGemmCoopMatF16OutF32
+	OpConv2DGemmCoopMatF32F16F32
+	OpSDPACoopMatD32F16
+	OpSDPACoopMatD64F16
 	OpSDPACoopMatF16
 
 	opCount

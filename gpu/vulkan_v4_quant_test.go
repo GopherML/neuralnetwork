@@ -192,7 +192,9 @@ func TestVulkanV4QuantizeDequantize(t *testing.T) {
 			wantF16 := roundToFP16Slice(vulkanRefQuantizeDequantize(f16In, tc.scale, tc.zeroPoint, tc.qMin, tc.qMax))
 			gotF16Bits := make([]uint16, len(tc.vals))
 			requireError(t, dstF16.DownloadBitsInto(gotF16Bits), nil)
-			assertParity(t, tc.name+"/f16", decodeFP16Bits(gotF16Bits), wantF16, 1e-3)
+			// FP16 spacing is 1 ULP = 2^-8 (0.00390625) for |x| in [4, 8), so native
+			// hardware FP16 rounding (e.g. NVIDIA Turing) can differ by 1 ULP.
+			assertParity(t, tc.name+"/f16", decodeFP16Bits(gotF16Bits), wantF16, 5e-3)
 		})
 	}
 }

@@ -62,19 +62,10 @@ func TestVulkanOpenAndUnsupportedOp(t *testing.T) {
 	}
 	t.Logf("gpu.Device.Info(): %s (driver=%s, sharedMem=%d)", d.DeviceDescription(), devInfo.DriverInfo, devInfo.SharedMemoryBytes)
 
-	// Verify unimplemented op returns ErrUnsupported rather than panicking.
-	in := requireTensor(t, d, 4, 8)
-	res := requireTensor(t, d, 4, 8)
-	w := requireTensor(t, d, 8)
-	out := requireTensor(t, d, 4, 8)
-	resOut := requireTensor(t, d, 4, 8)
-	requireError(t, in.Upload(make([]float32, 32)), nil)
-	requireError(t, res.Upload(make([]float32, 32)), nil)
-	requireError(t, w.Upload(make([]float32, 8)), nil)
-	scope := requireScope(t, d)
-	err := scope.AddRMSNorm(out, resOut, in, res, w, 1e-5)
+	// Verify unsupported backend dtype combination returns ErrUnsupported rather than panicking.
+	err := (vulkanCommandBuffer{}).encodeFill(nil, 1.0, BFloat16)
 	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for AddRMSNorm, got %v", err)
+		t.Fatalf("expected ErrUnsupported for encodeFill(bfloat16), got %v", err)
 	}
 }
 

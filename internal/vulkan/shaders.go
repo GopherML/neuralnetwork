@@ -267,6 +267,13 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpDynamicQuantizeApplyF32: {file: "shaders/dynamic_quantize_apply_f32.spv", bindings: 3},
 	OpDynamicQuantizeApplyF16: {file: "shaders/dynamic_quantize_apply_f16.spv", bindings: 3, needs16Bit: true},
 
+	OpAddRMSNormF32:      {file: "shaders/add_rmsnorm_f32.spv", bindings: 5},
+	OpAddRMSNormF32W16:   {file: "shaders/add_rmsnorm_f32_w16.spv", bindings: 5, needs16Bit: true},
+	OpAddRMSNormF16:      {file: "shaders/add_rmsnorm_f16.spv", bindings: 5, needs16Bit: true},
+	OpAddRMSNormF16W16:   {file: "shaders/add_rmsnorm_f16_w16.spv", bindings: 5, needs16Bit: true},
+	OpQKVRoPEAppendKVF32: {file: "shaders/qkv_rope_append_kv_f32.spv", bindings: 5},
+	OpQKVRoPEAppendKVF16: {file: "shaders/qkv_rope_append_kv_f16.spv", bindings: 5},
+
 	// Wave V3 Tier-B: VK_KHR_cooperative_matrix FP16->FP32 Tensor Core Kernels
 	OpMatMulCoopMatF16:              {file: "shaders/matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
 	OpMatMulNTCoopMatF16:            {file: "shaders/matmul_nt_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
@@ -274,10 +281,19 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpMatMulNTCoopMatF16F32:         {file: "shaders/matmul_nt_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
 	OpMatMulCoopMatF32F16F32:        {file: "shaders/matmul_coopmat_f32_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
 	OpMatMulNTCoopMatF32F16F32:      {file: "shaders/matmul_nt_coopmat_f32_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
+	OpMatMulCoopMatV4F16:            {file: "shaders/matmul_coopmat_v4_f16.spv", bindings: 3, needsCoopMatFP16: true},
+	OpMatMulNTCoopMatV4F16:          {file: "shaders/matmul_nt_coopmat_v4_f16.spv", bindings: 3, needsCoopMatFP16: true},
+	OpMatMulCoopMatV4F16F32:         {file: "shaders/matmul_coopmat_v4_f16_f32.spv", bindings: 3, needsCoopMatFP16: true},
+	OpMatMulNTCoopMatV4F16F32:       {file: "shaders/matmul_nt_coopmat_v4_f16_f32.spv", bindings: 3, needsCoopMatFP16: true},
+	OpMatMulCoopMatV4F32F16F32:      {file: "shaders/matmul_coopmat_v4_f32_f16_f32.spv", bindings: 3, needsCoopMatFP16: true},
+	OpMatMulNTCoopMatV4F32F16F32:    {file: "shaders/matmul_nt_coopmat_v4_f32_f16_f32.spv", bindings: 3, needsCoopMatFP16: true},
 	OpBatchedMatMulCoopMatF16:       {file: "shaders/batched_matmul_coopmat_f16.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
 	OpBatchedMatMulCoopMatF16F32:    {file: "shaders/batched_matmul_coopmat_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
 	OpBatchedMatMulCoopMatF32F16F32: {file: "shaders/batched_matmul_coopmat_f32_f16_f32.spv", bindings: 3, needs16Bit: true, needsCoopMatFP16: true},
 	OpConv2DGemmCoopMatF16:          {file: "shaders/conv2d_gemm_coopmat_f16.spv", bindings: 4, needs16Bit: true, needsCoopMatFP16: true},
 	OpConv2DGemmCoopMatF16OutF32:    {file: "shaders/conv2d_gemm_coopmat_f16_out_f32.spv", bindings: 4, needs16Bit: true, needsCoopMatFP16: true},
+	OpConv2DGemmCoopMatF32F16F32:    {file: "shaders/conv2d_gemm_coopmat_f32_f16_f32.spv", bindings: 4, needs16Bit: true, needsCoopMatFP16: true},
+	OpSDPACoopMatD32F16:             {file: "shaders/sdpa_coopmat_d32_f16.spv", bindings: 5, needs16Bit: true, needsCoopMatFP16: true},
+	OpSDPACoopMatD64F16:             {file: "shaders/sdpa_coopmat_d64_f16.spv", bindings: 5, needs16Bit: true, needsCoopMatFP16: true},
 	OpSDPACoopMatF16:                {file: "shaders/sdpa_coopmat_f16.spv", bindings: 5, needs16Bit: true, needsCoopMatFP16: true},
 }

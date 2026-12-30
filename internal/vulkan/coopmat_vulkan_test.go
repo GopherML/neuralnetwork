@@ -98,11 +98,20 @@ func TestTierBCoopMatEmbeddedSPIRV(t *testing.T) {
 		OpMatMulNTCoopMatF16F32,
 		OpMatMulCoopMatF32F16F32,
 		OpMatMulNTCoopMatF32F16F32,
+		OpMatMulCoopMatV4F16,
+		OpMatMulNTCoopMatV4F16,
+		OpMatMulCoopMatV4F16F32,
+		OpMatMulNTCoopMatV4F16F32,
+		OpMatMulCoopMatV4F32F16F32,
+		OpMatMulNTCoopMatV4F32F16F32,
 		OpBatchedMatMulCoopMatF16,
 		OpBatchedMatMulCoopMatF16F32,
 		OpBatchedMatMulCoopMatF32F16F32,
 		OpConv2DGemmCoopMatF16,
 		OpConv2DGemmCoopMatF16OutF32,
+		OpConv2DGemmCoopMatF32F16F32,
+		OpSDPACoopMatD32F16,
+		OpSDPACoopMatD64F16,
 		OpSDPACoopMatF16,
 	}
 
@@ -129,8 +138,8 @@ func TestTierBCoopMatEmbeddedSPIRV(t *testing.T) {
 
 	for _, op := range tierBOps {
 		spec := shaderSpecs[op]
-		if !spec.needsCoopMatFP16 || !spec.needs16Bit {
-			t.Fatalf("op %d (%s): expected needsCoopMatFP16=true and needs16Bit=true", op, spec.file)
+		if !spec.needsCoopMatFP16 {
+			t.Fatalf("op %d (%s): expected needsCoopMatFP16=true", op, spec.file)
 		}
 		raw, err := shaderFS.ReadFile(spec.file)
 		if err != nil {
@@ -145,13 +154,15 @@ func TestTierBCoopMatEmbeddedSPIRV(t *testing.T) {
 			name string
 		}{
 			{spvCapabilityFloat16, "Float16"},
-			{spvCapabilityStorageBuffer16Bit, "StorageBuffer16BitAccess"},
 			{spvCapabilityVulkanMemoryModel, "VulkanMemoryModel"},
 			{spvCapabilityCooperativeMatrixKHR, "CooperativeMatrixKHR"},
 		} {
 			if !caps[reqCap.id] {
 				t.Fatalf("%s: missing required SPIR-V capability %s (%d)", spec.file, reqCap.name, reqCap.id)
 			}
+		}
+		if spec.needs16Bit && !caps[spvCapabilityStorageBuffer16Bit] {
+			t.Fatalf("%s: missing required SPIR-V capability StorageBuffer16BitAccess (%d)", spec.file, spvCapabilityStorageBuffer16Bit)
 		}
 		if caps[spvCapabilityInt16] {
 			t.Fatalf("%s: unexpectedly requires OpCapability Int16 (not enabled in vk_runtime.c)", spec.file)
@@ -243,11 +254,20 @@ func TestTierBGuardPreventsShaderModuleLoadWhenUnsupported(t *testing.T) {
 		OpMatMulNTCoopMatF16F32,
 		OpMatMulCoopMatF32F16F32,
 		OpMatMulNTCoopMatF32F16F32,
+		OpMatMulCoopMatV4F16,
+		OpMatMulNTCoopMatV4F16,
+		OpMatMulCoopMatV4F16F32,
+		OpMatMulNTCoopMatV4F16F32,
+		OpMatMulCoopMatV4F32F16F32,
+		OpMatMulNTCoopMatV4F32F16F32,
 		OpBatchedMatMulCoopMatF16,
 		OpBatchedMatMulCoopMatF16F32,
 		OpBatchedMatMulCoopMatF32F16F32,
 		OpConv2DGemmCoopMatF16,
 		OpConv2DGemmCoopMatF16OutF32,
+		OpConv2DGemmCoopMatF32F16F32,
+		OpSDPACoopMatD32F16,
+		OpSDPACoopMatD64F16,
 		OpSDPACoopMatF16,
 	} {
 		_, _, err := rt.pipelineFor(op)

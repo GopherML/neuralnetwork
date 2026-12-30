@@ -3,6 +3,8 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
@@ -10,21 +12,47 @@ layout(constant_id = 0) const uint COOP_M = 16u;
 layout(constant_id = 1) const uint COOP_N = 16u;
 layout(constant_id = 2) const uint COOP_K = 16u;
 
+#ifndef MAX_D
+#define MAX_D 128
+#endif
+
 // Tier-B VK_KHR_cooperative_matrix FlashAttention-2 Tiled Online-Softmax SDPA:
 //   softmax(Q * K^T * scale + mask) * V
 // Supports Turing sm_75+ shapes via specialization constants: 16x16x16, 16x8x16, 16x8x8.
-// Push constants (48 bytes) and bindings (0..4) match sdpa.comp.
-// Supports arbitrary Batch, Heads, SeqQ, SeqK, HeadDim <= 128, ValueDim <= 128,
-// optional broadcastable additive float16 mask (causal / padding / bias), with -inf NaN guard.
 //
-// Workgroup tile: Br=32 query rows (2 subgroups x 16 rows), Bc=32 key/value rows.
-// Shared memory per workgroup (<= 24 KB so >= 2 workgroups co-reside per Turing SM):
-//   sQ:    32 * 136 * 2 =  8,704 bytes (resident Q tile [Br, <=128], 16-byte aligned)
-//   sKV:   32 * 136 * 2 =  8,704 bytes (reused K tile [Bc, <=128] and V tile [Bc, <=128])
-//   sWork:  2 * 512 * 4 =  4,096 bytes (per-subgroup 16x32 FP32 score / alpha / output staging)
-//   sP:     2 * 640 * 2 =  2,560 bytes (per-subgroup 16x32 FP16 probability tile, stride=40)
-//   Total = 24,064 bytes (23.5 KB <= 24 KB).
+// Two compiled variants:
+//   MAX_D == 64:  BR=64 (4 warps = 128 threads), BC=32, D_STRIDE=72, only 4 accumulators
+//                 for COOP_N=16 (eliminates register spills & doubles occupancy + K/V reuse).
+//                 SMEM = sQ(9216) + sKV(4608) + sWork(9216) + sP(5120) = 28,160 B (27.5 KB).
+//   MAX_D == 128: BR=32 (2 warps = 64 threads), BC=32, D_STRIDE=136, 8 accumulators for COOP_N=16.
+//                 SMEM = sQ(8704) + sKV(8704) + sWork(4608) + sP(2560) = 24,576 B (24.0 KB).
+//
+// Online softmax uses all 32 lanes per subgroup (2 lanes per query row + subgroupShuffleXor),
+// hardware exp2(x * LOG2E), bank-conflict-free sWork stride 36, and subgroupAll skip-rescale.
+#if MAX_D <= 32
+const uint NUM_WARPS = 4u;
+const uint BR = 64u;
+const uint BC = 32u;
+const uint D_STRIDE = 40u;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#elif MAX_D <= 64
+const uint NUM_WARPS = 4u;
+const uint BR = 64u;
+const uint BC = 32u;
+const uint D_STRIDE = 72u;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#else
+const uint NUM_WARPS = 2u;
+const uint BR = 32u;
+const uint BC = 32u;
+const uint D_STRIDE = 136u;
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+const uint W_STRIDE = 36u; // padded from 32 floats -> zero shared-memory bank conflicts
+const uint W_SLICE = 16u * W_STRIDE; // 576 floats per subgroup
+const uint P_STRIDE = 40u; // 16-byte aligned for coopMatLoad
+const float LOG2E = 1.4426950408889634;
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf {
     float16_t qData[];
@@ -58,15 +86,10 @@ layout(std430, push_constant) uniform Push {
     uint maskStrides[4];
 } pc;
 
-const uint BR = 32u;
-const uint BC = 32u;
-const uint D_STRIDE = 136u;
-const uint P_STRIDE = 40u;
-
 shared float16_t sQ[BR * D_STRIDE];
 shared float16_t sKV[BC * D_STRIDE];
-shared float sWork[2u * 512u];
-shared float16_t sP[2u * 16u * P_STRIDE];
+shared float sWork[NUM_WARPS * W_SLICE];
+shared float16_t sP[NUM_WARPS * 16u * P_STRIDE];
 
 void storeOTile(
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> acc,
@@ -105,7 +128,7 @@ void main() {
     uint warpId = gl_SubgroupID;
     uint laneId = gl_SubgroupInvocationID;
     uint warpRow = warpId * 16u;
-    uint wBase = warpId * 512u;
+    uint wBase = warpId * W_SLICE;
     uint pBase = warpId * (16u * P_STRIDE);
 
     uint qHeadBase = bh * pc.seqQ * pc.headDim;
@@ -121,10 +144,10 @@ void main() {
     uint dLimit = ((pc.headDim + COOP_K - 1u) / COOP_K) * COOP_K;
     uint vLimit = ((pc.valueDim + COOP_N - 1u) / COOP_N) * COOP_N;
 
-    // Load resident Q[BR, dLimit] once with zero-padding.
+    // Load resident Q[BR, dLimit] once with zero-padding across all NUM_WARPS warps.
     uint cLane = tid & 31u;
     uint rBase = tid >> 5u;
-    for (uint r = rBase; r < BR; r += 2u) {
+    for (uint r = rBase; r < BR; r += NUM_WARPS) {
         uint qr = qTileBase + r;
         for (uint c = cLane; c < dLimit; c += 32u) {
             sQ[r * D_STRIDE + c] = (qr < pc.seqQ && c < pc.headDim)
@@ -134,17 +157,18 @@ void main() {
     }
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-    // Output accumulators covering valueDim <= 128:
-    //   COOP_N == 16: accO0..accO7 cover 0..127 (accO8..accO15 dead-code eliminated)
-    //   COOP_N ==  8: accO0..accO15 cover 0..127
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO0  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO1  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO2  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO3  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO4  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO5  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO6  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO7  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+    // Output accumulators sized to MAX_D (eliminates unused accumulator register spill).
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO0 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO1 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO2 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO3 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+#if MAX_D > 32
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO4 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO5 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO6 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO7 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+#endif
+#if MAX_D > 64
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO8  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO9  = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO10 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
@@ -153,19 +177,25 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO13 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO14 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> accO15 = coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
+#endif
 
-    // Online softmax state kept in registers of lanes 0..15 (1 row per lane).
+    // Online softmax state replicated across each lane pair (lane 2*r and 2*r+1 own row r).
     float negInf = uintBitsToFloat(0xff800000u);
     float rowMax = negInf;
     float rowSum = 0.0;
-    uint myQRow = qTileBase + warpRow + laneId;
-    bool myQValid = (laneId < 16u && myQRow < pc.seqQ);
+    uint myRow = laneId >> 1u;     // 0..15
+    uint myHalf = laneId & 1u;     // 0 -> cols 0..15, 1 -> cols 16..31
+    uint cStart = myHalf * 16u;
+    uint cEnd = cStart + 16u;
+    uint myQRow = qTileBase + warpRow + myRow;
+    bool myQValid = (myQRow < pc.seqQ);
+    float scaleLog2 = pc.scale * LOG2E;
 
     for (uint kBase = 0u; kBase < pc.seqK; kBase += BC) {
         uint tileK = min(BC, pc.seqK - kBase);
 
         // 1. Load K[BC, dLimit] into sKV with zero-padding.
-        for (uint r = rBase; r < BC; r += 2u) {
+        for (uint r = rBase; r < BC; r += NUM_WARPS) {
             for (uint c = cLane; c < dLimit; c += 32u) {
                 sKV[r * D_STRIDE + c] = (r < tileK && c < pc.headDim)
                     ? kData[kHeadBase + (kBase + r) * pc.headDim + c]
@@ -207,101 +237,116 @@ void main() {
             }
         }
 
-        // Store S[16, 32] into per-subgroup sWork.
-        coopMatStore(accS0, sWork, wBase, 32u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatStore(accS1, sWork, wBase + COOP_N, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        // Store S[16, 32] into bank-conflict-free per-subgroup sWork (stride = W_STRIDE = 36).
+        coopMatStore(accS0, sWork, wBase, W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(accS1, sWork, wBase + COOP_N, W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         if (2u * COOP_N < BC) {
-            coopMatStore(accS2, sWork, wBase + 2u * COOP_N, 32u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatStore(accS3, sWork, wBase + 3u * COOP_N, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(accS2, sWork, wBase + 2u * COOP_N, W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(accS3, sWork, wBase + 3u * COOP_N, W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         }
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-        // 3. Apply scale, optional additive mask, and tail -inf guard across all 32 lanes.
-        for (uint idx = laneId; idx < 512u; idx += 32u) {
-            uint r = idx >> 5u;
-            uint c = idx & 31u;
-            uint qr = qTileBase + warpRow + r;
-            if (qr < pc.seqQ && c < tileK) {
-                float score = sWork[wBase + idx] * pc.scale;
-                if (pc.hasMask != 0u) {
-                    uint maskIdx = maskBHBase + qr * pc.maskStrides[2] + (kBase + c) * pc.maskStrides[3];
-                    score += float(maskData[maskIdx]);
+        // 3 & 4. Fused scale + mask + online softmax across ALL 32 lanes (2 lanes per row, 16 cols/lane).
+        uint rowOff = wBase + myRow * W_STRIDE;
+        float vals[16];
+        float localMax = negInf;
+        if (myQValid) {
+            if (pc.hasMask != 0u) {
+                uint mRowBase = maskBHBase + myQRow * pc.maskStrides[2];
+                for (uint i = 0u; i < 16u; ++i) {
+                    uint c = cStart + i;
+                    if (c < tileK) {
+                        float sc = sWork[rowOff + c] * pc.scale + float(maskData[mRowBase + (kBase + c) * pc.maskStrides[3]]);
+                        vals[i] = sc * LOG2E;
+                        localMax = max(localMax, vals[i]);
+                    } else {
+                        vals[i] = negInf;
+                    }
                 }
-                sWork[wBase + idx] = score;
             } else {
-                sWork[wBase + idx] = negInf;
-            }
-        }
-        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-
-        // 4. Online softmax per row (lanes 0..15 own rows 0..15) -> write FP16 P[16, 32] into sP.
-        float rowAlpha = 1.0;
-        if (laneId < 16u) {
-            uint rowOff = wBase + laneId * 32u;
-            float tileMax = negInf;
-            if (myQValid) {
-                for (uint c = 0u; c < tileK; ++c) {
-                    float sv = sWork[rowOff + c];
-                    if (sv > tileMax) {
-                        tileMax = sv;
+                for (uint i = 0u; i < 16u; ++i) {
+                    uint c = cStart + i;
+                    if (c < tileK) {
+                        float sc = sWork[rowOff + c] * scaleLog2;
+                        vals[i] = sc;
+                        localMax = max(localMax, sc);
+                    } else {
+                        vals[i] = negInf;
                     }
                 }
             }
-            float newMax = (tileMax > rowMax) ? tileMax : rowMax;
-            rowAlpha = (rowSum == 0.0) ? 0.0 : ((newMax == rowMax) ? 1.0 : exp(rowMax - newMax));
-
-            float tileSum = 0.0;
-            uint pRowOff = pBase + laneId * P_STRIDE;
-            for (uint c = 0u; c < BC; ++c) {
-                float pVal = 0.0;
-                if (myQValid && c < tileK && newMax > negInf) {
-                    float sv = sWork[rowOff + c];
-                    pVal = (sv == negInf) ? 0.0 : exp(sv - newMax);
-                }
-                sP[pRowOff + c] = float16_t(pVal);
-                tileSum += pVal;
-            }
-            rowMax = newMax;
-            rowSum = rowSum * rowAlpha + tileSum;
-        }
-        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-
-        // 5. Broadcast per-row alpha into sWork[wBase + r * COOP_N + c] and rescale O accumulators.
-        if (laneId < 16u) {
-            uint aRowOff = wBase + laneId * COOP_N;
-            for (uint c = 0u; c < COOP_N; ++c) {
-                sWork[aRowOff + c] = rowAlpha;
+        } else {
+            for (uint i = 0u; i < 16u; ++i) {
+                vals[i] = negInf;
             }
         }
-        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
-        coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> alphaMat;
-        coopMatLoad(alphaMat, sWork, wBase, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+        float tileMax = max(localMax, subgroupShuffleXor(localMax, 1u));
+        float newMax = max(tileMax, rowMax);
+        float rowAlpha = (rowSum == 0.0) ? 0.0 : ((newMax == rowMax) ? 1.0 : exp2(rowMax - newMax));
 
-        if (0u * COOP_N < pc.valueDim) accO0 = accO0 * alphaMat;
-        if (1u * COOP_N < pc.valueDim) accO1 = accO1 * alphaMat;
-        if (2u * COOP_N < pc.valueDim) accO2 = accO2 * alphaMat;
-        if (3u * COOP_N < pc.valueDim) accO3 = accO3 * alphaMat;
-        if (4u * COOP_N < pc.valueDim) accO4 = accO4 * alphaMat;
-        if (5u * COOP_N < pc.valueDim) accO5 = accO5 * alphaMat;
-        if (6u * COOP_N < pc.valueDim) accO6 = accO6 * alphaMat;
-        if (7u * COOP_N < pc.valueDim) accO7 = accO7 * alphaMat;
-        if (8u * COOP_N < 128u) {
-            if (8u  * COOP_N < pc.valueDim) accO8  = accO8  * alphaMat;
-            if (9u  * COOP_N < pc.valueDim) accO9  = accO9  * alphaMat;
-            if (10u * COOP_N < pc.valueDim) accO10 = accO10 * alphaMat;
-            if (11u * COOP_N < pc.valueDim) accO11 = accO11 * alphaMat;
-            if (12u * COOP_N < pc.valueDim) accO12 = accO12 * alphaMat;
-            if (13u * COOP_N < pc.valueDim) accO13 = accO13 * alphaMat;
-            if (14u * COOP_N < pc.valueDim) accO14 = accO14 * alphaMat;
-            if (15u * COOP_N < pc.valueDim) accO15 = accO15 * alphaMat;
+        float localSum = 0.0;
+        uint pRowOff = pBase + myRow * P_STRIDE + cStart;
+        if (myQValid && newMax > negInf) {
+            for (uint i = 0u; i < 16u; ++i) {
+                float pVal = (vals[i] == negInf) ? 0.0 : exp2(vals[i] - newMax);
+                sP[pRowOff + i] = float16_t(pVal);
+                localSum += pVal;
+            }
+        } else {
+            for (uint i = 0u; i < 16u; ++i) {
+                sP[pRowOff + i] = float16_t(0.0);
+            }
+        }
+        float tileSum = localSum + subgroupShuffleXor(localSum, 1u);
+        rowMax = newMax;
+        rowSum = rowSum * rowAlpha + tileSum;
+
+        // 5. Rescale O accumulators only if any row in the subgroup needs alpha != 1.0.
+        if (!subgroupAll(rowAlpha == 1.0)) {
+            uint halfN = COOP_N >> 1u;
+            uint aOff = wBase + myRow * COOP_N + myHalf * halfN;
+            for (uint c = 0u; c < halfN; ++c) {
+                sWork[aOff + c] = rowAlpha;
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+            coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> alphaMat;
+            coopMatLoad(alphaMat, sWork, wBase, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+
+            if (0u * COOP_N < pc.valueDim) accO0 = accO0 * alphaMat;
+            if (1u * COOP_N < pc.valueDim) accO1 = accO1 * alphaMat;
+            if (2u * COOP_N < uint(MAX_D)) {
+                if (2u * COOP_N < pc.valueDim) accO2 = accO2 * alphaMat;
+                if (3u * COOP_N < pc.valueDim) accO3 = accO3 * alphaMat;
+            }
+#if MAX_D > 32
+            if (4u * COOP_N < uint(MAX_D)) {
+                if (4u * COOP_N < pc.valueDim) accO4 = accO4 * alphaMat;
+                if (5u * COOP_N < pc.valueDim) accO5 = accO5 * alphaMat;
+                if (6u * COOP_N < pc.valueDim) accO6 = accO6 * alphaMat;
+                if (7u * COOP_N < pc.valueDim) accO7 = accO7 * alphaMat;
+            }
+#endif
+#if MAX_D > 64
+            if (8u * COOP_N < 128u) {
+                if (8u  * COOP_N < pc.valueDim) accO8  = accO8  * alphaMat;
+                if (9u  * COOP_N < pc.valueDim) accO9  = accO9  * alphaMat;
+                if (10u * COOP_N < pc.valueDim) accO10 = accO10 * alphaMat;
+                if (11u * COOP_N < pc.valueDim) accO11 = accO11 * alphaMat;
+                if (12u * COOP_N < pc.valueDim) accO12 = accO12 * alphaMat;
+                if (13u * COOP_N < pc.valueDim) accO13 = accO13 * alphaMat;
+                if (14u * COOP_N < pc.valueDim) accO14 = accO14 * alphaMat;
+                if (15u * COOP_N < pc.valueDim) accO15 = accO15 * alphaMat;
+            }
+#endif
         }
 
-        // Wait for both warps to finish reading K from sKV before loading V into sKV.
+        // Wait for all warps to finish reading K from sKV before loading V into sKV.
         controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
         // 6. Load V[BC, vLimit] into sKV with zero-padding.
-        for (uint r = rBase; r < BC; r += 2u) {
+        for (uint r = rBase; r < BC; r += NUM_WARPS) {
             for (uint c = cLane; c < vLimit; c += 32u) {
                 sKV[r * D_STRIDE + c] = (r < tileK && c < pc.valueDim)
                     ? vData[vHeadBase + (kBase + r) * pc.valueDim + c]
@@ -318,12 +363,19 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, COOP_K, COOP_N, gl_MatrixUseB> matV;
             if (0u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 0u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO0 = coopMatMulAdd(matP, matV, accO0); }
             if (1u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 1u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO1 = coopMatMulAdd(matP, matV, accO1); }
-            if (2u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 2u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO2 = coopMatMulAdd(matP, matV, accO2); }
-            if (3u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 3u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO3 = coopMatMulAdd(matP, matV, accO3); }
-            if (4u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 4u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO4 = coopMatMulAdd(matP, matV, accO4); }
-            if (5u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 5u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO5 = coopMatMulAdd(matP, matV, accO5); }
-            if (6u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 6u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO6 = coopMatMulAdd(matP, matV, accO6); }
-            if (7u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 7u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO7 = coopMatMulAdd(matP, matV, accO7); }
+            if (2u * COOP_N < uint(MAX_D)) {
+                if (2u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 2u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO2 = coopMatMulAdd(matP, matV, accO2); }
+                if (3u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 3u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO3 = coopMatMulAdd(matP, matV, accO3); }
+            }
+#if MAX_D > 32
+            if (4u * COOP_N < uint(MAX_D)) {
+                if (4u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 4u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO4 = coopMatMulAdd(matP, matV, accO4); }
+                if (5u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 5u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO5 = coopMatMulAdd(matP, matV, accO5); }
+                if (6u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 6u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO6 = coopMatMulAdd(matP, matV, accO6); }
+                if (7u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 7u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO7 = coopMatMulAdd(matP, matV, accO7); }
+            }
+#endif
+#if MAX_D > 64
             if (8u * COOP_N < 128u) {
                 if (8u  * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 8u  * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO8  = coopMatMulAdd(matP, matV, accO8);  }
                 if (9u  * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 9u  * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO9  = coopMatMulAdd(matP, matV, accO9);  }
@@ -334,17 +386,19 @@ void main() {
                 if (14u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 14u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO14 = coopMatMulAdd(matP, matV, accO14); }
                 if (15u * COOP_N < pc.valueDim) { coopMatLoad(matV, sKV, kSub * D_STRIDE + 15u * COOP_N, D_STRIDE, gl_CooperativeMatrixLayoutRowMajor); accO15 = coopMatMulAdd(matP, matV, accO15); }
             }
+#endif
         }
 
-        // Wait for both warps to finish reading V from sKV before next kBase loads K.
+        // Wait for all warps to finish reading V from sKV before next kBase loads K.
         controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     }
 
     // 8. Final normalization O /= rowSum and store FP16 output.
-    if (laneId < 16u) {
+    {
         float invSum = (myQValid && rowSum > 0.0) ? (1.0 / rowSum) : 0.0;
-        uint invOff = wBase + laneId * COOP_N;
-        for (uint c = 0u; c < COOP_N; ++c) {
+        uint halfN = COOP_N >> 1u;
+        uint invOff = wBase + myRow * COOP_N + myHalf * halfN;
+        for (uint c = 0u; c < halfN; ++c) {
             sWork[invOff + c] = invSum;
         }
     }
@@ -357,12 +411,19 @@ void main() {
     uint qRowBase = qTileBase + warpRow;
     if (0u * COOP_N < pc.valueDim) { accO0 = accO0 * invSumMat; storeOTile(accO0, wBase, laneId, outHeadBase, qRowBase, 0u * COOP_N); }
     if (1u * COOP_N < pc.valueDim) { accO1 = accO1 * invSumMat; storeOTile(accO1, wBase, laneId, outHeadBase, qRowBase, 1u * COOP_N); }
-    if (2u * COOP_N < pc.valueDim) { accO2 = accO2 * invSumMat; storeOTile(accO2, wBase, laneId, outHeadBase, qRowBase, 2u * COOP_N); }
-    if (3u * COOP_N < pc.valueDim) { accO3 = accO3 * invSumMat; storeOTile(accO3, wBase, laneId, outHeadBase, qRowBase, 3u * COOP_N); }
-    if (4u * COOP_N < pc.valueDim) { accO4 = accO4 * invSumMat; storeOTile(accO4, wBase, laneId, outHeadBase, qRowBase, 4u * COOP_N); }
-    if (5u * COOP_N < pc.valueDim) { accO5 = accO5 * invSumMat; storeOTile(accO5, wBase, laneId, outHeadBase, qRowBase, 5u * COOP_N); }
-    if (6u * COOP_N < pc.valueDim) { accO6 = accO6 * invSumMat; storeOTile(accO6, wBase, laneId, outHeadBase, qRowBase, 6u * COOP_N); }
-    if (7u * COOP_N < pc.valueDim) { accO7 = accO7 * invSumMat; storeOTile(accO7, wBase, laneId, outHeadBase, qRowBase, 7u * COOP_N); }
+    if (2u * COOP_N < uint(MAX_D)) {
+        if (2u * COOP_N < pc.valueDim) { accO2 = accO2 * invSumMat; storeOTile(accO2, wBase, laneId, outHeadBase, qRowBase, 2u * COOP_N); }
+        if (3u * COOP_N < pc.valueDim) { accO3 = accO3 * invSumMat; storeOTile(accO3, wBase, laneId, outHeadBase, qRowBase, 3u * COOP_N); }
+    }
+#if MAX_D > 32
+    if (4u * COOP_N < uint(MAX_D)) {
+        if (4u * COOP_N < pc.valueDim) { accO4 = accO4 * invSumMat; storeOTile(accO4, wBase, laneId, outHeadBase, qRowBase, 4u * COOP_N); }
+        if (5u * COOP_N < pc.valueDim) { accO5 = accO5 * invSumMat; storeOTile(accO5, wBase, laneId, outHeadBase, qRowBase, 5u * COOP_N); }
+        if (6u * COOP_N < pc.valueDim) { accO6 = accO6 * invSumMat; storeOTile(accO6, wBase, laneId, outHeadBase, qRowBase, 6u * COOP_N); }
+        if (7u * COOP_N < pc.valueDim) { accO7 = accO7 * invSumMat; storeOTile(accO7, wBase, laneId, outHeadBase, qRowBase, 7u * COOP_N); }
+    }
+#endif
+#if MAX_D > 64
     if (8u * COOP_N < 128u) {
         if (8u  * COOP_N < pc.valueDim) { accO8  = accO8  * invSumMat; storeOTile(accO8,  wBase, laneId, outHeadBase, qRowBase, 8u  * COOP_N); }
         if (9u  * COOP_N < pc.valueDim) { accO9  = accO9  * invSumMat; storeOTile(accO9,  wBase, laneId, outHeadBase, qRowBase, 9u  * COOP_N); }
@@ -373,4 +434,5 @@ void main() {
         if (14u * COOP_N < pc.valueDim) { accO14 = accO14 * invSumMat; storeOTile(accO14, wBase, laneId, outHeadBase, qRowBase, 14u * COOP_N); }
         if (15u * COOP_N < pc.valueDim) { accO15 = accO15 * invSumMat; storeOTile(accO15, wBase, laneId, outHeadBase, qRowBase, 15u * COOP_N); }
     }
+#endif
 }

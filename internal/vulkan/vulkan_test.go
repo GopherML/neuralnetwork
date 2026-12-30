@@ -491,3 +491,104 @@ func BenchmarkScope100Ops(b *testing.B) {
 		}
 	}
 }
+
+func TestGatherRowsInlineZeroStagingTransfer(t *testing.T) {
+	rt, err := Open(WithForceStaging(true))
+	if errors.Is(err, ErrBackendUnavailable) {
+		t.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("Open(WithForceStaging(true)) failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	const (
+		numRows = 8
+		cols    = 16
+	)
+	srcData := make([]float32, numRows*cols)
+	for r := 0; r < numRows; r++ {
+		for c := 0; c < cols; c++ {
+			srcData[r*cols+c] = float32(r*100 + c)
+		}
+	}
+	srcBuf, err := rt.NewBuffer(uint64(len(srcData)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcBuf.Release()
+	if err := srcBuf.Upload(srcData); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Contiguous rows -> inline vkCmdCopyBuffer region copy.
+	contigRows := []int64{2, 3, 4}
+	contigDst, err := rt.NewBuffer(uint64(len(contigRows) * cols))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer contigDst.Release()
+
+	// 2. Non-contiguous rows -> inline vkCmdUpdateBuffer + GatherRows dispatch.
+	gatherRows := []int64{7, 1, 5, 0}
+	gatherDst, err := rt.NewBuffer(uint64(len(gatherRows) * cols))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gatherDst.Release()
+
+	sc, err := rt.NewScope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.EncodeGatherRows(srcBuf, contigDst, cols, contigRows, DTypeFloat32, DTypeFloat32); err != nil {
+		_ = sc.Release()
+		t.Fatalf("EncodeGatherRows(contiguous): %v", err)
+	}
+	if err := sc.EncodeGatherRows(srcBuf, gatherDst, cols, gatherRows, DTypeFloat32, DTypeFloat32); err != nil {
+		_ = sc.Release()
+		t.Fatalf("EncodeGatherRows(non-contiguous): %v", err)
+	}
+	if err := sc.Commit(); err != nil {
+		_ = sc.Release()
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := sc.Wait(); err != nil {
+		_ = sc.Release()
+		t.Fatalf("Wait: %v", err)
+	}
+	if err := sc.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	snap := rt.ResourceSnapshot()
+	if snap.StagingUploads != 1 {
+		t.Fatalf("StagingUploads = %d, want 1 (only initial src.Upload; EncodeGatherRows must not trigger staging uploads)", snap.StagingUploads)
+	}
+
+	gotContig := make([]float32, len(contigRows)*cols)
+	if err := contigDst.Download(gotContig); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range contigRows {
+		for c := 0; c < cols; c++ {
+			want := float32(int(r)*100 + c)
+			if got := gotContig[i*cols+c]; got != want {
+				t.Fatalf("contiguous[%d,%d] = %v, want %v", i, c, got, want)
+			}
+		}
+	}
+
+	gotGather := make([]float32, len(gatherRows)*cols)
+	if err := gatherDst.Download(gotGather); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range gatherRows {
+		for c := 0; c < cols; c++ {
+			want := float32(int(r)*100 + c)
+			if got := gotGather[i*cols+c]; got != want {
+				t.Fatalf("gather[%d,%d] = %v, want %v", i, c, got, want)
+			}
+		}
+	}
+}
