@@ -57,10 +57,12 @@ struct nn_vk_context {
     PFN_vkDestroyPipeline vkDestroyPipeline;
     PFN_vkCreateDescriptorPool vkCreateDescriptorPool;
     PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool;
+    PFN_vkResetDescriptorPool vkResetDescriptorPool;
     PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets;
     PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets;
     PFN_vkCreateCommandPool vkCreateCommandPool;
     PFN_vkDestroyCommandPool vkDestroyCommandPool;
+    PFN_vkResetCommandPool vkResetCommandPool;
     PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;
     PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
     PFN_vkEndCommandBuffer vkEndCommandBuffer;
@@ -90,14 +92,21 @@ struct nn_vk_context {
     VkDescriptorSetLayout setLayouts[NN_VK_MAX_BINDINGS];
     VkPipelineLayout pipelineLayouts[NN_VK_MAX_BINDINGS];
 
-    /* Staging ring resources (caller holds Go mutex around staging ops & queue submits). */
-    VkCommandPool transferPool;
-    VkCommandBuffer transferCmd;
-    VkFence transferFence;
-    VkBuffer stagingBuffer;
-    VkDeviceMemory stagingMemory;
-    void* stagingMapped;
-    uint64_t stagingSize;
+    /* Bounded concurrent pool of independent PCIe transfer slots.
+     * Each slot has its own VkCommandPool, VkCommandBuffer, VkFence, and
+     * lazily-allocated 16 MiB pinned HOST_VISIBLE|HOST_COHERENT staging buffer.
+     * Go leases a slot exclusively via a buffered channel so memcpy, command
+     * recording, and vkWaitForFences run concurrently OUTSIDE queueMu, while
+     * queueMu guards ONLY the microsecond vkQueueSubmit call. */
+    struct {
+        VkCommandPool   cmdPool;
+        VkCommandBuffer cmdBuf;
+        VkFence         fence;
+        VkBuffer        stagingBuffer;
+        VkDeviceMemory  stagingMemory;
+        void*           stagingMapped;
+        uint64_t        stagingSize;
+    } transferSlots[NN_VK_TRANSFER_SLOTS];
 };
 
 struct nn_vk_scope {
@@ -726,10 +735,12 @@ int nn_vk_open(
     LOAD_DEV_FN(ctx, vkDestroyPipeline);
     LOAD_DEV_FN(ctx, vkCreateDescriptorPool);
     LOAD_DEV_FN(ctx, vkDestroyDescriptorPool);
+    LOAD_DEV_FN(ctx, vkResetDescriptorPool);
     LOAD_DEV_FN(ctx, vkAllocateDescriptorSets);
     LOAD_DEV_FN(ctx, vkUpdateDescriptorSets);
     LOAD_DEV_FN(ctx, vkCreateCommandPool);
     LOAD_DEV_FN(ctx, vkDestroyCommandPool);
+    LOAD_DEV_FN(ctx, vkResetCommandPool);
     LOAD_DEV_FN(ctx, vkAllocateCommandBuffers);
     LOAD_DEV_FN(ctx, vkBeginCommandBuffer);
     LOAD_DEV_FN(ctx, vkEndCommandBuffer);
@@ -788,37 +799,39 @@ int nn_vk_open(
         }
     }
 
-    /* Create dedicated transfer command pool, command buffer, and fence for staging ring. */
-    VkCommandPoolCreateInfo tPoolInfo;
-    memset(&tPoolInfo, 0, sizeof(tPoolInfo));
-    tPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    tPoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-    tPoolInfo.queueFamilyIndex = chosenFamily;
-    res = ctx->vkCreateCommandPool(ctx->device, &tPoolInfo, NULL, &ctx->transferPool);
-    if (res != VK_SUCCESS) {
-        set_err(errBuf, errBufCap, "vkCreateCommandPool(transfer) failed (VkResult=%d)", (int)res);
-        goto fail;
-    }
+    /* Create independent command pool, command buffer, and fence for each transfer slot. */
+    for (uint32_t s = 0; s < NN_VK_TRANSFER_SLOTS; s++) {
+        VkCommandPoolCreateInfo tPoolInfo;
+        memset(&tPoolInfo, 0, sizeof(tPoolInfo));
+        tPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        tPoolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        tPoolInfo.queueFamilyIndex = chosenFamily;
+        res = ctx->vkCreateCommandPool(ctx->device, &tPoolInfo, NULL, &ctx->transferSlots[s].cmdPool);
+        if (res != VK_SUCCESS) {
+            set_err(errBuf, errBufCap, "vkCreateCommandPool(transfer slot %u) failed (VkResult=%d)", s, (int)res);
+            goto fail;
+        }
 
-    VkCommandBufferAllocateInfo tAllocInfo;
-    memset(&tAllocInfo, 0, sizeof(tAllocInfo));
-    tAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    tAllocInfo.commandPool = ctx->transferPool;
-    tAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    tAllocInfo.commandBufferCount = 1;
-    res = ctx->vkAllocateCommandBuffers(ctx->device, &tAllocInfo, &ctx->transferCmd);
-    if (res != VK_SUCCESS) {
-        set_err(errBuf, errBufCap, "vkAllocateCommandBuffers(transfer) failed (VkResult=%d)", (int)res);
-        goto fail;
-    }
+        VkCommandBufferAllocateInfo tAllocInfo;
+        memset(&tAllocInfo, 0, sizeof(tAllocInfo));
+        tAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        tAllocInfo.commandPool = ctx->transferSlots[s].cmdPool;
+        tAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        tAllocInfo.commandBufferCount = 1;
+        res = ctx->vkAllocateCommandBuffers(ctx->device, &tAllocInfo, &ctx->transferSlots[s].cmdBuf);
+        if (res != VK_SUCCESS) {
+            set_err(errBuf, errBufCap, "vkAllocateCommandBuffers(transfer slot %u) failed (VkResult=%d)", s, (int)res);
+            goto fail;
+        }
 
-    VkFenceCreateInfo tFenceInfo;
-    memset(&tFenceInfo, 0, sizeof(tFenceInfo));
-    tFenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    res = ctx->vkCreateFence(ctx->device, &tFenceInfo, NULL, &ctx->transferFence);
-    if (res != VK_SUCCESS) {
-        set_err(errBuf, errBufCap, "vkCreateFence(transfer) failed (VkResult=%d)", (int)res);
-        goto fail;
+        VkFenceCreateInfo tFenceInfo;
+        memset(&tFenceInfo, 0, sizeof(tFenceInfo));
+        tFenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        res = ctx->vkCreateFence(ctx->device, &tFenceInfo, NULL, &ctx->transferSlots[s].fence);
+        if (res != VK_SUCCESS) {
+            set_err(errBuf, errBufCap, "vkCreateFence(transfer slot %u) failed (VkResult=%d)", s, (int)res);
+            goto fail;
+        }
     }
 
     /* Populate DeviceInfo output. */
@@ -859,21 +872,23 @@ void nn_vk_close(nn_vk_context* ctx) {
         ctx->vkDeviceWaitIdle(ctx->device);
     }
     if (ctx->device != NULL) {
-        if (ctx->stagingMapped != NULL && ctx->vkUnmapMemory != NULL) {
-            ctx->vkUnmapMemory(ctx->device, ctx->stagingMemory);
-            ctx->stagingMapped = NULL;
-        }
-        if (ctx->stagingBuffer != VK_NULL_HANDLE && ctx->vkDestroyBuffer != NULL) {
-            ctx->vkDestroyBuffer(ctx->device, ctx->stagingBuffer, NULL);
-        }
-        if (ctx->stagingMemory != VK_NULL_HANDLE && ctx->vkFreeMemory != NULL) {
-            ctx->vkFreeMemory(ctx->device, ctx->stagingMemory, NULL);
-        }
-        if (ctx->transferFence != VK_NULL_HANDLE && ctx->vkDestroyFence != NULL) {
-            ctx->vkDestroyFence(ctx->device, ctx->transferFence, NULL);
-        }
-        if (ctx->transferPool != VK_NULL_HANDLE && ctx->vkDestroyCommandPool != NULL) {
-            ctx->vkDestroyCommandPool(ctx->device, ctx->transferPool, NULL);
+        for (uint32_t s = 0; s < NN_VK_TRANSFER_SLOTS; s++) {
+            if (ctx->transferSlots[s].stagingMapped != NULL && ctx->vkUnmapMemory != NULL) {
+                ctx->vkUnmapMemory(ctx->device, ctx->transferSlots[s].stagingMemory);
+                ctx->transferSlots[s].stagingMapped = NULL;
+            }
+            if (ctx->transferSlots[s].stagingBuffer != VK_NULL_HANDLE && ctx->vkDestroyBuffer != NULL) {
+                ctx->vkDestroyBuffer(ctx->device, ctx->transferSlots[s].stagingBuffer, NULL);
+            }
+            if (ctx->transferSlots[s].stagingMemory != VK_NULL_HANDLE && ctx->vkFreeMemory != NULL) {
+                ctx->vkFreeMemory(ctx->device, ctx->transferSlots[s].stagingMemory, NULL);
+            }
+            if (ctx->transferSlots[s].fence != VK_NULL_HANDLE && ctx->vkDestroyFence != NULL) {
+                ctx->vkDestroyFence(ctx->device, ctx->transferSlots[s].fence, NULL);
+            }
+            if (ctx->transferSlots[s].cmdPool != VK_NULL_HANDLE && ctx->vkDestroyCommandPool != NULL) {
+                ctx->vkDestroyCommandPool(ctx->device, ctx->transferSlots[s].cmdPool, NULL);
+            }
         }
         for (uint32_t i = 0; i < NN_VK_MAX_BINDINGS; i++) {
             if (ctx->pipelineLayouts[i] != VK_NULL_HANDLE && ctx->vkDestroyPipelineLayout != NULL) {
@@ -1129,8 +1144,12 @@ void nn_vk_free_slab(
     }
 }
 
-static int ensure_staging_buffer(nn_vk_context* ctx, char* errBuf, size_t errBufCap) {
-    if (ctx->stagingBuffer != VK_NULL_HANDLE) {
+static int ensure_slot_staging_buffer(nn_vk_context* ctx, uint32_t slotIdx, char* errBuf, size_t errBufCap) {
+    if (slotIdx >= NN_VK_TRANSFER_SLOTS) {
+        set_err(errBuf, errBufCap, "invalid transfer slot index %u", slotIdx);
+        return -1;
+    }
+    if (ctx->transferSlots[slotIdx].stagingBuffer != VK_NULL_HANDLE) {
         return 0;
     }
     uint64_t size = NN_VK_STAGING_BYTES;
@@ -1145,7 +1164,7 @@ static int ensure_staging_buffer(nn_vk_context* ctx, char* errBuf, size_t errBuf
     VkBuffer buffer = VK_NULL_HANDLE;
     VkResult res = ctx->vkCreateBuffer(ctx->device, &bufInfo, NULL, &buffer);
     if (res != VK_SUCCESS) {
-        set_err(errBuf, errBufCap, "vkCreateBuffer(staging) failed (VkResult=%d)", (int)res);
+        set_err(errBuf, errBufCap, "vkCreateBuffer(staging slot %u) failed (VkResult=%d)", slotIdx, (int)res);
         return -1;
     }
 
@@ -1175,7 +1194,7 @@ static int ensure_staging_buffer(nn_vk_context* ctx, char* errBuf, size_t errBuf
     res = ctx->vkAllocateMemory(ctx->device, &allocInfo, NULL, &memory);
     if (res != VK_SUCCESS) {
         ctx->vkDestroyBuffer(ctx->device, buffer, NULL);
-        set_err(errBuf, errBufCap, "vkAllocateMemory(staging) failed (VkResult=%d)", (int)res);
+        set_err(errBuf, errBufCap, "vkAllocateMemory(staging slot %u) failed (VkResult=%d)", slotIdx, (int)res);
         return -1;
     }
 
@@ -1183,7 +1202,7 @@ static int ensure_staging_buffer(nn_vk_context* ctx, char* errBuf, size_t errBuf
     if (res != VK_SUCCESS) {
         ctx->vkFreeMemory(ctx->device, memory, NULL);
         ctx->vkDestroyBuffer(ctx->device, buffer, NULL);
-        set_err(errBuf, errBufCap, "vkBindBufferMemory(staging) failed (VkResult=%d)", (int)res);
+        set_err(errBuf, errBufCap, "vkBindBufferMemory(staging slot %u) failed (VkResult=%d)", slotIdx, (int)res);
         return -1;
     }
 
@@ -1192,218 +1211,250 @@ static int ensure_staging_buffer(nn_vk_context* ctx, char* errBuf, size_t errBuf
     if (res != VK_SUCCESS) {
         ctx->vkFreeMemory(ctx->device, memory, NULL);
         ctx->vkDestroyBuffer(ctx->device, buffer, NULL);
-        set_err(errBuf, errBufCap, "vkMapMemory(staging) failed (VkResult=%d)", (int)res);
+        set_err(errBuf, errBufCap, "vkMapMemory(staging slot %u) failed (VkResult=%d)", slotIdx, (int)res);
         return -1;
     }
 
-    ctx->stagingBuffer = buffer;
-    ctx->stagingMemory = memory;
-    ctx->stagingMapped = mapped;
-    ctx->stagingSize = size;
+    ctx->transferSlots[slotIdx].stagingBuffer = buffer;
+    ctx->transferSlots[slotIdx].stagingMemory = memory;
+    ctx->transferSlots[slotIdx].stagingMapped = mapped;
+    ctx->transferSlots[slotIdx].stagingSize = size;
     return 0;
 }
 
-int nn_vk_staging_upload(
+int nn_vk_transfer_upload_record(
     nn_vk_context* ctx,
+    uint32_t slotIdx,
     uint64_t dstBuffer,
     uint64_t dstOffset,
     const void* srcData,
     uint64_t size,
+    uint64_t* outChunk,
     char* errBuf,
     size_t errBufCap
 ) {
+    *outChunk = 0;
     if (size == 0) {
         return 0;
     }
-    if (ensure_staging_buffer(ctx, errBuf, errBufCap) != 0) {
+    if (ensure_slot_staging_buffer(ctx, slotIdx, errBuf, errBufCap) != 0) {
         return -1;
     }
 
-    const uint8_t* srcBytes = (const uint8_t*)srcData;
-    uint64_t copied = 0;
-    while (copied < size) {
-        uint64_t chunk = size - copied;
-        if (chunk > ctx->stagingSize) {
-            chunk = ctx->stagingSize;
-        }
-        memcpy(ctx->stagingMapped, srcBytes + copied, (size_t)chunk);
+    uint64_t chunk = size;
+    if (chunk > ctx->transferSlots[slotIdx].stagingSize) {
+        chunk = ctx->transferSlots[slotIdx].stagingSize;
+    }
+    memcpy(ctx->transferSlots[slotIdx].stagingMapped, srcData, (size_t)chunk);
 
-        VkResult res = ctx->vkResetFences(ctx->device, 1, &ctx->transferFence);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkResetFences(upload) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
-        res = ctx->vkResetCommandBuffer(ctx->transferCmd, 0);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkResetCommandBuffer(upload) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
+    VkResult res = ctx->vkResetFences(ctx->device, 1, &ctx->transferSlots[slotIdx].fence);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkResetFences(upload) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+    res = ctx->vkResetCommandBuffer(ctx->transferSlots[slotIdx].cmdBuf, 0);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkResetCommandBuffer(upload) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
 
-        VkCommandBufferBeginInfo beginInfo;
-        memset(&beginInfo, 0, sizeof(beginInfo));
-        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        res = ctx->vkBeginCommandBuffer(ctx->transferCmd, &beginInfo);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkBeginCommandBuffer(upload) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
+    VkCommandBufferBeginInfo beginInfo;
+    memset(&beginInfo, 0, sizeof(beginInfo));
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    res = ctx->vkBeginCommandBuffer(ctx->transferSlots[slotIdx].cmdBuf, &beginInfo);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkBeginCommandBuffer(upload) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
 
-        VkBufferCopy region;
-        region.srcOffset = 0;
-        region.dstOffset = dstOffset + copied;
-        region.size = chunk;
-        ctx->vkCmdCopyBuffer(ctx->transferCmd, ctx->stagingBuffer, (VkBuffer)dstBuffer, 1, &region);
+    VkBufferCopy region;
+    region.srcOffset = 0;
+    region.dstOffset = dstOffset;
+    region.size = chunk;
+    ctx->vkCmdCopyBuffer(
+        ctx->transferSlots[slotIdx].cmdBuf,
+        ctx->transferSlots[slotIdx].stagingBuffer,
+        (VkBuffer)dstBuffer,
+        1,
+        &region
+    );
 
-        VkMemoryBarrier barrier;
-        memset(&barrier, 0, sizeof(barrier));
-        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        ctx->vkCmdPipelineBarrier(
-            ctx->transferCmd,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            1, &barrier,
-            0, NULL,
-            0, NULL
-        );
+    VkMemoryBarrier barrier;
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    ctx->vkCmdPipelineBarrier(
+        ctx->transferSlots[slotIdx].cmdBuf,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0,
+        1, &barrier,
+        0, NULL,
+        0, NULL
+    );
 
-        res = ctx->vkEndCommandBuffer(ctx->transferCmd);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkEndCommandBuffer(upload) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
+    res = ctx->vkEndCommandBuffer(ctx->transferSlots[slotIdx].cmdBuf);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkEndCommandBuffer(upload) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
 
-        VkSubmitInfo submitInfo;
-        memset(&submitInfo, 0, sizeof(submitInfo));
-        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &ctx->transferCmd;
-        res = ctx->vkQueueSubmit(ctx->computeQueue, 1, &submitInfo, ctx->transferFence);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkQueueSubmit(upload) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
+    *outChunk = chunk;
+    return 0;
+}
 
-        res = ctx->vkWaitForFences(ctx->device, 1, &ctx->transferFence, VK_TRUE, ~0ULL);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkWaitForFences(upload) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
+int nn_vk_transfer_download_record(
+    nn_vk_context* ctx,
+    uint32_t slotIdx,
+    uint64_t srcBuffer,
+    uint64_t srcOffset,
+    uint64_t size,
+    uint64_t* outChunk,
+    char* errBuf,
+    size_t errBufCap
+) {
+    *outChunk = 0;
+    if (size == 0) {
+        return 0;
+    }
+    if (ensure_slot_staging_buffer(ctx, slotIdx, errBuf, errBufCap) != 0) {
+        return -1;
+    }
 
-        copied += chunk;
+    uint64_t chunk = size;
+    if (chunk > ctx->transferSlots[slotIdx].stagingSize) {
+        chunk = ctx->transferSlots[slotIdx].stagingSize;
+    }
+
+    VkResult res = ctx->vkResetFences(ctx->device, 1, &ctx->transferSlots[slotIdx].fence);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkResetFences(download) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+    res = ctx->vkResetCommandBuffer(ctx->transferSlots[slotIdx].cmdBuf, 0);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkResetCommandBuffer(download) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+
+    VkCommandBufferBeginInfo beginInfo;
+    memset(&beginInfo, 0, sizeof(beginInfo));
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    res = ctx->vkBeginCommandBuffer(ctx->transferSlots[slotIdx].cmdBuf, &beginInfo);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkBeginCommandBuffer(download) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+
+    VkMemoryBarrier preBarrier;
+    memset(&preBarrier, 0, sizeof(preBarrier));
+    preBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    preBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    preBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    ctx->vkCmdPipelineBarrier(
+        ctx->transferSlots[slotIdx].cmdBuf,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0,
+        1, &preBarrier,
+        0, NULL,
+        0, NULL
+    );
+
+    VkBufferCopy region;
+    region.srcOffset = srcOffset;
+    region.dstOffset = 0;
+    region.size = chunk;
+    ctx->vkCmdCopyBuffer(
+        ctx->transferSlots[slotIdx].cmdBuf,
+        (VkBuffer)srcBuffer,
+        ctx->transferSlots[slotIdx].stagingBuffer,
+        1,
+        &region
+    );
+
+    VkMemoryBarrier postBarrier;
+    memset(&postBarrier, 0, sizeof(postBarrier));
+    postBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    postBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    postBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    ctx->vkCmdPipelineBarrier(
+        ctx->transferSlots[slotIdx].cmdBuf,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT,
+        0,
+        1, &postBarrier,
+        0, NULL,
+        0, NULL
+    );
+
+    res = ctx->vkEndCommandBuffer(ctx->transferSlots[slotIdx].cmdBuf);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkEndCommandBuffer(download) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+
+    *outChunk = chunk;
+    return 0;
+}
+
+int nn_vk_transfer_submit(
+    nn_vk_context* ctx,
+    uint32_t slotIdx,
+    char* errBuf,
+    size_t errBufCap
+) {
+    if (slotIdx >= NN_VK_TRANSFER_SLOTS) {
+        set_err(errBuf, errBufCap, "invalid transfer slot index %u", slotIdx);
+        return -1;
+    }
+    VkSubmitInfo submitInfo;
+    memset(&submitInfo, 0, sizeof(submitInfo));
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &ctx->transferSlots[slotIdx].cmdBuf;
+    VkResult res = ctx->vkQueueSubmit(ctx->computeQueue, 1, &submitInfo, ctx->transferSlots[slotIdx].fence);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkQueueSubmit(transfer slot %u) failed (VkResult=%d)", slotIdx, (int)res);
+        return -1;
     }
     return 0;
 }
 
-int nn_vk_staging_download(
+int nn_vk_transfer_wait(
     nn_vk_context* ctx,
-    uint64_t srcBuffer,
-    uint64_t srcOffset,
-    void* dstData,
-    uint64_t size,
+    uint32_t slotIdx,
     char* errBuf,
     size_t errBufCap
 ) {
-    if (size == 0) {
-        return 0;
-    }
-    if (ensure_staging_buffer(ctx, errBuf, errBufCap) != 0) {
+    if (slotIdx >= NN_VK_TRANSFER_SLOTS) {
+        set_err(errBuf, errBufCap, "invalid transfer slot index %u", slotIdx);
         return -1;
     }
+    VkResult res = ctx->vkWaitForFences(ctx->device, 1, &ctx->transferSlots[slotIdx].fence, VK_TRUE, ~0ULL);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkWaitForFences(transfer slot %u) failed (VkResult=%d)", slotIdx, (int)res);
+        return -1;
+    }
+    return 0;
+}
 
-    uint8_t* dstBytes = (uint8_t*)dstData;
-    uint64_t copied = 0;
-    while (copied < size) {
-        uint64_t chunk = size - copied;
-        if (chunk > ctx->stagingSize) {
-            chunk = ctx->stagingSize;
-        }
-
-        VkResult res = ctx->vkResetFences(ctx->device, 1, &ctx->transferFence);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkResetFences(download) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
-        res = ctx->vkResetCommandBuffer(ctx->transferCmd, 0);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkResetCommandBuffer(download) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
-
-        VkCommandBufferBeginInfo beginInfo;
-        memset(&beginInfo, 0, sizeof(beginInfo));
-        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        res = ctx->vkBeginCommandBuffer(ctx->transferCmd, &beginInfo);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkBeginCommandBuffer(download) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
-
-        VkMemoryBarrier preBarrier;
-        memset(&preBarrier, 0, sizeof(preBarrier));
-        preBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        preBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        preBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        ctx->vkCmdPipelineBarrier(
-            ctx->transferCmd,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            1, &preBarrier,
-            0, NULL,
-            0, NULL
-        );
-
-        VkBufferCopy region;
-        region.srcOffset = srcOffset + copied;
-        region.dstOffset = 0;
-        region.size = chunk;
-        ctx->vkCmdCopyBuffer(ctx->transferCmd, (VkBuffer)srcBuffer, ctx->stagingBuffer, 1, &region);
-
-        VkMemoryBarrier postBarrier;
-        memset(&postBarrier, 0, sizeof(postBarrier));
-        postBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        postBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        postBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        ctx->vkCmdPipelineBarrier(
-            ctx->transferCmd,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_HOST_BIT,
-            0,
-            1, &postBarrier,
-            0, NULL,
-            0, NULL
-        );
-
-        res = ctx->vkEndCommandBuffer(ctx->transferCmd);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkEndCommandBuffer(download) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
-
-        VkSubmitInfo submitInfo;
-        memset(&submitInfo, 0, sizeof(submitInfo));
-        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &ctx->transferCmd;
-        res = ctx->vkQueueSubmit(ctx->computeQueue, 1, &submitInfo, ctx->transferFence);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkQueueSubmit(download) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
-
-        res = ctx->vkWaitForFences(ctx->device, 1, &ctx->transferFence, VK_TRUE, ~0ULL);
-        if (res != VK_SUCCESS) {
-            set_err(errBuf, errBufCap, "vkWaitForFences(download) failed (VkResult=%d)", (int)res);
-            return -1;
-        }
-
-        memcpy(dstBytes + copied, ctx->stagingMapped, (size_t)chunk);
-        copied += chunk;
+int nn_vk_transfer_download_wait_copy(
+    nn_vk_context* ctx,
+    uint32_t slotIdx,
+    void* dstData,
+    uint64_t chunk,
+    char* errBuf,
+    size_t errBufCap
+) {
+    if (nn_vk_transfer_wait(ctx, slotIdx, errBuf, errBufCap) != 0) {
+        return -1;
+    }
+    if (chunk > 0) {
+        memcpy(dstData, ctx->transferSlots[slotIdx].stagingMapped, (size_t)chunk);
     }
     return 0;
 }
@@ -1568,6 +1619,60 @@ int nn_vk_scope_create(
     return 0;
 }
 
+int nn_vk_scope_reset(
+    nn_vk_context* ctx,
+    nn_vk_scope* scope,
+    char* errBuf,
+    size_t errBufCap
+) {
+    if (ctx == NULL || scope == NULL) {
+        set_err(errBuf, errBufCap, "null context or scope");
+        return -1;
+    }
+    VkResult res = ctx->vkResetFences(ctx->device, 1, &scope->fence);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkResetFences(scope) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+    res = ctx->vkResetCommandPool(ctx->device, scope->cmdPool, 0);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkResetCommandPool(scope) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+    /* Keep the primary descriptor pool and reset it; destroy any overflow pools. */
+    if (scope->descPoolCount > 1) {
+        for (size_t i = 1; i < scope->descPoolCount; i++) {
+            if (scope->descPools[i] != VK_NULL_HANDLE) {
+                ctx->vkDestroyDescriptorPool(ctx->device, scope->descPools[i], NULL);
+                scope->descPools[i] = VK_NULL_HANDLE;
+            }
+        }
+        scope->descPoolCount = 1;
+    }
+    if (scope->descPoolCount == 1 && scope->descPools[0] != VK_NULL_HANDLE) {
+        res = ctx->vkResetDescriptorPool(ctx->device, scope->descPools[0], 0);
+        if (res != VK_SUCCESS) {
+            set_err(errBuf, errBufCap, "vkResetDescriptorPool(scope) failed (VkResult=%d)", (int)res);
+            return -1;
+        }
+    }
+
+    scope->hasOps = 0;
+    scope->lastOpKind = 0;
+    scope->boundPipeline = 0;
+
+    VkCommandBufferBeginInfo beginInfo;
+    memset(&beginInfo, 0, sizeof(beginInfo));
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    res = ctx->vkBeginCommandBuffer(scope->cmdBuf, &beginInfo);
+    if (res != VK_SUCCESS) {
+        set_err(errBuf, errBufCap, "vkBeginCommandBuffer(scope reset) failed (VkResult=%d)", (int)res);
+        return -1;
+    }
+    return 0;
+}
+
 int nn_vk_scope_copy(
     nn_vk_context* ctx,
     nn_vk_scope* scope,
@@ -1677,7 +1782,7 @@ int nn_vk_scope_dispatch(
     return 0;
 }
 
-int nn_vk_scope_commit(
+int nn_vk_scope_end(
     nn_vk_context* ctx,
     nn_vk_scope* scope,
     char* errBuf,
@@ -1705,14 +1810,22 @@ int nn_vk_scope_commit(
         set_err(errBuf, errBufCap, "vkEndCommandBuffer(scope) failed (VkResult=%d)", (int)res);
         return -1;
     }
+    return 0;
+}
 
+int nn_vk_scope_submit(
+    nn_vk_context* ctx,
+    nn_vk_scope* scope,
+    char* errBuf,
+    size_t errBufCap
+) {
     VkSubmitInfo submitInfo;
     memset(&submitInfo, 0, sizeof(submitInfo));
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &scope->cmdBuf;
 
-    res = ctx->vkQueueSubmit(ctx->computeQueue, 1, &submitInfo, scope->fence);
+    VkResult res = ctx->vkQueueSubmit(ctx->computeQueue, 1, &submitInfo, scope->fence);
     if (res != VK_SUCCESS) {
         set_err(errBuf, errBufCap, "vkQueueSubmit(scope) failed (VkResult=%d)", (int)res);
         return -1;

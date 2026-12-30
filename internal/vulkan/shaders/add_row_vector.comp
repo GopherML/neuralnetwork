@@ -29,19 +29,30 @@ layout(std430, push_constant) uniform Push {
 
 void main() {
     uint col = gl_GlobalInvocationID.x;
-    uint row = gl_GlobalInvocationID.y;
-    if (col >= pc.colsVec || row >= pc.rows) {
+    uint row0 = gl_GlobalInvocationID.y * 4u;
+    if (col >= pc.colsVec || row0 >= pc.rows) {
         return;
     }
-    uint idx = row * pc.colsVec + col;
+    uint baseIdx = row0 * pc.colsVec + col;
+    uint step = pc.colsVec;
+    uint maxR = min(4u, pc.rows - row0);
 #ifdef USE_F16
-    uvec2 pv = values[idx];
     uvec2 pr = rowVec[col];
-    vec2 lo = unpackHalf2x16(pv.x) + unpackHalf2x16(pr.x);
-    vec2 hi = unpackHalf2x16(pv.y) + unpackHalf2x16(pr.y);
-    values[idx] = uvec2(packHalf2x16(lo), packHalf2x16(hi));
+    vec2 rLo = unpackHalf2x16(pr.x);
+    vec2 rHi = unpackHalf2x16(pr.y);
+    for (uint r = 0u; r < maxR; ++r) {
+        uint idx = baseIdx + r * step;
+        uvec2 pv = values[idx];
+        vec2 lo = unpackHalf2x16(pv.x) + rLo;
+        vec2 hi = unpackHalf2x16(pv.y) + rHi;
+        values[idx] = uvec2(packHalf2x16(lo), packHalf2x16(hi));
+    }
 #else
-    values[idx] = values[idx] + rowVec[col];
+    vec4 rv = rowVec[col];
+    for (uint r = 0u; r < maxR; ++r) {
+        uint idx = baseIdx + r * step;
+        values[idx] = values[idx] + rv;
+    }
 #endif
 }
 #else

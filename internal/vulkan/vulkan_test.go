@@ -4,9 +4,11 @@ package vulkan
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 )
 
@@ -251,5 +253,241 @@ func TestStagingRingCopyPath(t *testing.T) {
 	}
 	if maxAbs >= 1e-4 {
 		t.Fatalf("staging matmul max_abs=%g >= 1e-4", maxAbs)
+	}
+}
+
+// TestVulkanConcurrentStagingPoolNonUMA stress-tests the discrete-GPU non-UMA
+// multi-slot PCIe staging pool and unlocked vkWaitForFences path under high
+// concurrency (8 goroutines simultaneously uploading, recording/submitting
+// compute scopes, and downloading). Designed to run cleanly under -race on
+// both UMA (Apple Silicon MoltenVK via WithForceStaging(true)) and discrete GPUs.
+func TestVulkanConcurrentStagingPoolNonUMA(t *testing.T) {
+	rt, err := Open(WithForceStaging(true))
+	if errors.Is(err, ErrBackendUnavailable) {
+		t.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("Open(WithForceStaging(true)) failed: %v", err)
+	}
+	defer func() {
+		if closeErr := rt.Close(); closeErr != nil {
+			t.Fatalf("Close() failed: %v", closeErr)
+		}
+	}()
+
+	const (
+		workers   = 8
+		iters     = 6
+		m, k, n   = uint32(32), uint32(32), uint32(32)
+		elemCount = uint64(m * n)
+	)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+
+			aBuf, err := rt.NewBuffer(uint64(m * k))
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d NewBuffer A: %w", workerID, err)
+				return
+			}
+			defer aBuf.Release()
+
+			bBuf, err := rt.NewBuffer(uint64(k * n))
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d NewBuffer B: %w", workerID, err)
+				return
+			}
+			defer bBuf.Release()
+
+			cBuf, err := rt.NewBuffer(elemCount)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d NewBuffer C: %w", workerID, err)
+				return
+			}
+			defer cBuf.Release()
+
+			dBuf, err := rt.NewBuffer(elemCount)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d NewBuffer D: %w", workerID, err)
+				return
+			}
+			defer dBuf.Release()
+
+			if !aBuf.UsesStaging() || !bBuf.UsesStaging() || !cBuf.UsesStaging() {
+				errCh <- fmt.Errorf("worker %d expected UsesStaging() == true", workerID)
+				return
+			}
+
+			aHost := make([]float32, m*k)
+			bHost := make([]float32, k*n)
+			got := make([]float32, elemCount)
+
+			for it := 0; it < iters; it++ {
+				valA := float32(workerID+1) * 0.25
+				valB := float32(it+1) * 0.5
+				for i := range aHost {
+					aHost[i] = valA
+				}
+				for i := range bHost {
+					bHost[i] = valB
+				}
+
+				if err := aBuf.Upload(aHost); err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d upload A: %w", workerID, it, err)
+					return
+				}
+				if err := bBuf.Upload(bHost); err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d upload B: %w", workerID, it, err)
+					return
+				}
+
+				sc, err := rt.NewScope()
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d NewScope: %w", workerID, it, err)
+					return
+				}
+				if err := sc.EncodeMatMul(aBuf, bBuf, cBuf, m, n, k, false); err != nil {
+					_ = sc.Release()
+					errCh <- fmt.Errorf("worker %d iter %d EncodeMatMul: %w", workerID, it, err)
+					return
+				}
+				if err := sc.EncodeElementwise(cBuf, cBuf, dBuf, OpAdd); err != nil {
+					_ = sc.Release()
+					errCh <- fmt.Errorf("worker %d iter %d EncodeElementwise: %w", workerID, it, err)
+					return
+				}
+				if err := sc.Commit(); err != nil {
+					_ = sc.Release()
+					errCh <- fmt.Errorf("worker %d iter %d Commit: %w", workerID, it, err)
+					return
+				}
+				if err := sc.Wait(); err != nil {
+					_ = sc.Release()
+					errCh <- fmt.Errorf("worker %d iter %d Wait: %w", workerID, it, err)
+					return
+				}
+				if err := sc.Release(); err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d Release: %w", workerID, it, err)
+					return
+				}
+
+				if err := dBuf.Download(got); err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d download D: %w", workerID, it, err)
+					return
+				}
+
+				want := 2.0 * float32(k) * valA * valB
+				for i, v := range got {
+					if math.IsNaN(float64(v)) || math.Abs(float64(v-want)) > 1e-3 {
+						errCh <- fmt.Errorf("worker %d iter %d idx %d: got %g, want %g", workerID, it, i, v, want)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	snap := rt.ResourceSnapshot()
+	wantUploads := uint64(workers * iters * 2)
+	wantDownloads := uint64(workers * iters)
+	wantCmds := uint64(workers * iters)
+	if snap.StagingUploads != wantUploads {
+		t.Fatalf("StagingUploads = %d, want %d", snap.StagingUploads, wantUploads)
+	}
+	if snap.StagingDownloads != wantDownloads {
+		t.Fatalf("StagingDownloads = %d, want %d", snap.StagingDownloads, wantDownloads)
+	}
+	if snap.DirectUploads != 0 || snap.DirectDownloads != 0 {
+		t.Fatalf("expected 0 direct transfers under forced staging, got %+v", snap)
+	}
+	if snap.SubmittedCommands != wantCmds || snap.CompletedCommands != wantCmds {
+		t.Fatalf("commands submitted=%d completed=%d, want %d", snap.SubmittedCommands, snap.CompletedCommands, wantCmds)
+	}
+	if snap.LiveBuffers != 0 || snap.LiveScopes != 0 {
+		t.Fatalf("expected 0 live buffers/scopes after completion, got %+v", snap)
+	}
+}
+
+func BenchmarkScope100Ops(b *testing.B) {
+	rt, err := Open()
+	if errors.Is(err, ErrBackendUnavailable) {
+		b.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		b.Fatalf("Open() failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	const count = 4096
+	aBuf, err := rt.NewBuffer(count)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer aBuf.Release()
+	bBuf, err := rt.NewBuffer(count)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer bBuf.Release()
+	cBuf, err := rt.NewBuffer(count)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cBuf.Release()
+
+	// Warm up pipelines and scope pool.
+	warm, err := rt.NewScope()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := warm.EncodeElementwise(aBuf, bBuf, cBuf, OpAdd); err != nil {
+		b.Fatal(err)
+	}
+	if err := warm.EncodeElementwise(cBuf, nil, aBuf, OpGELU); err != nil {
+		b.Fatal(err)
+	}
+	if err := warm.Commit(); err != nil {
+		b.Fatal(err)
+	}
+	if err := warm.Wait(); err != nil {
+		b.Fatal(err)
+	}
+	_ = warm.Release()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sc, err := rt.NewScope()
+		if err != nil {
+			b.Fatal(err)
+		}
+		for op := 0; op < 50; op++ {
+			if err := sc.EncodeElementwise(aBuf, bBuf, cBuf, OpAdd); err != nil {
+				b.Fatal(err)
+			}
+			if err := sc.EncodeElementwise(cBuf, nil, aBuf, OpGELU); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := sc.Commit(); err != nil {
+			b.Fatal(err)
+		}
+		if err := sc.Wait(); err != nil {
+			b.Fatal(err)
+		}
+		if err := sc.Release(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

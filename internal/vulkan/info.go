@@ -165,8 +165,10 @@ const (
 
 	// Binary elementwise (FP32)
 	OpAdd
+	OpAddVec4
 	OpSub
 	OpMul
+	OpMulVec4
 	OpDiv
 	OpSwiGLU
 
@@ -183,8 +185,11 @@ const (
 	OpReLU
 	OpSigmoid
 	OpGELU
+	OpGELUVec4
 	OpGELUTanh
+	OpGELUTanhVec4
 	OpErf
+	OpErfVec4
 	OpExp
 	OpSqrt
 	OpSiLU
@@ -210,9 +215,11 @@ const (
 	OpSinF16
 	OpCosF16
 
-	// MatMul (2D, 64x64 large tile)
+	// MatMul (2D, 64x64 large tile + 64x128 FP32 vec4 fast-path)
 	OpMatMul
 	OpMatMulNT
+	OpMatMulVec4
+	OpMatMulNTVec4
 	OpMatMulF16
 	OpMatMulNTF16
 	OpMatMulF16F32

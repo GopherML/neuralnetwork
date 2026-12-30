@@ -56,6 +56,45 @@ void main() {
     vec2 hi = applyBinary2(unpackHalf2x16(la.y), unpackHalf2x16(rb.y));
     dst[idx] = uvec2(packHalf2x16(lo), packHalf2x16(hi));
 }
+#elif defined(USE_F32_VEC4)
+// Vectorized 4xFP32 (vec4 = 16 bytes/thread) binary elementwise fast-path for count % 4 == 0.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LeftBuf {
+    vec4 left[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer RightBuf {
+    vec4 right[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    vec4 dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint countVec; // count / 4
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.countVec) {
+        return;
+    }
+    vec4 a = left[idx];
+    vec4 b = right[idx];
+#if defined(OP_ADD)
+    dst[idx] = a + b;
+#elif defined(OP_SUB)
+    dst[idx] = a - b;
+#elif defined(OP_MUL)
+    dst[idx] = a * b;
+#elif defined(OP_DIV)
+    dst[idx] = a / b;
+#else
+#error "binary_f32.comp USE_F32_VEC4 requires OP_ADD, OP_SUB, OP_MUL, or OP_DIV"
+#endif
+}
 #else
 
 #ifdef USE_F16

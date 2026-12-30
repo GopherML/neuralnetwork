@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/GopherML/neuralnetwork/internal/device"
@@ -23,7 +24,26 @@ const (
 	errBufLen            = 512
 	maxBindings          = 8
 	maxPushConstantBytes = 128
+	transferSlotCount    = int(C.NN_VK_TRANSFER_SLOTS)
+	maxPooledScopes      = 16
 )
+
+type transferSlotState struct {
+	chunk  C.uint64_t
+	errBuf [errBufLen]C.char
+}
+
+// scopeCGoScratch holds pure value-type arrays passed across CGo boundaries.
+// Keeping it in a separate pointer-free allocation satisfies CGo's pointer
+// checking rules (no Go pointers in the pointed-to Go object) while giving
+// zero-allocation steady-state dispatches and pooled scopes.
+type scopeCGoScratch struct {
+	cBufs    [maxBindings]C.uint64_t
+	cOffsets [maxBindings]C.uint64_t
+	cRanges  [maxBindings]C.uint64_t
+	pushBuf  [maxPushConstantBytes]byte
+	errBuf   [errBufLen]C.char
+}
 
 var (
 	defaultOnce    sync.Once
@@ -40,10 +60,12 @@ func DefaultRuntime() (*Runtime, error) {
 }
 
 // Runtime owns a dynamic Vulkan instance, logical device, compute queue,
-// slab sub-allocator, staging ring, and compiled SPIR-V pipeline cache.
+// slab sub-allocator, bounded concurrent PCIe transfer pool, pooled command
+// scopes, and lock-free compiled SPIR-V pipeline cache.
 type Runtime struct {
 	mu             sync.Mutex
-	queueMu        sync.Mutex
+	queueMu        sync.Mutex // guards ONLY vkQueueSubmit (never vkWaitForFences or memcpy)
+	scopePoolMu    sync.Mutex
 	ctx            *C.nn_vk_context
 	info           DeviceInfo
 	hasCoopMatFP16 bool
@@ -51,18 +73,22 @@ type Runtime struct {
 	coopN          uint32
 	coopK          uint32
 	allocator      *slabAllocator
-	pipelines      [opCount]uint64
-	closed         bool
+	pipelines      [opCount]atomic.Uint64
+	closed         atomic.Bool
+
+	transferSlots  chan uint32
+	transferStates [transferSlotCount]*transferSlotState
+	freeScopes     []*Scope
 
 	liveBuffers       int
 	liveBufferBytes   uint64
-	liveScopes        int
-	submittedCommands uint64
-	completedCommands uint64
-	stagingUploads    uint64
-	stagingDownloads  uint64
-	directUploads     uint64
-	directDownloads   uint64
+	liveScopes        atomic.Int64
+	submittedCommands atomic.Uint64
+	completedCommands atomic.Uint64
+	stagingUploads    atomic.Uint64
+	stagingDownloads  atomic.Uint64
+	directUploads     atomic.Uint64
+	directDownloads   atomic.Uint64
 }
 
 // Open dynamically loads libvulkan, negotiates a headless compute device,
@@ -140,6 +166,12 @@ func Open(opts ...Option) (*Runtime, error) {
 		coopM:          coopM,
 		coopN:          coopN,
 		coopK:          coopK,
+		transferSlots:  make(chan uint32, transferSlotCount),
+		freeScopes:     make([]*Scope, 0, maxPooledScopes),
+	}
+	for i := 0; i < transferSlotCount; i++ {
+		r.transferStates[i] = &transferSlotState{}
+		r.transferSlots <- uint32(i)
 	}
 
 	hostMap := info.IsUMA && !cfg.forceStaging
@@ -224,32 +256,49 @@ func (r *Runtime) ResourceSnapshot() ResourceSnapshot {
 		SlabBytes:         slabBytes,
 		LiveBuffers:       r.liveBuffers,
 		LiveBufferBytes:   r.liveBufferBytes,
-		LiveScopes:        r.liveScopes,
-		SubmittedCommands: r.submittedCommands,
-		CompletedCommands: r.completedCommands,
-		StagingUploads:    r.stagingUploads,
-		StagingDownloads:  r.stagingDownloads,
-		DirectUploads:     r.directUploads,
-		DirectDownloads:   r.directDownloads,
+		LiveScopes:        int(r.liveScopes.Load()),
+		SubmittedCommands: r.submittedCommands.Load(),
+		CompletedCommands: r.completedCommands.Load(),
+		StagingUploads:    r.stagingUploads.Load(),
+		StagingDownloads:  r.stagingDownloads.Load(),
+		DirectUploads:     r.directUploads.Load(),
+		DirectDownloads:   r.directDownloads.Load(),
 	}
 }
 
-// Close destroys all pooled slabs, pipelines, and the Vulkan device/instance.
+// Close destroys all pooled scopes, slabs, pipelines, and the Vulkan device/instance.
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	if r.closed.Swap(true) {
 		return nil
 	}
-	r.closed = true
+
+	// Drain all transfer slots so no concurrent staging upload/download is in flight.
+	if r.transferSlots != nil {
+		for i := 0; i < transferSlotCount; i++ {
+			<-r.transferSlots
+		}
+	}
+
+	// Destroy all pooled scopes.
+	r.scopePoolMu.Lock()
+	for i, s := range r.freeScopes {
+		if s != nil && s.cScope != nil {
+			C.nn_vk_scope_destroy(r.ctx, s.cScope)
+			s.cScope = nil
+		}
+		r.freeScopes[i] = nil
+	}
+	r.freeScopes = nil
+	r.scopePoolMu.Unlock()
 
 	for i := range r.pipelines {
-		if r.pipelines[i] != 0 {
-			C.nn_vk_destroy_pipeline(r.ctx, C.uint64_t(r.pipelines[i]))
-			r.pipelines[i] = 0
+		if p := r.pipelines[i].Swap(0); p != 0 {
+			C.nn_vk_destroy_pipeline(r.ctx, C.uint64_t(p))
 		}
 	}
 	if r.allocator != nil {
@@ -264,11 +313,21 @@ func (r *Runtime) pipelineFor(op Op) (uint64, uint32, error) {
 	if op >= opCount {
 		return 0, 0, fmt.Errorf("%w: unknown op %d", ErrInvalid, op)
 	}
+	if r.closed.Load() {
+		return 0, 0, ErrClosed
+	}
+	if p := r.pipelines[op].Load(); p != 0 {
+		return p, shaderSpecs[op].bindings, nil
+	}
+	return r.compilePipelineSlow(op)
+}
+
+func (r *Runtime) compilePipelineSlow(op Op) (uint64, uint32, error) {
 	spec := shaderSpecs[op]
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || r.ctx == nil {
+	if r.closed.Load() || r.ctx == nil {
 		return 0, 0, ErrClosed
 	}
 	if spec.needsCoopMatFP16 && !r.hasCoopMatFP16 {
@@ -277,7 +336,7 @@ func (r *Runtime) pipelineFor(op Op) (uint64, uint32, error) {
 	if spec.needs16Bit && !r.info.Has16BitStorage {
 		return 0, 0, fmt.Errorf("%w: shader %s requires 16-bit storage buffer support", ErrUnsupported, spec.file)
 	}
-	if p := r.pipelines[op]; p != 0 {
+	if p := r.pipelines[op].Load(); p != 0 {
 		return p, spec.bindings, nil
 	}
 
@@ -325,7 +384,7 @@ func (r *Runtime) pipelineFor(op Op) (uint64, uint32, error) {
 	if rc != 0 {
 		return 0, 0, fmt.Errorf("vulkan: compile %s: %s", spec.file, C.GoString(&errBuf[0]))
 	}
-	r.pipelines[op] = uint64(cPipe)
+	r.pipelines[op].Store(uint64(cPipe))
 	return uint64(cPipe), spec.bindings, nil
 }
 
@@ -363,7 +422,7 @@ func (r *Runtime) newBuffer(count, byteSize uint64) (*Buffer, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || r.ctx == nil {
+	if r.closed.Load() || r.ctx == nil {
 		return nil, ErrClosed
 	}
 
@@ -481,33 +540,56 @@ func (b *Buffer) UploadBytes(values []byte) error {
 	}
 
 	r := b.runtime
+	if r.closed.Load() {
+		return ErrClosed
+	}
 	if b.slab.mapped != nil {
 		dst := unsafe.Slice((*byte)(unsafe.Add(b.slab.mapped, b.offset)), b.byteSize)
 		copy(dst, values)
-		r.mu.Lock()
-		r.directUploads++
-		r.mu.Unlock()
+		r.directUploads.Add(1)
 		return nil
 	}
 
-	var errBuf [errBufLen]C.char
-	r.queueMu.Lock()
-	rc := C.nn_vk_staging_upload(
-		r.ctx,
-		C.uint64_t(b.slab.buffer),
-		C.uint64_t(b.offset),
-		unsafe.Pointer(&values[0]),
-		C.uint64_t(len(values)),
-		&errBuf[0],
-		errBufLen,
-	)
-	r.queueMu.Unlock()
-	if rc != 0 {
-		return fmt.Errorf("vulkan: staging upload: %s", C.GoString(&errBuf[0]))
+	slotIdx := <-r.transferSlots
+	defer func() { r.transferSlots <- slotIdx }()
+	if r.closed.Load() {
+		return ErrClosed
 	}
-	r.mu.Lock()
-	r.stagingUploads++
-	r.mu.Unlock()
+	st := r.transferStates[slotIdx]
+
+	total := uint64(len(values))
+	var copied uint64
+	for copied < total {
+		remaining := total - copied
+		rc := C.nn_vk_transfer_upload_record(
+			r.ctx,
+			C.uint32_t(slotIdx),
+			C.uint64_t(b.slab.buffer),
+			C.uint64_t(b.offset+copied),
+			unsafe.Pointer(&values[copied]),
+			C.uint64_t(remaining),
+			&st.chunk,
+			&st.errBuf[0],
+			errBufLen,
+		)
+		if rc != 0 {
+			return fmt.Errorf("vulkan: staging upload record: %s", C.GoString(&st.errBuf[0]))
+		}
+
+		r.queueMu.Lock()
+		rc = C.nn_vk_transfer_submit(r.ctx, C.uint32_t(slotIdx), &st.errBuf[0], errBufLen)
+		r.queueMu.Unlock()
+		if rc != 0 {
+			return fmt.Errorf("vulkan: staging upload submit: %s", C.GoString(&st.errBuf[0]))
+		}
+
+		rc = C.nn_vk_transfer_wait(r.ctx, C.uint32_t(slotIdx), &st.errBuf[0], errBufLen)
+		if rc != 0 {
+			return fmt.Errorf("vulkan: staging upload wait: %s", C.GoString(&st.errBuf[0]))
+		}
+		copied += uint64(st.chunk)
+	}
+	r.stagingUploads.Add(1)
 	return nil
 }
 
@@ -529,33 +611,62 @@ func (b *Buffer) DownloadBytes(dst []byte) error {
 	}
 
 	r := b.runtime
+	if r.closed.Load() {
+		return ErrClosed
+	}
 	if b.slab.mapped != nil {
 		src := unsafe.Slice((*byte)(unsafe.Add(b.slab.mapped, b.offset)), b.byteSize)
 		copy(dst, src)
-		r.mu.Lock()
-		r.directDownloads++
-		r.mu.Unlock()
+		r.directDownloads.Add(1)
 		return nil
 	}
 
-	var errBuf [errBufLen]C.char
-	r.queueMu.Lock()
-	rc := C.nn_vk_staging_download(
-		r.ctx,
-		C.uint64_t(b.slab.buffer),
-		C.uint64_t(b.offset),
-		unsafe.Pointer(&dst[0]),
-		C.uint64_t(len(dst)),
-		&errBuf[0],
-		errBufLen,
-	)
-	r.queueMu.Unlock()
-	if rc != 0 {
-		return fmt.Errorf("vulkan: staging download: %s", C.GoString(&errBuf[0]))
+	slotIdx := <-r.transferSlots
+	defer func() { r.transferSlots <- slotIdx }()
+	if r.closed.Load() {
+		return ErrClosed
 	}
-	r.mu.Lock()
-	r.stagingDownloads++
-	r.mu.Unlock()
+	st := r.transferStates[slotIdx]
+
+	total := uint64(len(dst))
+	var copied uint64
+	for copied < total {
+		remaining := total - copied
+		rc := C.nn_vk_transfer_download_record(
+			r.ctx,
+			C.uint32_t(slotIdx),
+			C.uint64_t(b.slab.buffer),
+			C.uint64_t(b.offset+copied),
+			C.uint64_t(remaining),
+			&st.chunk,
+			&st.errBuf[0],
+			errBufLen,
+		)
+		if rc != 0 {
+			return fmt.Errorf("vulkan: staging download record: %s", C.GoString(&st.errBuf[0]))
+		}
+
+		r.queueMu.Lock()
+		rc = C.nn_vk_transfer_submit(r.ctx, C.uint32_t(slotIdx), &st.errBuf[0], errBufLen)
+		r.queueMu.Unlock()
+		if rc != 0 {
+			return fmt.Errorf("vulkan: staging download submit: %s", C.GoString(&st.errBuf[0]))
+		}
+
+		rc = C.nn_vk_transfer_download_wait_copy(
+			r.ctx,
+			C.uint32_t(slotIdx),
+			unsafe.Pointer(&dst[copied]),
+			st.chunk,
+			&st.errBuf[0],
+			errBufLen,
+		)
+		if rc != 0 {
+			return fmt.Errorf("vulkan: staging download wait: %s", C.GoString(&st.errBuf[0]))
+		}
+		copied += uint64(st.chunk)
+	}
+	r.stagingDownloads.Add(1)
 	return nil
 }
 
@@ -580,7 +691,7 @@ func (b *Buffer) Release() {
 
 	if r != nil {
 		r.mu.Lock()
-		if !r.closed && r.allocator != nil {
+		if !r.closed.Load() && r.allocator != nil {
 			r.allocator.free(slab, offset, alignedSize)
 		}
 		r.liveBuffers--
@@ -595,6 +706,7 @@ type Scope struct {
 	mu        sync.Mutex
 	runtime   *Runtime
 	cScope    *C.nn_vk_scope
+	cgo       *scopeCGoScratch
 	scratch   []*Buffer
 	committed bool
 	waited    bool
@@ -628,30 +740,48 @@ func nextPow2U32(v uint32) uint32 {
 	return v + 1
 }
 
-// NewScope creates a new single-command-buffer recording scope.
+// NewScope returns a single-command-buffer recording scope, reusing a pooled
+// reset scope when available for zero-allocation steady-state execution.
 func (r *Runtime) NewScope() (*Scope, error) {
-	if r == nil {
+	if r == nil || r.closed.Load() {
 		return nil, ErrClosed
 	}
+
+	r.scopePoolMu.Lock()
+	if n := len(r.freeScopes); n > 0 {
+		s := r.freeScopes[n-1]
+		r.freeScopes[n-1] = nil
+		r.freeScopes = r.freeScopes[:n-1]
+		r.scopePoolMu.Unlock()
+		if r.closed.Load() {
+			C.nn_vk_scope_destroy(r.ctx, s.cScope)
+			s.cScope = nil
+			return nil, ErrClosed
+		}
+		r.liveScopes.Add(1)
+		return s, nil
+	}
+	r.scopePoolMu.Unlock()
+
 	r.mu.Lock()
-	if r.closed || r.ctx == nil {
+	if r.closed.Load() || r.ctx == nil {
 		r.mu.Unlock()
 		return nil, ErrClosed
 	}
-	var (
-		cScope *C.nn_vk_scope
-		errBuf [errBufLen]C.char
-	)
-	rc := C.nn_vk_scope_create(r.ctx, &cScope, &errBuf[0], errBufLen)
+	var cScope *C.nn_vk_scope
+	cgoScratch := &scopeCGoScratch{}
+	rc := C.nn_vk_scope_create(r.ctx, &cScope, &cgoScratch.errBuf[0], errBufLen)
 	if rc != 0 {
+		msg := C.GoString(&cgoScratch.errBuf[0])
 		r.mu.Unlock()
-		return nil, fmt.Errorf("vulkan: create scope: %s", C.GoString(&errBuf[0]))
+		return nil, fmt.Errorf("vulkan: create scope: %s", msg)
 	}
-	r.liveScopes++
 	r.mu.Unlock()
+	r.liveScopes.Add(1)
 	return &Scope{
 		runtime: r,
 		cScope:  cScope,
+		cgo:     cgoScratch,
 	}, nil
 }
 
@@ -723,7 +853,6 @@ func (s *Scope) EncodeCopy(src, dst *Buffer) error {
 		return ErrClosed
 	}
 
-	var errBuf [errBufLen]C.char
 	rc := C.nn_vk_scope_copy(
 		s.runtime.ctx,
 		s.cScope,
@@ -732,11 +861,11 @@ func (s *Scope) EncodeCopy(src, dst *Buffer) error {
 		C.uint64_t(dst.slab.buffer),
 		C.uint64_t(dst.offset),
 		C.uint64_t(src.byteSize),
-		&errBuf[0],
+		&s.cgo.errBuf[0],
 		errBufLen,
 	)
 	if rc != 0 {
-		return fmt.Errorf("vulkan: copy: %s", C.GoString(&errBuf[0]))
+		return fmt.Errorf("vulkan: copy: %s", C.GoString(&s.cgo.errBuf[0]))
 	}
 	return nil
 }
@@ -763,6 +892,32 @@ func (s *Scope) EncodeElementwise(left, right, dst *Buffer, op Op) error {
 		bufs = []*Buffer{left, right, dst}
 	} else {
 		bufs = []*Buffer{left, dst}
+	}
+
+	// Vectorized 4xFP32 (vec4 = 16 bytes/thread) fast-path for hot ViT FP32 elementwise ops.
+	if elemBytes == 4 && count%4 == 0 {
+		var vecOp Op
+		switch op {
+		case OpAdd:
+			vecOp = OpAddVec4
+		case OpMul:
+			vecOp = OpMulVec4
+		case OpGELU:
+			vecOp = OpGELUVec4
+		case OpGELUTanh:
+			vecOp = OpGELUTanhVec4
+		case OpErf:
+			vecOp = OpErfVec4
+		}
+		if vecOp != 0 {
+			countVec := count / 4
+			groups := (countVec + 255) / 256
+			if groups <= 65535 {
+				var push [4]byte
+				binary.LittleEndian.PutUint32(push[0:4], countVec)
+				return s.dispatch(vecOp, bufs, push[:], groups, 1, 1)
+			}
+		}
 	}
 
 	// Packed 4xFP16 (uvec2 = 8 bytes/thread) fast-path for hot ViT FP16 elementwise ops.
@@ -908,6 +1063,22 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	}
 	if m == 0 || n == 0 || k == 0 {
 		return nil
+	}
+	// Vectorized 64x128 FP32 MatMul fast-path (128-bit vec4 loads/stores, 4x8
+	// micro-tile/thread, 12.5 KiB shared memory) for large aligned ViT/MLP shapes.
+	if actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32 &&
+		m >= 256 && n >= 256 && k%4 == 0 && n%4 == 0 {
+		op := OpMatMulVec4
+		if transposeB {
+			op = OpMatMulNTVec4
+		}
+		var push [12]byte
+		binary.LittleEndian.PutUint32(push[0:4], m)
+		binary.LittleEndian.PutUint32(push[4:8], n)
+		binary.LittleEndian.PutUint32(push[8:12], k)
+		groupsX := (n + 127) / 128
+		groupsY := (m + 63) / 64
+		return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
 	}
 	op, tileSize, err := selectMatMulOp(m, n, transposeB, actDType, rightDType, dstDType, s.runtime.hasCoopMatFP16)
 	if err != nil {
@@ -1453,7 +1624,7 @@ func (s *Scope) EncodeBroadcast(left, right, dst *Buffer, operation device.Broad
 		rows := spec.Dims[0]
 		colsVec := spec.Dims[1] / 4
 		gx := (colsVec + 31) / 32
-		gy := (rows + 7) / 8
+		gy := (rows + 31) / 32
 		if gx <= 65535 && gy <= 65535 {
 			leftIsMat := spec.LeftStrides[0] == spec.Dims[1] && spec.LeftStrides[1] == 1 && spec.RightStrides[0] == 0 && spec.RightStrides[1] == 1
 			rightIsMat := spec.RightStrides[0] == spec.Dims[1] && spec.RightStrides[1] == 1 && spec.LeftStrides[0] == 0 && spec.LeftStrides[1] == 1
@@ -1541,10 +1712,10 @@ func (s *Scope) EncodeAddRowVector(values, rowVector *Buffer, rows, cols uint32,
 	if count == 0 {
 		return nil
 	}
-	if cols >= 64 && cols%4 == 0 && rows <= 65535*8 {
+	if cols >= 64 && cols%4 == 0 && rows <= 65535*32 {
 		colsVec := cols / 4
 		gx := (colsVec + 31) / 32
-		gy := (rows + 7) / 8
+		gy := (rows + 31) / 32
 		if gx <= 65535 && gy <= 65535 {
 			op := OpAddRowVectorVec4F32
 			if float16 {
@@ -2685,24 +2856,20 @@ func (s *Scope) dispatch(op Op, bufs []*Buffer, push []byte, gx, gy, gz uint32) 
 		return fmt.Errorf("%w: op %d expects %d bindings, got %d", ErrInvalid, op, expectedBindings, len(bufs))
 	}
 
-	var (
-		cBufs    [maxBindings]C.uint64_t
-		cOffsets [maxBindings]C.uint64_t
-		cRanges  [maxBindings]C.uint64_t
-		errBuf   [errBufLen]C.char
-	)
+	cgo := s.cgo
 	for i, b := range bufs {
 		if b == nil || b.slab == nil {
 			return ErrClosed
 		}
-		cBufs[i] = C.uint64_t(b.slab.buffer)
-		cOffsets[i] = C.uint64_t(b.offset)
-		cRanges[i] = C.uint64_t(b.byteSize)
+		cgo.cBufs[i] = C.uint64_t(b.slab.buffer)
+		cgo.cOffsets[i] = C.uint64_t(b.offset)
+		cgo.cRanges[i] = C.uint64_t(b.byteSize)
 	}
 
 	var pushPtr unsafe.Pointer
 	if len(push) > 0 {
-		pushPtr = unsafe.Pointer(&push[0])
+		copy(cgo.pushBuf[:len(push)], push)
+		pushPtr = unsafe.Pointer(&cgo.pushBuf[0])
 	}
 
 	rc := C.nn_vk_scope_dispatch(
@@ -2710,24 +2877,25 @@ func (s *Scope) dispatch(op Op, bufs []*Buffer, push []byte, gx, gy, gz uint32) 
 		s.cScope,
 		C.uint64_t(pipeline),
 		C.uint32_t(len(bufs)),
-		&cBufs[0],
-		&cOffsets[0],
-		&cRanges[0],
+		&cgo.cBufs[0],
+		&cgo.cOffsets[0],
+		&cgo.cRanges[0],
 		pushPtr,
 		C.uint32_t(len(push)),
 		C.uint32_t(gx),
 		C.uint32_t(gy),
 		C.uint32_t(gz),
-		&errBuf[0],
+		&cgo.errBuf[0],
 		errBufLen,
 	)
 	if rc != 0 {
-		return fmt.Errorf("vulkan: dispatch: %s", C.GoString(&errBuf[0]))
+		return fmt.Errorf("vulkan: dispatch: %s", C.GoString(&cgo.errBuf[0]))
 	}
 	return nil
 }
 
-// Commit ends command buffer recording and submits the scope once to the compute queue.
+// Commit ends command buffer recording outside queueMu and submits the scope
+// once to the compute queue with queueMu guarding ONLY vkQueueSubmit.
 func (s *Scope) Commit() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2738,17 +2906,19 @@ func (s *Scope) Commit() error {
 		return fmt.Errorf("%w: scope already committed", ErrInvalid)
 	}
 
-	var errBuf [errBufLen]C.char
+	rc := C.nn_vk_scope_end(s.runtime.ctx, s.cScope, &s.cgo.errBuf[0], errBufLen)
+	if rc != 0 {
+		return fmt.Errorf("vulkan: commit end: %s", C.GoString(&s.cgo.errBuf[0]))
+	}
+
 	s.runtime.queueMu.Lock()
-	rc := C.nn_vk_scope_commit(s.runtime.ctx, s.cScope, &errBuf[0], errBufLen)
+	rc = C.nn_vk_scope_submit(s.runtime.ctx, s.cScope, &s.cgo.errBuf[0], errBufLen)
 	s.runtime.queueMu.Unlock()
 	if rc != 0 {
-		return fmt.Errorf("vulkan: commit: %s", C.GoString(&errBuf[0]))
+		return fmt.Errorf("vulkan: commit submit: %s", C.GoString(&s.cgo.errBuf[0]))
 	}
 	s.committed = true
-	s.runtime.mu.Lock()
-	s.runtime.submittedCommands++
-	s.runtime.mu.Unlock()
+	s.runtime.submittedCommands.Add(1)
 	return nil
 }
 
@@ -2766,45 +2936,58 @@ func (s *Scope) Wait() error {
 		return nil
 	}
 
-	var errBuf [errBufLen]C.char
-	rc := C.nn_vk_scope_wait(s.runtime.ctx, s.cScope, &errBuf[0], errBufLen)
+	rc := C.nn_vk_scope_wait(s.runtime.ctx, s.cScope, &s.cgo.errBuf[0], errBufLen)
 	if rc != 0 {
-		return fmt.Errorf("vulkan: wait: %s", C.GoString(&errBuf[0]))
+		return fmt.Errorf("vulkan: wait: %s", C.GoString(&s.cgo.errBuf[0]))
 	}
 	s.waited = true
-	s.runtime.mu.Lock()
-	s.runtime.completedCommands++
-	s.runtime.mu.Unlock()
+	s.runtime.completedCommands.Add(1)
 	return nil
 }
 
-// Release destroys the scope's command pool, descriptor pools, and fence.
+// Release resets and returns the scope to the runtime's scope pool (or destroys
+// it if the pool is full or the runtime is closing).
 func (s *Scope) Release() error {
 	s.mu.Lock()
 	if s.released {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.committed && !s.waited && s.cScope != nil && s.runtime != nil {
-		var errBuf [errBufLen]C.char
-		_ = C.nn_vk_scope_wait(s.runtime.ctx, s.cScope, &errBuf[0], errBufLen)
+	r := s.runtime
+	if s.committed && !s.waited && s.cScope != nil && r != nil {
+		_ = C.nn_vk_scope_wait(r.ctx, s.cScope, &s.cgo.errBuf[0], errBufLen)
 		s.waited = true
 	}
 	s.released = true
-	scratch := s.scratch
-	s.scratch = nil
-	if s.cScope != nil && s.runtime != nil {
-		C.nn_vk_scope_destroy(s.runtime.ctx, s.cScope)
-		s.cScope = nil
-		s.runtime.mu.Lock()
-		s.runtime.liveScopes--
-		s.runtime.mu.Unlock()
-	}
 	s.mu.Unlock()
 
-	for _, buf := range scratch {
+	for i, buf := range s.scratch {
 		if buf != nil {
 			buf.Release()
+			s.scratch[i] = nil
+		}
+	}
+	s.scratch = s.scratch[:0]
+
+	if s.cScope != nil && r != nil {
+		r.liveScopes.Add(-1)
+		pooled := false
+		if !r.closed.Load() {
+			r.scopePoolMu.Lock()
+			if !r.closed.Load() && len(r.freeScopes) < maxPooledScopes {
+				if C.nn_vk_scope_reset(r.ctx, s.cScope, &s.cgo.errBuf[0], errBufLen) == 0 {
+					s.committed = false
+					s.waited = false
+					s.released = false
+					r.freeScopes = append(r.freeScopes, s)
+					pooled = true
+				}
+			}
+			r.scopePoolMu.Unlock()
+		}
+		if !pooled {
+			C.nn_vk_scope_destroy(r.ctx, s.cScope)
+			s.cScope = nil
 		}
 	}
 	return nil

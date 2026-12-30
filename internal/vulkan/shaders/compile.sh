@@ -22,6 +22,8 @@ do
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" "${DIR}/binary_f32.comp" -o "${DIR}/${name}_f32.spv"
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" -DUSE_F16 "${DIR}/binary_f32.comp" -o "${DIR}/${name}_f16.spv"
 done
+"${GLSLC}" "${FLAGS[@]}" -DOP_ADD -DUSE_F32_VEC4 "${DIR}/binary_f32.comp" -o "${DIR}/add_f32_v4.spv"
+"${GLSLC}" "${FLAGS[@]}" -DOP_MUL -DUSE_F32_VEC4 "${DIR}/binary_f32.comp" -o "${DIR}/mul_f32_v4.spv"
 "${GLSLC}" "${FLAGS[@]}" -DOP_ADD -DUSE_F16_VEC4 "${DIR}/binary_f32.comp" -o "${DIR}/add_f16_v4.spv"
 "${GLSLC}" "${FLAGS[@]}" -DOP_MUL -DUSE_F16_VEC4 "${DIR}/binary_f32.comp" -o "${DIR}/mul_f16_v4.spv"
 
@@ -45,6 +47,9 @@ do
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" "${DIR}/unary_f32.comp" -o "${DIR}/${name}_f32.spv"
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" -DUSE_F16 "${DIR}/unary_f32.comp" -o "${DIR}/${name}_f16.spv"
 done
+"${GLSLC}" "${FLAGS[@]}" -DOP_GELU -DUSE_F32_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/gelu_f32_v4.spv"
+"${GLSLC}" "${FLAGS[@]}" -DOP_GELU_TANH -DUSE_F32_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/gelu_tanh_f32_v4.spv"
+"${GLSLC}" "${FLAGS[@]}" -DOP_ERF -DUSE_F32_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/erf_f32_v4.spv"
 "${GLSLC}" "${FLAGS[@]}" -DOP_GELU -DUSE_F16_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/gelu_f16_v4.spv"
 "${GLSLC}" "${FLAGS[@]}" -DOP_GELU_TANH -DUSE_F16_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/gelu_tanh_f16_v4.spv"
 "${GLSLC}" "${FLAGS[@]}" -DOP_ERF -DUSE_F16_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/erf_f16_v4.spv"
@@ -52,6 +57,8 @@ done
 # MatMul (64x64 large tile + 32x32 compact tile; FP32, FP16, mixed F16->F32, F32xF16->F32, F32xBF16->F32; normal + right-transposed)
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=1 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 "${DIR}/matmul_f32_vec4.comp" -o "${DIR}/matmul_f32_v4.spv"
+"${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=1 "${DIR}/matmul_f32_vec4.comp" -o "${DIR}/matmul_nt_f32_v4.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 -DA_F16 -DB_F16 -DC_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=1 -DA_F16 -DB_F16 -DC_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_nt_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 -DA_F16 -DB_F16 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_f16_f32.spv"
