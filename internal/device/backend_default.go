@@ -219,6 +219,14 @@ func (unavailableBackend) encodeTensorAddRMSNorm(any, any, any, any, any, any, u
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorAddLayerNorm(any, any, any, any, any, any, any, uint32, uint32, float32, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeMatMulBiasAct(any, any, any, any, any, uint32, uint32, uint32, bool, uint32, uint32, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorArgMax(any, any, any, uint32, uint32, bool) (err error) {
 	return ErrUnavailable
 }

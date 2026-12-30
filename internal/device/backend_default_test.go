@@ -130,6 +130,12 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		{name: "encodeTensorAddRMSNorm", fn: func() error {
 			return runtimeBackend.encodeTensorAddRMSNorm(nil, nil, nil, nil, nil, nil, 0, 0, 0, 0, false)
 		}},
+		{name: "encodeTensorAddLayerNorm", fn: func() error {
+			return runtimeBackend.encodeTensorAddLayerNorm(nil, nil, nil, nil, nil, nil, nil, 0, 0, 0, 0, 0, false)
+		}},
+		{name: "encodeMatMulBiasAct", fn: func() error {
+			return runtimeBackend.encodeMatMulBiasAct(nil, nil, nil, nil, nil, 0, 0, 0, false, 0, 0, 0, 0)
+		}},
 		{name: "encodeTensorArgMax", fn: func() error {
 			return runtimeBackend.encodeTensorArgMax(nil, nil, nil, 0, 0, false)
 		}},

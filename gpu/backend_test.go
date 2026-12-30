@@ -44,6 +44,8 @@ type fakeBackend struct {
 	softmaxes           atomic.Int32
 	layerNorms          atomic.Int32
 	addRMSNorms         atomic.Int32
+	addLayerNorms       atomic.Int32
+	matMulBiasActs      atomic.Int32
 	argMaxes            atomic.Int32
 	batchNorms          atomic.Int32
 	pool2Ds             atomic.Int32
@@ -890,6 +892,187 @@ func (c *fakeCommandBuffer) encodeLayerNorm(_, _, _, _ allocation, _, _ uint32, 
 
 func (c *fakeCommandBuffer) encodeLayerNormChannelFirst(_, _, _, _ allocation, _, _, _ uint32, _ float32, _, _, _ DType) (err error) {
 	c.backend.layerNorms.Add(1)
+	return c.encodeErr
+}
+
+func fakeMatMulAct(x float64, act MatMulActivation) float64 {
+	switch act {
+	case MatMulActivationReLU:
+		if math.IsNaN(x) {
+			return x
+		}
+		if x > 0 {
+			return x
+		}
+		return 0
+	case MatMulActivationGELU:
+		if math.IsNaN(x) {
+			return x
+		}
+		return 0.5 * x * (1.0 + math.Erf(x/math.Sqrt2))
+	case MatMulActivationGELUTanh:
+		if math.IsNaN(x) {
+			return x
+		}
+		inner := math.Sqrt(2.0/math.Pi) * (x + 0.044715*x*x*x)
+		return 0.5 * x * (1.0 + math.Tanh(inner))
+	default:
+		return x
+	}
+}
+
+func (c *fakeCommandBuffer) encodeMatMulBiasAct(left, right, bias, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType, activation MatMulActivation) (err error) {
+	c.backend.matMulBiasActs.Add(1)
+	var (
+		lBuf = left.(*fakeAllocation)
+		rBuf = right.(*fakeAllocation)
+		dBuf = destination.(*fakeAllocation)
+		bBuf *fakeAllocation
+	)
+	if bias != nil {
+		bBuf = bias.(*fakeAllocation)
+	}
+	c.commands = append(c.commands, func() {
+		loadVal := func(buf *fakeAllocation, idx int, dt DType) float32 {
+			switch dt {
+			case Float16:
+				return Float16ToFloat32(buf.bits16[idx])
+			case BFloat16:
+				return BFloat16ToFloat32(buf.bits16[idx])
+			default:
+				return buf.values[idx]
+			}
+		}
+		hasBuf := func(buf *fakeAllocation, dt DType) bool {
+			if dt == Float32 {
+				return len(buf.values) > 0
+			}
+			return len(buf.bits16) > 0
+		}
+		if !hasBuf(lBuf, actDType) || !hasBuf(rBuf, rightDType) || !hasBuf(dBuf, dstDType) {
+			return
+		}
+		if bBuf != nil && !hasBuf(bBuf, dstDType) {
+			return
+		}
+		mm, nn, kk := int(m), int(n), int(k)
+		for i := range mm {
+			for j := range nn {
+				var sum float64
+				for p := range kk {
+					var a = float64(loadVal(lBuf, i*kk+p, actDType))
+					var rIdx = p*nn + j
+					if rightTransposed {
+						rIdx = j*kk + p
+					}
+					var b = float64(loadVal(rBuf, rIdx, rightDType))
+					sum += a * b
+				}
+				if bBuf != nil {
+					sum += float64(loadVal(bBuf, j, dstDType))
+				}
+				sum = fakeMatMulAct(sum, activation)
+				if dstDType == Float16 {
+					dBuf.bits16[i*nn+j] = Float32ToFloat16(float32(sum))
+				} else {
+					dBuf.values[i*nn+j] = float32(sum)
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeAddLayerNorm(residualOut, normOut, residual, x, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error) {
+	c.backend.addLayerNorms.Add(1)
+	var (
+		normOutBuf = normOut.(*fakeAllocation)
+		resBuf     = residual.(*fakeAllocation)
+		xBuf       = x.(*fakeAllocation)
+		wBuf       = weight.(*fakeAllocation)
+		resOutBuf  *fakeAllocation
+		bBuf       *fakeAllocation
+	)
+	if residualOut != nil {
+		resOutBuf = residualOut.(*fakeAllocation)
+	}
+	if bias != nil {
+		bBuf = bias.(*fakeAllocation)
+	}
+	c.commands = append(c.commands, func() {
+		loadIO := func(buf *fakeAllocation, idx int) float32 {
+			if ioDType == Float16 {
+				return Float16ToFloat32(buf.bits16[idx])
+			}
+			return buf.values[idx]
+		}
+		storeIO := func(buf *fakeAllocation, idx int, v float32) {
+			if ioDType == Float16 {
+				buf.bits16[idx] = Float32ToFloat16(v)
+				return
+			}
+			buf.values[idx] = v
+		}
+		loadWB := func(buf *fakeAllocation, idx int, dt DType) float32 {
+			switch dt {
+			case Float16:
+				return Float16ToFloat32(buf.bits16[idx])
+			case BFloat16:
+				return BFloat16ToFloat32(buf.bits16[idx])
+			default:
+				return buf.values[idx]
+			}
+		}
+		hasIO := func(buf *fakeAllocation) bool {
+			if ioDType == Float16 {
+				return len(buf.bits16) > 0
+			}
+			return len(buf.values) > 0
+		}
+		if !hasIO(resBuf) || !hasIO(xBuf) || !hasIO(normOutBuf) || (resOutBuf != nil && !hasIO(resOutBuf)) {
+			return
+		}
+		if (weightDType == Float32 && len(wBuf.values) == 0) || (weightDType != Float32 && len(wBuf.bits16) == 0) {
+			return
+		}
+		if bBuf != nil && ((biasDType == Float32 && len(bBuf.values) == 0) || (biasDType != Float32 && len(bBuf.bits16) == 0)) {
+			return
+		}
+		rCount, cols := int(rows), int(width)
+		vals := make([]float64, cols)
+		for r := range rCount {
+			base := r * cols
+			var sum float64
+			for col := range cols {
+				s := loadIO(resBuf, base+col) + loadIO(xBuf, base+col)
+				if ioDType == Float16 {
+					h := Float32ToFloat16(s)
+					if resOutBuf != nil {
+						resOutBuf.bits16[base+col] = h
+					}
+					s = Float16ToFloat32(h)
+				} else if resOutBuf != nil {
+					resOutBuf.values[base+col] = s
+				}
+				vals[col] = float64(s)
+				sum += vals[col]
+			}
+			mean := sum / float64(cols)
+			var varSum float64
+			for col := range cols {
+				d := vals[col] - mean
+				varSum += d * d
+			}
+			invStd := 1.0 / math.Sqrt(varSum/float64(cols)+float64(epsilon))
+			for col := range cols {
+				out := (vals[col] - mean) * invStd * float64(loadWB(wBuf, col, weightDType))
+				if bBuf != nil {
+					out += float64(loadWB(bBuf, col, biasDType))
+				}
+				storeIO(normOutBuf, base+col, float32(out))
+			}
+		}
+	})
 	return c.encodeErr
 }
 

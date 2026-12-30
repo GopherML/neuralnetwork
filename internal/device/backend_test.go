@@ -826,6 +826,14 @@ func (b *testBackend) encodeTensorAddRMSNorm(_, _, _, _, _, _ any, _, _ uint32, 
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorAddLayerNorm(_, _, _, _, _, _, _ any, _, _ uint32, _ float32, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeMatMulBiasAct(_, _, _, _, _ any, _, _, _ uint32, _ bool, _, _, _, _ uint32) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorArgMax(_, _, _ any, _, _ uint32, _ bool) (err error) {
 	return b.encodeErr
 }

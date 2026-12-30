@@ -40,6 +40,7 @@ typedef struct nn_vk_device_info {
     uint32_t            maxStorageBufferRange;
     uint64_t            minStorageBufferOffsetAlignment;
     uint32_t            subgroupSize;
+    uint32_t            hasSubgroupShuffle;
     uint32_t            hasFloat16;
     uint32_t            has16BitStorage;
     uint32_t            hasCooperativeMatrix;

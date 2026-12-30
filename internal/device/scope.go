@@ -1626,6 +1626,143 @@ func (s *Scope) EncodeTensorAddRMSNorm(residualOut, normOut, residual, x, weight
 	return err
 }
 
+// EncodeTensorAddLayerNorm appends a fused residual addition and last-axis
+// LayerNorm into optional residualOut and normOut in one dispatch for Float32
+// or Float16 activations and independent Float32/Float16/BFloat16 weight/bias.
+func (s *Scope) EncodeTensorAddLayerNorm(residualOut, normOut, residual, x, weight, bias *Buffer, rows, width uint32, epsilon float32, weightDType, biasDType uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if residualOut != nil {
+		if err = s.validateBuffer(residualOut, "AddLayerNorm residualOut"); err != nil {
+			return err
+		}
+	}
+	if err = s.validateBuffer(normOut, "AddLayerNorm normOut"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(residual, "AddLayerNorm residual"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(x, "AddLayerNorm x"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(weight, "AddLayerNorm weight"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "AddLayerNorm bias"); err != nil {
+			return err
+		}
+		biasHandle = bias.handle
+	}
+	if normOut == residual || normOut == x || normOut == weight || (bias != nil && normOut == bias) ||
+		(residualOut != nil && (residualOut == normOut || residualOut == x || residualOut == weight || (bias != nil && residualOut == bias))) ||
+		rows == 0 || width == 0 || !(epsilon > 0 && epsilon <= math.MaxFloat32) || weightDType > 2 || (bias != nil && biasDType > 2) {
+		return errors.New("device: invalid AddLayerNorm alias, dimensions, epsilon or dtype")
+	}
+	var total = uint64(rows) * uint64(width)
+	if total > math.MaxUint32 {
+		return errors.New("device: AddLayerNorm element count exceeds uint32")
+	}
+	var elemBytes uint64 = 4
+	if isFloat16 {
+		elemBytes = 2
+	}
+	var bytes = total * elemBytes
+	if residual.bytes != bytes || x.bytes != bytes || normOut.bytes != bytes || (residualOut != nil && residualOut.bytes != bytes) {
+		return errors.New("device: AddLayerNorm buffer length mismatch")
+	}
+	var weightElemBytes uint64 = 4
+	if weightDType != 0 {
+		weightElemBytes = 2
+	}
+	if weight.bytes != uint64(width)*weightElemBytes {
+		return errors.New("device: AddLayerNorm weight buffer length mismatch")
+	}
+	if bias != nil {
+		var biasElemBytes uint64 = 4
+		if biasDType != 0 {
+			biasElemBytes = 2
+		}
+		if bias.bytes != uint64(width)*biasElemBytes {
+			return errors.New("device: AddLayerNorm bias buffer length mismatch")
+		}
+	}
+	var resOutHandle any
+	if residualOut != nil {
+		resOutHandle = residualOut.handle
+	}
+	if err = s.runtime.backend.encodeTensorAddLayerNorm(
+		s.handle,
+		resOutHandle,
+		normOut.handle,
+		residual.handle,
+		x.handle,
+		weight.handle,
+		biasHandle,
+		rows,
+		width,
+		epsilon,
+		weightDType,
+		biasDType,
+		isFloat16,
+	); err != nil {
+		err = fmt.Errorf("device: encode tensor AddLayerNorm: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorMatMulBiasAct appends a fused MatMul + optional 1D row bias + optional
+// activation epilogue (actType: 0=None, 1=GELU, 2=ReLU, 3=GELUTanh; dtypes: 0=F32, 1=F16, 2=BF16).
+func (s *Scope) EncodeTensorMatMulBiasAct(left, right, bias, result *Buffer, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType, actType uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(left, "MatMulBiasAct left"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(right, "MatMulBiasAct right"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "MatMulBiasAct result"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "MatMulBiasAct bias"); err != nil {
+			return err
+		}
+		if result == bias {
+			return errors.New("device: MatMulBiasAct result aliases bias")
+		}
+		biasHandle = bias.handle
+	}
+	if result == left || result == right || m == 0 || n == 0 || k == 0 || actType > 3 {
+		return errors.New("device: invalid MatMulBiasAct alias, dimensions or activation")
+	}
+	if err = s.runtime.backend.encodeMatMulBiasAct(
+		s.handle,
+		left.handle,
+		right.handle,
+		biasHandle,
+		result.handle,
+		m, n, k,
+		rightTransposed,
+		actDType, rightDType, dstDType, actType,
+	); err != nil {
+		err = fmt.Errorf("device: encode MatMulBiasAct: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorArgMax appends a last-axis argmax reduction over [rows, cols]
 // Float32 or Float16 logits into a disjoint [rows] int32 (4 bytes/element)
 // destination buffer with lowest-index tie-breaking.

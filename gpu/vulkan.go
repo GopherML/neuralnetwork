@@ -126,6 +126,29 @@ func (v vulkanCommandBuffer) encodeMatMul(left, right, destination allocation, m
 	)
 }
 
+func (v vulkanCommandBuffer) encodeMatMulBiasAct(left, right, bias, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType, activation MatMulActivation) error {
+	actTag, okA := vulkanDTypeTag(actDType)
+	rightTag, okB := vulkanDTypeTag(rightDType)
+	dstTag, okC := vulkanDTypeTag(dstDType)
+	if !okA || !okB || !okC || actDType == Int32 || rightDType == Int32 || dstDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("MatMulBiasAct(%s, %s -> %s)", actDType, rightDType, dstDType))
+	}
+	var biasBuf *vulkan.Buffer
+	if bias != nil {
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	return v.EncodeMatMulBiasActTyped(
+		left.(*vulkan.Buffer),
+		right.(*vulkan.Buffer),
+		biasBuf,
+		destination.(*vulkan.Buffer),
+		m, n, k,
+		rightTransposed,
+		actTag, rightTag, dstTag,
+		uint32(activation),
+	)
+}
+
 func (v vulkanCommandBuffer) encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) error {
 	if dtype != Float32 && dtype != Float16 {
 		return vulkanUnsupported(fmt.Sprintf("Elementwise(%s)", dtype))
@@ -469,6 +492,43 @@ func (v vulkanCommandBuffer) encodeAddRMSNorm(residualOut, normOut, residual, x,
 		rows, width, epsilon,
 		ioDType == Float16,
 		wTag,
+	)
+}
+
+func (v vulkanCommandBuffer) encodeAddLayerNorm(residualOut, normOut, residual, x, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("AddLayerNorm(%s)", ioDType))
+	}
+	wTag, okW := vulkanDTypeTag(weightDType)
+	if !okW || weightDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("AddLayerNorm(weight=%s)", weightDType))
+	}
+	var (
+		bTag    uint32
+		biasBuf *vulkan.Buffer
+	)
+	if bias != nil {
+		var okB bool
+		bTag, okB = vulkanDTypeTag(biasDType)
+		if !okB || biasDType == Int32 {
+			return vulkanUnsupported(fmt.Sprintf("AddLayerNorm(bias=%s)", biasDType))
+		}
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	var resOutBuf *vulkan.Buffer
+	if residualOut != nil {
+		resOutBuf = residualOut.(*vulkan.Buffer)
+	}
+	return v.EncodeAddLayerNorm(
+		resOutBuf,
+		normOut.(*vulkan.Buffer),
+		residual.(*vulkan.Buffer),
+		x.(*vulkan.Buffer),
+		weight.(*vulkan.Buffer),
+		biasBuf,
+		rows, width, epsilon,
+		ioDType == Float16,
+		wTag, bTag,
 	)
 }
 

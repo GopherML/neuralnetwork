@@ -54,6 +54,7 @@ type backend interface {
 	encodeTensorLayerNormFloat16(scope, input, weight, bias, result any, rows, width uint32, epsilon float32, weightDType, biasDType uint32) (err error)
 	encodeTensorLayerNormChannelFirst(scope, input, weight, bias, result any, batch, channels, spatial uint32, epsilon float32, weightDType, biasDType uint32, isFloat16 bool) (err error)
 	encodeTensorAddRMSNorm(scope, residualOut, normOut, residual, x, weight any, rows, width uint32, epsilon float32, weightDType uint32, isFloat16 bool) (err error)
+	encodeTensorAddLayerNorm(scope, residualOut, normOut, residual, x, weight, bias any, rows, width uint32, epsilon float32, weightDType, biasDType uint32, isFloat16 bool) (err error)
 	encodeTensorArgMax(scope, input, result any, rows, cols uint32, isFloat16 bool) (err error)
 	encodeTensorBatchNorm(scope, input, scale, bias, mean, variance, result any, batch, channels, spatial uint32, epsilon float32) (err error)
 	encodeTensorBatchNormFloat16(scope, input, scale, bias, mean, variance, result any, batch, channels, spatial uint32, epsilon float32) (err error)
@@ -92,6 +93,7 @@ type backend interface {
 		epsilon float32,
 	) (err error)
 	encodeMatMul(scope, left, right, result any, dimensions matMulDimensions, operation Operation) (err error)
+	encodeMatMulBiasAct(scope, left, right, bias, result any, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType, actType uint32) (err error)
 	commit(scope any) (err error)
 	completed(scope any) (complete bool, err error)
 	wait(scope any) (err error)

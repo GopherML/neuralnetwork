@@ -869,6 +869,36 @@ int nn_metal_scope_encode_matmul_quant(
 	NNMetalMatMulDimensions dimensions,
 	uint32_t weightDType
 );
+int nn_metal_scope_encode_matmul_bias_act(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t cols,
+	uint32_t inner,
+	uint32_t rightTransposed,
+	uint32_t actDType,
+	uint32_t rightDType,
+	uint32_t dstDType,
+	uint32_t actType
+);
+int nn_metal_scope_encode_tensor_add_layernorm(
+	NNMetalScope scope,
+	NNMetalBuffer residualOut,
+	NNMetalBuffer normOut,
+	NNMetalBuffer residual,
+	NNMetalBuffer x,
+	NNMetalBuffer weight,
+	NNMetalBuffer bias,
+	uint32_t rows,
+	uint32_t width,
+	float epsilon,
+	uint32_t weightDType,
+	uint32_t biasDType,
+	uint32_t isFloat16
+);
 int nn_metal_scope_commit(NNMetalScope scope);
 int nn_metal_scope_completed(NNMetalScope scope);
 int nn_metal_scope_wait(NNMetalScope scope);

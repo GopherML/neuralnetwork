@@ -499,6 +499,7 @@ int nn_vk_open(
 
     /* Probe subgroup size, cooperative matrix, and 16-bit capabilities when Vulkan >= 1.1. */
     uint32_t subgroupSize = 0;
+    uint32_t hasSubgroupShuffle = 0U;
     uint32_t hasFloat16 = hasFloat16Ext;
     uint32_t has16BitStorage = has16BitExt;
     uint32_t hasCoopMat = 0U;
@@ -524,6 +525,12 @@ int nn_vk_open(
         props2.pNext = &subgroupProps;
         ctx->vkGetPhysicalDeviceProperties2(chosen, &props2);
         subgroupSize = subgroupProps.subgroupSize;
+        if ((subgroupProps.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0U) {
+            uint32_t wantOps = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+            if ((subgroupProps.supportedOperations & wantOps) == wantOps) {
+                hasSubgroupShuffle = 1U;
+            }
+        }
         if (hasCoopMatKHRExt != 0U) {
             coopMatStages = coopMatProps.cooperativeMatrixSupportedStages;
         }
@@ -898,6 +905,7 @@ int nn_vk_open(
     outInfo->maxStorageBufferRange = chosenProps.limits.maxStorageBufferRange;
     outInfo->minStorageBufferOffsetAlignment = (uint64_t)chosenProps.limits.minStorageBufferOffsetAlignment;
     outInfo->subgroupSize = subgroupSize;
+    outInfo->hasSubgroupShuffle = hasSubgroupShuffle;
     outInfo->hasFloat16 = hasFloat16;
     outInfo->has16BitStorage = has16BitStorage;
     outInfo->hasCooperativeMatrix = hasCoopMat;
