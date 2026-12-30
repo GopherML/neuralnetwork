@@ -309,3 +309,131 @@ func Test_Scope_AddLayerNorm_ValidationAndCPUParity(t *testing.T) {
 		t.Fatal("expected fakeBackend.addLayerNorms > 0")
 	}
 }
+
+func Test_Scope_FusedOps_AdditionalGuardsAndErrors(t *testing.T) {
+	var fb fakeBackend
+	dev := newDevice(&fb, 1<<20)
+	defer func() { _ = dev.Close() }()
+	ctx := context.Background()
+
+	aF32 := requireTensor(t, dev, 3, 4)
+	bF32 := requireTensor(t, dev, 4, 5)
+	bBadShape := requireTensor(t, dev, 6, 5)
+	bI32 := requireTypedTensorTB(t, dev, Int32, 4, 5)
+	dstF32 := requireTensor(t, dev, 3, 5)
+	dstF16 := requireTypedTensorTB(t, dev, Float16, 3, 5)
+	aF16 := requireTypedTensorTB(t, dev, Float16, 3, 4)
+	bF16 := requireTypedTensorTB(t, dev, Float16, 4, 5)
+	biasF32 := requireTensor(t, dev, 5)
+	biasF16 := requireTypedTensorTB(t, dev, Float16, 5)
+	_ = aF32.Upload(make([]float32, 12))
+	_ = bF32.Upload(make([]float32, 20))
+	_ = bBadShape.Upload(make([]float32, 30))
+	_ = bI32.UploadInt32(make([]int32, 20))
+	_ = aF16.UploadBits(make([]uint16, 12))
+	_ = bF16.UploadBits(make([]uint16, 20))
+	_ = biasF32.Upload(make([]float32, 5))
+	_ = biasF16.UploadBits(make([]uint16, 5))
+
+	// Closed scope guards for both MatMulBiasAct and AddLayerNorm.
+	closedSc := requireScope(t, dev)
+	requireError(t, closedSc.Close(), nil)
+	requireError(t, closedSc.MatMulBiasAct(aF32, bF32, biasF32, dstF32, MatMulActivation(99)), ErrClosed)
+	requireError(t, closedSc.MatMulBiasAct(aF32, bF32, biasF32, dstF32, MatMulActivationGELU), ErrClosed)
+
+	// MatMulBiasAct: bias==nil && act==None delegates cleanly to matMul.
+	sc0 := requireScope(t, dev)
+	requireError(t, sc0.MatMulBiasAct(aF32, bF32, nil, dstF32, MatMulActivationNone), nil)
+	requireError(t, sc0.Submit(ctx), nil)
+	requireError(t, sc0.Wait(ctx), nil)
+	requireError(t, sc0.Close(), nil)
+
+	// MatMulBiasAct dtype/shape error branches + encode error poisoning.
+	for _, tc := range []struct {
+		name string
+		fn   func(*Scope) error
+	}{
+		{"f16_bad_right_dtype", func(s *Scope) error { return s.MatMulBiasAct(aF16, bF32, biasF16, dstF16, MatMulActivationGELU) }},
+		{"f32_bad_right_dtype", func(s *Scope) error { return s.MatMulBiasAct(aF32, bI32, biasF32, dstF32, MatMulActivationGELU) }},
+		{"f32_bad_dst_dtype", func(s *Scope) error { return s.MatMulBiasAct(aF32, bF32, biasF16, dstF16, MatMulActivationGELU) }},
+		{"shape_mismatch_nn", func(s *Scope) error { return s.MatMulBiasAct(aF32, bBadShape, biasF32, dstF32, MatMulActivationGELU) }},
+		{"shape_mismatch_nt", func(s *Scope) error {
+			return s.MatMulRightTransposeBiasAct(aF32, bBadShape, biasF32, dstF32, MatMulActivationGELU)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := requireScope(t, dev)
+			defer func() { _ = sc.Close() }()
+			requireError(t, tc.fn(sc), ErrInvalid)
+		})
+	}
+
+	// AddLayerNorm additional error branches: closed scope, nil-state resOut, int32 bias, uninit operands, lease upgrades.
+	const rows, width = 2, 8
+	res := requireTensor(t, dev, rows, width)
+	x := requireTensor(t, dev, rows, width)
+	resOut := requireTensor(t, dev, rows, width)
+	normOut := requireTensor(t, dev, rows, width)
+	uninitRes := requireTensor(t, dev, rows, width)
+	uninitX := requireTensor(t, dev, rows, width)
+	uninitW := requireTensor(t, dev, width)
+	uninitB := requireTensor(t, dev, width)
+	w := requireTensor(t, dev, width)
+	b := requireTensor(t, dev, width)
+	bI32LN := requireTypedTensorTB(t, dev, Int32, width)
+	_ = res.Upload(make([]float32, rows*width))
+	_ = x.Upload(make([]float32, rows*width))
+	_ = w.Upload(make([]float32, width))
+	_ = b.Upload(make([]float32, width))
+	_ = bI32LN.UploadInt32(make([]int32, width))
+
+	requireError(t, closedSc.AddLayerNorm(resOut, normOut, res, x, w, b, 1e-5), ErrClosed)
+
+	// Closed/nil-state residualOut & int32 bias
+	closedTensor := requireTensor(t, dev, rows, width)
+	_ = closedTensor.Close()
+	for _, tc := range []struct {
+		name string
+		fn   func(*Scope) error
+		want error
+	}{
+		{"nil_state_resOut", func(s *Scope) error { return s.AddLayerNorm(&Tensor{}, normOut, res, x, w, b, 1e-5) }, ErrInvalid},
+		{"closed_resOut", func(s *Scope) error { return s.AddLayerNorm(closedTensor, normOut, res, x, w, b, 1e-5) }, ErrClosed},
+		{"closed_normOut", func(s *Scope) error { return s.AddLayerNorm(resOut, closedTensor, res, x, w, b, 1e-5) }, ErrClosed},
+		{"int32_bias", func(s *Scope) error { return s.AddLayerNorm(resOut, normOut, res, x, w, bI32LN, 1e-5) }, ErrInvalid},
+		{"uninit_res", func(s *Scope) error { return s.AddLayerNorm(resOut, normOut, uninitRes, x, w, b, 1e-5) }, ErrUninitialized},
+		{"uninit_x", func(s *Scope) error { return s.AddLayerNorm(resOut, normOut, res, uninitX, w, b, 1e-5) }, ErrUninitialized},
+		{"uninit_w", func(s *Scope) error { return s.AddLayerNorm(resOut, normOut, res, x, uninitW, b, 1e-5) }, ErrUninitialized},
+		{"uninit_b", func(s *Scope) error { return s.AddLayerNorm(resOut, normOut, res, x, w, uninitB, 1e-5) }, ErrUninitialized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := requireScope(t, dev)
+			defer func() { _ = sc.Close() }()
+			requireError(t, tc.fn(sc), tc.want)
+		})
+	}
+
+	// Read-then-write lease promotion inside a single scope for both resOut and normOut.
+	scLease := requireScope(t, dev)
+	requireError(t, scLease.Add(res, x, resOut), nil)
+	requireError(t, scLease.Add(resOut, x, normOut), nil)
+	// Now promote resOut & normOut from read -> write within the same scope via AddLayerNorm.
+	requireError(t, scLease.AddLayerNorm(res, x, res, normOut, w, b, 1e-5), nil)
+	requireError(t, scLease.Submit(ctx), nil)
+	requireError(t, scLease.Wait(ctx), nil)
+	requireError(t, scLease.Close(), nil)
+
+	// Poisoning on backend encode errors.
+	scErr1 := requireScope(t, dev)
+	scErr1.state.commands.(*fakeCommandBuffer).encodeErr = ErrInvalid
+	if err := scErr1.MatMulBiasAct(aF32, bF32, biasF32, dstF32, MatMulActivationGELU); err == nil {
+		t.Fatal("expected matmulBiasAct encode error")
+	}
+	_ = scErr1.Close()
+	scErr2 := requireScope(t, dev)
+	scErr2.state.commands.(*fakeCommandBuffer).encodeErr = ErrInvalid
+	if err := scErr2.AddLayerNorm(resOut, normOut, res, x, w, b, 1e-5); err == nil {
+		t.Fatal("expected AddLayerNorm encode error")
+	}
+	_ = scErr2.Close()
+}
