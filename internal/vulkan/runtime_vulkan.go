@@ -64,7 +64,6 @@ func DefaultRuntime() (*Runtime, error) {
 // scopes, and lock-free compiled SPIR-V pipeline cache.
 type Runtime struct {
 	mu             sync.Mutex
-	queueMu        sync.Mutex // guards ONLY vkQueueSubmit (never vkWaitForFences or memcpy)
 	scopePoolMu    sync.Mutex
 	ctx            *C.nn_vk_context
 	info           DeviceInfo
@@ -576,9 +575,7 @@ func (b *Buffer) UploadBytes(values []byte) error {
 			return fmt.Errorf("vulkan: staging upload record: %s", C.GoString(&st.errBuf[0]))
 		}
 
-		r.queueMu.Lock()
 		rc = C.nn_vk_transfer_submit(r.ctx, C.uint32_t(slotIdx), &st.errBuf[0], errBufLen)
-		r.queueMu.Unlock()
 		if rc != 0 {
 			return fmt.Errorf("vulkan: staging upload submit: %s", C.GoString(&st.errBuf[0]))
 		}
@@ -646,9 +643,7 @@ func (b *Buffer) DownloadBytes(dst []byte) error {
 			return fmt.Errorf("vulkan: staging download record: %s", C.GoString(&st.errBuf[0]))
 		}
 
-		r.queueMu.Lock()
 		rc = C.nn_vk_transfer_submit(r.ctx, C.uint32_t(slotIdx), &st.errBuf[0], errBufLen)
-		r.queueMu.Unlock()
 		if rc != 0 {
 			return fmt.Errorf("vulkan: staging download submit: %s", C.GoString(&st.errBuf[0]))
 		}
@@ -1477,10 +1472,11 @@ func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device
 	qTile := uint32(16)
 	smallHead := spec.SeqQ > 16 && spec.HeadDim <= 64 && spec.ValueDim <= 64
 	if spec.Float16 {
-		if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 128 && spec.ValueDim <= 128 {
-			op = OpSDPACoopMatF16
-			qTile = 32
-		} else if smallHead {
+		// Note: OpSDPACoopMatF16 is intentionally not selected yet. Live NVIDIA
+		// Tesla T4 benchmarks showed sdpa_coopmat_f16.comp runs 2.46x-3.83x slower
+		// than Tier-A OpSDPA32F16 due to 4-warp/SM occupancy (local_size_x=64,
+		// 24 KiB SMEM, 16 coopmat accumulators) and 16-lane bank-conflicted softmax.
+		if smallHead {
 			// Packed 2xFP16 BR_32 uses 14,720 bytes (< 16 KiB) shared memory.
 			op = OpSDPA32F16
 			qTile = 32
@@ -2627,18 +2623,100 @@ func (s *Scope) EncodeGatherRows(src, dst *Buffer, columns uint64, rows []int64,
 		return fmt.Errorf("%w: gather rows dtype conversion (%d -> %d)", ErrUnsupported, srcDType, dstDType)
 	}
 
-	raw := make([]byte, len(rows)*4)
+	// Fast path A: contiguous row slice with matching dtype lowers to a single
+	// inline vkCmdCopyBuffer region copy (zero scratch alloc, zero shader dispatch,
+	// zero PCIe staging transfer).
+	contiguous := true
+	firstRow := rows[0]
 	for i, r := range rows {
 		if r < 0 || r > math.MaxUint32 {
 			return fmt.Errorf("%w: gather row index %d out of uint32 range", ErrInvalid, r)
 		}
+		if r != firstRow+int64(i) {
+			contiguous = false
+		}
+	}
+	if contiguous && srcDType == dstDType {
+		var elemBytes uint64 = 4
+		if srcDType == DTypeFloat16 || srcDType == DTypeBFloat16 {
+			elemBytes = 2
+		}
+		rowBytes := columns * elemBytes
+		srcByteOff := uint64(firstRow) * rowBytes
+		copyBytes := uint64(len(rows)) * rowBytes
+		if srcByteOff+copyBytes <= src.byteSize && copyBytes <= dst.byteSize {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.released || s.cScope == nil {
+				return ErrClosed
+			}
+			if s.committed {
+				return fmt.Errorf("%w: scope already committed", ErrInvalid)
+			}
+			if src.slab == nil || dst.slab == nil {
+				return ErrClosed
+			}
+			rc := C.nn_vk_scope_copy(
+				s.runtime.ctx,
+				s.cScope,
+				C.uint64_t(src.slab.buffer),
+				C.uint64_t(src.offset+srcByteOff),
+				C.uint64_t(dst.slab.buffer),
+				C.uint64_t(dst.offset),
+				C.uint64_t(copyBytes),
+				&s.cgo.errBuf[0],
+				errBufLen,
+			)
+			if rc != 0 {
+				return fmt.Errorf("vulkan: gather rows copy: %s", C.GoString(&s.cgo.errBuf[0]))
+			}
+			return nil
+		}
+	}
+
+	raw := make([]byte, len(rows)*4)
+	for i, r := range rows {
 		binary.LittleEndian.PutUint32(raw[i*4:i*4+4], uint32(r))
 	}
 	rowBuf, err := s.runtime.NewByteBuffer(uint64(len(raw)))
 	if err != nil {
 		return err
 	}
-	if err := rowBuf.UploadBytes(raw); err != nil {
+	if len(raw) <= 65536 {
+		// Fast path B: inline vkCmdUpdateBuffer directly in the scope command buffer
+		// (zero PCIe transfer slot acquisition, zero extra queue submit or fence wait).
+		s.mu.Lock()
+		if s.released || s.cScope == nil {
+			s.mu.Unlock()
+			rowBuf.Release()
+			return ErrClosed
+		}
+		if s.committed {
+			s.mu.Unlock()
+			rowBuf.Release()
+			return fmt.Errorf("%w: scope already committed", ErrInvalid)
+		}
+		if rowBuf.slab == nil {
+			s.mu.Unlock()
+			rowBuf.Release()
+			return ErrClosed
+		}
+		rc := C.nn_vk_scope_update_buffer(
+			s.runtime.ctx,
+			s.cScope,
+			C.uint64_t(rowBuf.slab.buffer),
+			C.uint64_t(rowBuf.offset),
+			unsafe.Pointer(&raw[0]),
+			C.uint64_t(len(raw)),
+			&s.cgo.errBuf[0],
+			errBufLen,
+		)
+		s.mu.Unlock()
+		if rc != 0 {
+			rowBuf.Release()
+			return fmt.Errorf("vulkan: gather rows update buffer: %s", C.GoString(&s.cgo.errBuf[0]))
+		}
+	} else if err := rowBuf.UploadBytes(raw); err != nil {
 		rowBuf.Release()
 		return err
 	}
@@ -2894,8 +2972,8 @@ func (s *Scope) dispatch(op Op, bufs []*Buffer, push []byte, gx, gy, gz uint32) 
 	return nil
 }
 
-// Commit ends command buffer recording outside queueMu and submits the scope
-// once to the compute queue with queueMu guarding ONLY vkQueueSubmit.
+// Commit ends command buffer recording and submits the scope once to the next
+// compute queue (per-queue mutex in C guards ONLY vkQueueSubmit).
 func (s *Scope) Commit() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2911,9 +2989,7 @@ func (s *Scope) Commit() error {
 		return fmt.Errorf("vulkan: commit end: %s", C.GoString(&s.cgo.errBuf[0]))
 	}
 
-	s.runtime.queueMu.Lock()
 	rc = C.nn_vk_scope_submit(s.runtime.ctx, s.cScope, &s.cgo.errBuf[0], errBufLen)
-	s.runtime.queueMu.Unlock()
 	if rc != 0 {
 		return fmt.Errorf("vulkan: commit submit: %s", C.GoString(&s.cgo.errBuf[0]))
 	}

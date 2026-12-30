@@ -14,7 +14,7 @@ typedef struct nn_vk_context nn_vk_context;
 typedef struct nn_vk_scope nn_vk_scope;
 
 #define NN_VK_MAX_COOP_MAT_PROPS 128U
-#define NN_VK_TRANSFER_SLOTS 4U
+#define NN_VK_TRANSFER_SLOTS 8U
 
 typedef struct nn_vk_coop_mat_prop {
     uint32_t mSize;
@@ -168,6 +168,17 @@ int nn_vk_scope_copy(
     uint64_t srcOffset,
     uint64_t dstBuffer,
     uint64_t dstOffset,
+    uint64_t size,
+    char* errBuf,
+    size_t errBufCap
+);
+
+int nn_vk_scope_update_buffer(
+    nn_vk_context* ctx,
+    nn_vk_scope* scope,
+    uint64_t dstBuffer,
+    uint64_t dstOffset,
+    const void* data,
     uint64_t size,
     char* errBuf,
     size_t errBufCap
