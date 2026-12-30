@@ -353,17 +353,18 @@ func (s *Scope) EncodeTensorCast(input, result *Buffer, count, srcDType, dstDTyp
 	if err = s.validateBuffer(result, "cast destination"); err != nil {
 		return err
 	}
-	if input == result || count == 0 || srcDType > 2 || dstDType > 2 || srcDType == dstDType {
+	if input == result || count == 0 || srcDType > 3 || dstDType > 3 || srcDType == dstDType ||
+		(srcDType == 2 && dstDType == 3) || (srcDType == 3 && dstDType == 2) {
 		return errors.New("device: invalid cast destination, count or dtype pair")
 	}
 	var (
 		srcElemBytes uint64 = 2
 		dstElemBytes uint64 = 2
 	)
-	if srcDType == 0 {
+	if srcDType == 0 || srcDType == 3 {
 		srcElemBytes = 4
 	}
-	if dstDType == 0 {
+	if dstDType == 0 || dstDType == 3 {
 		dstElemBytes = 4
 	}
 	if uint64(count)*srcElemBytes != input.bytes || uint64(count)*dstElemBytes != result.bytes {
@@ -752,7 +753,7 @@ func (s *Scope) EncodeTensorBroadcast(left, right, result *Buffer, operation Bro
 	}
 	defer s.mutex.Unlock()
 
-	if operation > BroadcastGreater {
+	if operation > BroadcastLogicalOr {
 		return errors.New("device: unsupported broadcast operation")
 	}
 	if err = s.validateBuffer(left, "broadcast left input"); err != nil {
@@ -765,20 +766,23 @@ func (s *Scope) EncodeTensorBroadcast(left, right, result *Buffer, operation Bro
 		return err
 	}
 	var (
-		elemBytes   uint64 = 4
-		leftCount          = left.count
-		rightCount         = right.count
-		resultCount        = result.count
+		inElemBytes  uint64 = 4
+		outElemBytes uint64 = 4
 	)
-	if spec.Float16 {
-		elemBytes = 2
-		if left.bytes%elemBytes != 0 || right.bytes%elemBytes != 0 || result.bytes%elemBytes != 0 {
-			return errors.New("device: invalid float16 broadcast buffer byte alignment")
+	if spec.Float16 && !spec.Int32 {
+		inElemBytes = 2
+		if !spec.OutInt32 {
+			outElemBytes = 2
 		}
-		leftCount = left.bytes / elemBytes
-		rightCount = right.bytes / elemBytes
-		resultCount = result.bytes / elemBytes
 	}
+	if left.bytes%inElemBytes != 0 || right.bytes%inElemBytes != 0 || result.bytes%outElemBytes != 0 {
+		return errors.New("device: invalid broadcast buffer byte alignment")
+	}
+	var (
+		leftCount   = left.bytes / inElemBytes
+		rightCount  = right.bytes / inElemBytes
+		resultCount = result.bytes / outElemBytes
+	)
 	if left == result || right == result || leftCount == 0 || rightCount == 0 ||
 		spec.Rank == 0 || spec.Rank > 6 || spec.Count == 0 || uint64(spec.Count) != resultCount {
 		return errors.New("device: invalid broadcast destination, rank or buffer length")
@@ -805,6 +809,34 @@ func (s *Scope) EncodeTensorBroadcast(left, right, result *Buffer, operation Bro
 	}
 	if err = s.runtime.backend.encodeTensorBroadcast(s.handle, left.handle, right.handle, result.handle, operation, spec); err != nil {
 		err = fmt.Errorf("device: encode tensor broadcast: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorLogicalNot appends an Int32 elementwise logical NOT (x == 0 ? 1 : 0)
+// into a disjoint destination buffer.
+func (s *Scope) EncodeTensorLogicalNot(input, result *Buffer, count uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "logical not input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "logical not destination"); err != nil {
+		return err
+	}
+	if input == result || count == 0 {
+		return errors.New("device: invalid logical not destination or count")
+	}
+	var bytes = uint64(count) * 4
+	if input.bytes != bytes || result.bytes != bytes {
+		return errors.New("device: logical not buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorLogicalNot(s.handle, input.handle, result.handle, count); err != nil {
+		err = fmt.Errorf("device: encode tensor logical not: %w", err)
 		s.fail(err)
 	}
 	return err
@@ -911,6 +943,43 @@ func (s *Scope) EncodeTensorReduceSum(input, result *Buffer, outer, axisSize, in
 	}
 	if err = s.runtime.backend.encodeTensorReduceSum(s.handle, input.handle, result.handle, outer, axisSize, inner, float16); err != nil {
 		err = fmt.Errorf("device: encode tensor reduce sum: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorReduceSumInt32 appends an Int32 sum reduction over the middle
+// dimension of [outer, axisSize, inner] into a disjoint destination buffer of
+// length outer*inner.
+func (s *Scope) EncodeTensorReduceSumInt32(input, result *Buffer, outer, axisSize, inner uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "reduce sum input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "reduce sum destination"); err != nil {
+		return err
+	}
+	if input == result || outer == 0 || axisSize == 0 || inner == 0 {
+		return errors.New("device: invalid reduce sum destination or dimensions")
+	}
+	var totalIn = uint64(outer) * uint64(axisSize)
+	if totalIn > math.MaxUint32 {
+		return errors.New("device: reduce sum element count exceeds uint32")
+	}
+	totalIn *= uint64(inner)
+	var totalOut = uint64(outer) * uint64(inner)
+	if totalIn > math.MaxUint32 || totalOut > math.MaxUint32 {
+		return errors.New("device: reduce sum element count exceeds uint32")
+	}
+	if input.bytes != totalIn*4 || result.bytes != totalOut*4 {
+		return errors.New("device: reduce sum buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorReduceSumInt32(s.handle, input.handle, result.handle, outer, axisSize, inner); err != nil {
+		err = fmt.Errorf("device: encode tensor reduce sum int32: %w", err)
 		s.fail(err)
 	}
 	return err
@@ -1254,22 +1323,24 @@ func (s *Scope) EncodeTensorWhere(condition, x, y, result *Buffer, spec WhereSpe
 		return err
 	}
 	var (
-		elemBytes   uint64 = 4
-		condCount          = condition.count
-		xCount             = x.count
-		yCount             = y.count
-		resultCount        = result.count
+		dataElemBytes uint64 = 4
+		condElemBytes uint64 = 4
 	)
-	if spec.Float16 {
-		elemBytes = 2
-		if condition.bytes%elemBytes != 0 || x.bytes%elemBytes != 0 || y.bytes%elemBytes != 0 || result.bytes%elemBytes != 0 {
-			return errors.New("device: invalid float16 where buffer byte alignment")
+	if spec.Float16 && !spec.Int32 {
+		dataElemBytes = 2
+		if !spec.CondInt32 {
+			condElemBytes = 2
 		}
-		condCount = condition.bytes / elemBytes
-		xCount = x.bytes / elemBytes
-		yCount = y.bytes / elemBytes
-		resultCount = result.bytes / elemBytes
 	}
+	if condition.bytes%condElemBytes != 0 || x.bytes%dataElemBytes != 0 || y.bytes%dataElemBytes != 0 || result.bytes%dataElemBytes != 0 {
+		return errors.New("device: invalid where buffer byte alignment")
+	}
+	var (
+		condCount   = condition.bytes / condElemBytes
+		xCount      = x.bytes / dataElemBytes
+		yCount      = y.bytes / dataElemBytes
+		resultCount = result.bytes / dataElemBytes
+	)
 	if condition == result || x == result || y == result || condCount == 0 || xCount == 0 || yCount == 0 ||
 		spec.Rank == 0 || spec.Rank > 6 || spec.Count == 0 || uint64(spec.Count) != resultCount {
 		return errors.New("device: invalid where destination, rank or buffer length")

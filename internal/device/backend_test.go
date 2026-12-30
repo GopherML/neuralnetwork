@@ -762,7 +762,15 @@ func (b *testBackend) encodeTensorBroadcast(_, _, _, _ any, _ BroadcastOperation
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorLogicalNot(_, _, _ any, _ uint32) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorReduceSum(_, _, _ any, _, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorReduceSumInt32(_, _, _ any, _, _, _ uint32) (err error) {
 	return b.encodeErr
 }
 

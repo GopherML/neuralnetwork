@@ -11,4 +11,6 @@ type WhereSpec struct {
 	XStrides    [6]uint32
 	YStrides    [6]uint32
 	Float16     bool
+	Int32       bool
+	CondInt32   bool
 }

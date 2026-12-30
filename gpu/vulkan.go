@@ -332,7 +332,14 @@ func (v vulkanCommandBuffer) encodeBroadcast(left, right, destination allocation
 	return v.EncodeBroadcast(left.(*vulkan.Buffer), right.(*vulkan.Buffer), destination.(*vulkan.Buffer), operation, spec)
 }
 
+func (v vulkanCommandBuffer) encodeLogicalNot(input, destination allocation, count uint32) error {
+	return v.EncodeLogicalNot(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), count)
+}
+
 func (v vulkanCommandBuffer) encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) error {
+	if dtype == Int32 {
+		return v.EncodeReduceSumInt32(input.(*vulkan.Buffer), destination.(*vulkan.Buffer), outer, axisSize, inner)
+	}
 	if dtype != Float32 && dtype != Float16 {
 		return vulkanUnsupported(fmt.Sprintf("ReduceSum(%s)", dtype))
 	}

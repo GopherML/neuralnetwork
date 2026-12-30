@@ -172,8 +172,10 @@ const (
 
 	// Binary elementwise (FP16)
 	OpAddF16
+	OpAddF16Vec4
 	OpSubF16
 	OpMulF16
+	OpMulF16Vec4
 	OpDivF16
 	OpSwiGLUF16
 
@@ -195,8 +197,11 @@ const (
 	OpReLUF16
 	OpSigmoidF16
 	OpGELUF16
+	OpGELUF16Vec4
 	OpGELUTanhF16
+	OpGELUTanhF16Vec4
 	OpErfF16
+	OpErfF16Vec4
 	OpExpF16
 	OpSqrtF16
 	OpSiLUF16
@@ -252,6 +257,7 @@ const (
 	// Transpose
 	OpTranspose2DU32
 	OpTranspose2DU16
+	OpTransposeVec4
 	OpTransposeGeneralU32
 	OpTransposeGeneralU16
 
@@ -259,6 +265,8 @@ const (
 	OpLayerNormF32
 	OpLayerNormF32Mixed
 	OpLayerNormF16
+	OpLayerNormVec4F32
+	OpLayerNormVec4F16
 	OpLayerNormCFF32
 	OpLayerNormCFF32Mixed
 	OpLayerNormCFF16
@@ -283,11 +291,19 @@ const (
 	OpKVAppendF32
 	OpKVAppendF16
 
-	// Broadcast, AddRowVector, Scale, Concat, SliceAxis, Clip, Where, Cast
+	// Broadcast, LogicalNot, AddRowVector, Scale, Concat, SliceAxis, Clip, Where, Cast
 	OpBroadcastF32
 	OpBroadcastF16
+	OpBroadcastRowVec4F32
+	OpBroadcastRowVec4F16
+	OpBroadcastCmpF32I32
+	OpBroadcastCmpF16I32
+	OpBroadcastI32
+	OpLogicalNotI32
 	OpAddRowVectorF32
 	OpAddRowVectorF16
+	OpAddRowVectorVec4F32
+	OpAddRowVectorVec4F16
 	OpScaleF32
 	OpScaleF16
 	OpConcatU32
@@ -298,6 +314,9 @@ const (
 	OpClipF16
 	OpWhereF32
 	OpWhereF16
+	OpWhereCondI32F32
+	OpWhereCondI32F16
+	OpWhereI32
 	OpCastF32ToF16
 	OpCastF16ToF32
 	OpCastF32ToBF16
@@ -306,6 +325,8 @@ const (
 	OpCastBF16ToF16
 	OpCastI32ToF32
 	OpCastF32ToI32
+	OpCastI32ToF16
+	OpCastF16ToI32
 
 	// Wave V2-B: Vision & Convolution Suite
 	OpConv2DGemmF32
@@ -360,8 +381,10 @@ const (
 	OpTileU16
 	OpReduceSumLastF32
 	OpReduceSumLastF16
+	OpReduceSumLastI32
 	OpReduceSumStridedF32
 	OpReduceSumStridedF16
+	OpReduceSumStridedI32
 	OpReduceMinMaxLastF32
 	OpReduceMinMaxLastF16
 	OpReduceMinMaxStridedF32

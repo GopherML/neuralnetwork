@@ -1,5 +1,207 @@
 #version 450
 
+#if defined(MODE_VEC4)
+// Vectorized last-axis LayerNorm over [rows, width] for homogeneous F32 or F16
+// tensors with width % 4 == 0. Uses 4x vectorized loads/stores (vec4 for F32,
+// uvec2 = 4xFP16 for F16), single-read register caching for width <= 512, and
+// 1-warp (32-thread) 2-barrier disjoint shared-memory reduction (256 bytes smem).
+// Pure Tier-A Vulkan 1.2: zero 16-bit capability required.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef USE_F16
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    uvec2 inData[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    uvec2 weightData[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    uvec2 biasData[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    uvec2 outData[];
+};
+vec4 loadVec4(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+uvec2 storeVec4(vec4 v) {
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+float loadFirst(uvec2 p) {
+    return unpackHalf2x16(p.x).x;
+}
+#else
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    vec4 inData[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
+    vec4 weightData[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer BiasBuf {
+    vec4 biasData[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    vec4 outData[];
+};
+vec4 loadVec4(vec4 v) {
+    return v;
+}
+vec4 storeVec4(vec4 v) {
+    return v;
+}
+float loadFirst(vec4 v) {
+    return v.x;
+}
+#endif
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint width;    // element count (multiple of 4)
+    float epsilon;
+    uint hasBias;
+    uint gridX;
+} pc;
+
+shared float sSum[32];
+shared float sVar[32];
+
+float reduceSum32(uint tid, float val) {
+    sSum[tid] = val;
+    barrier();
+    float a0 = ((sSum[0]  + sSum[1])  + (sSum[2]  + sSum[3]))  + ((sSum[4]  + sSum[5])  + (sSum[6]  + sSum[7]));
+    float a1 = ((sSum[8]  + sSum[9])  + (sSum[10] + sSum[11])) + ((sSum[12] + sSum[13]) + (sSum[14] + sSum[15]));
+    float a2 = ((sSum[16] + sSum[17]) + (sSum[18] + sSum[19])) + ((sSum[20] + sSum[21]) + (sSum[22] + sSum[23]));
+    float a3 = ((sSum[24] + sSum[25]) + (sSum[26] + sSum[27])) + ((sSum[28] + sSum[29]) + (sSum[30] + sSum[31]));
+    return (a0 + a1) + (a2 + a3);
+}
+
+float reduceVar32(uint tid, float val) {
+    sVar[tid] = val;
+    barrier();
+    float a0 = ((sVar[0]  + sVar[1])  + (sVar[2]  + sVar[3]))  + ((sVar[4]  + sVar[5])  + (sVar[6]  + sVar[7]));
+    float a1 = ((sVar[8]  + sVar[9])  + (sVar[10] + sVar[11])) + ((sVar[12] + sVar[13]) + (sVar[14] + sVar[15]));
+    float a2 = ((sVar[16] + sVar[17]) + (sVar[18] + sVar[19])) + ((sVar[20] + sVar[21]) + (sVar[22] + sVar[23]));
+    float a3 = ((sVar[24] + sVar[25]) + (sVar[26] + sVar[27])) + ((sVar[28] + sVar[29]) + (sVar[30] + sVar[31]));
+    return (a0 + a1) + (a2 + a3);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint widthVec = pc.width >> 2u;
+    uint start = row * widthVec;
+    float x0 = loadFirst(inData[start]);
+    float invW = 1.0 / float(pc.width);
+
+    if (widthVec <= 128u) {
+        vec4 r0 = vec4(0.0);
+        vec4 r1 = vec4(0.0);
+        vec4 r2 = vec4(0.0);
+        vec4 r3 = vec4(0.0);
+        bool has0 = (tid < widthVec);
+        bool has1 = (tid + 32u < widthVec);
+        bool has2 = (tid + 64u < widthVec);
+        bool has3 = (tid + 96u < widthVec);
+        float localSum = 0.0;
+        if (has0) {
+            r0 = loadVec4(inData[start + tid]) - vec4(x0);
+            localSum += (r0.x + r0.y) + (r0.z + r0.w);
+        }
+        if (has1) {
+            r1 = loadVec4(inData[start + tid + 32u]) - vec4(x0);
+            localSum += (r1.x + r1.y) + (r1.z + r1.w);
+        }
+        if (has2) {
+            r2 = loadVec4(inData[start + tid + 64u]) - vec4(x0);
+            localSum += (r2.x + r2.y) + (r2.z + r2.w);
+        }
+        if (has3) {
+            r3 = loadVec4(inData[start + tid + 96u]) - vec4(x0);
+            localSum += (r3.x + r3.y) + (r3.z + r3.w);
+        }
+        float shiftedMean = reduceSum32(tid, localSum) * invW;
+
+        float localVar = 0.0;
+        if (has0) {
+            r0 -= vec4(shiftedMean);
+            localVar += dot(r0, r0);
+        }
+        if (has1) {
+            r1 -= vec4(shiftedMean);
+            localVar += dot(r1, r1);
+        }
+        if (has2) {
+            r2 -= vec4(shiftedMean);
+            localVar += dot(r2, r2);
+        }
+        if (has3) {
+            r3 -= vec4(shiftedMean);
+            localVar += dot(r3, r3);
+        }
+        float invStd = inversesqrt(reduceVar32(tid, localVar) * invW + pc.epsilon);
+
+        if (has0) {
+            vec4 y0 = (r0 * invStd) * loadVec4(weightData[tid]);
+            if (pc.hasBias != 0u) {
+                y0 += loadVec4(biasData[tid]);
+            }
+            outData[start + tid] = storeVec4(y0);
+        }
+        if (has1) {
+            uint i1 = tid + 32u;
+            vec4 y1 = (r1 * invStd) * loadVec4(weightData[i1]);
+            if (pc.hasBias != 0u) {
+                y1 += loadVec4(biasData[i1]);
+            }
+            outData[start + i1] = storeVec4(y1);
+        }
+        if (has2) {
+            uint i2 = tid + 64u;
+            vec4 y2 = (r2 * invStd) * loadVec4(weightData[i2]);
+            if (pc.hasBias != 0u) {
+                y2 += loadVec4(biasData[i2]);
+            }
+            outData[start + i2] = storeVec4(y2);
+        }
+        if (has3) {
+            uint i3 = tid + 96u;
+            vec4 y3 = (r3 * invStd) * loadVec4(weightData[i3]);
+            if (pc.hasBias != 0u) {
+                y3 += loadVec4(biasData[i3]);
+            }
+            outData[start + i3] = storeVec4(y3);
+        }
+        return;
+    }
+
+    float localSum = 0.0;
+    for (uint i = tid; i < widthVec; i += 32u) {
+        vec4 v = loadVec4(inData[start + i]) - vec4(x0);
+        localSum += (v.x + v.y) + (v.z + v.w);
+    }
+    float shiftedMean = reduceSum32(tid, localSum) * invW;
+
+    float localVar = 0.0;
+    for (uint i = tid; i < widthVec; i += 32u) {
+        vec4 d = (loadVec4(inData[start + i]) - vec4(x0)) - vec4(shiftedMean);
+        localVar += dot(d, d);
+    }
+    float invStd = inversesqrt(reduceVar32(tid, localVar) * invW + pc.epsilon);
+
+    for (uint i = tid; i < widthVec; i += 32u) {
+        vec4 d = (loadVec4(inData[start + i]) - vec4(x0)) - vec4(shiftedMean);
+        vec4 y = (d * invStd) * loadVec4(weightData[i]);
+        if (pc.hasBias != 0u) {
+            y += loadVec4(biasData[i]);
+        }
+        outData[start + i] = storeVec4(y);
+    }
+}
+#else
+
 #if defined(USE_F16) || defined(MIXED_WB)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -136,3 +338,4 @@ void main() {
         outData[start + i] = STORE_IO(outVal);
     }
 }
+#endif

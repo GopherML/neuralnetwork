@@ -151,7 +151,15 @@ func (unavailableBackend) encodeTensorBroadcast(any, any, any, any, BroadcastOpe
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorLogicalNot(any, any, any, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorReduceSum(any, any, any, uint32, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorReduceSumInt32(any, any, any, uint32, uint32, uint32) (err error) {
 	return ErrUnavailable
 }
 

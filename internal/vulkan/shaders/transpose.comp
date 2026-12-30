@@ -1,5 +1,49 @@
 #version 450
 
+#if defined(MODE_VEC4)
+// Vectorized 16-byte (uvec4) inner-contiguous N-D transpose (rank 2..6).
+// Copies 4xFP32/I32 or 8xFP16/BF16 per thread when the innermost axis is
+// contiguous (inStride[rank-1] == 1 && outStride[rank-1] == 1) and 16-byte aligned.
+// Pure uvec4 storage: zero 16-bit capability required (Tier-A Vulkan 1.2).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    uvec4 src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    uvec4 dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint rank;
+    uint countVec;
+    uint gridX;
+    uint pad;
+    uint outStrides[6];
+    uint inStrides[6];
+} pc;
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint idx = wg * 256u + gl_LocalInvocationID.x;
+    if (idx >= pc.countVec) {
+        return;
+    }
+    uint rem = idx;
+    uint inIdx = 0u;
+    uint outerRank = pc.rank - 1u;
+    for (uint d = 0u; d < outerRank; ++d) {
+        uint stride = pc.outStrides[d];
+        uint coord = rem / stride;
+        rem -= coord * stride;
+        inIdx += coord * pc.inStrides[d];
+    }
+    inIdx += rem;
+    dst[idx] = src[inIdx];
+}
+#else
+
 #ifdef USE_U16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -73,4 +117,5 @@ void main() {
     }
     dst[idx] = STORE_RAW(LOAD_RAW(src[inIdx]));
 }
+#endif
 #endif

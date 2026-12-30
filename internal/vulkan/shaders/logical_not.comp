@@ -1,0 +1,24 @@
+#version 450
+
+// Elementwise logical NOT on Int32 mask tensors: x == 0 ? 1 : 0.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    int src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    int dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint count;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    dst[idx] = (src[idx] == 0) ? 1 : 0;
+}
