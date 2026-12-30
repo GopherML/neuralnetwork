@@ -245,7 +245,7 @@ func TestVulkanRuntimeV045KernelsDirect(t *testing.T) {
 					RightBatchStrides: [4]uint32{K * N, 0, 0, 0},
 				}
 				if err = sc.EncodeBatchedMatMul(tc.a, tc.b, tc.c, spec); err != nil {
-					if !rt.DeviceInfo().HasCooperativeMatrix && tc.name == "f16_f32" && errors.Is(err, ErrUnsupported) {
+					if !rt.hasCoopMatFP16 && tc.name == "f16_f32" && errors.Is(err, ErrUnsupported) {
 						continue
 					}
 					t.Fatalf("EncodeBatchedMatMul %s transB=%v: %v", tc.name, transB, err)
