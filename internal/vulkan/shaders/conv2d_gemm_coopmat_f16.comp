@@ -7,6 +7,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
+#ifdef IN_F32
+#define IN_T float
+#define LOAD_IN(v) float16_t(v)
+#else
+#define IN_T float16_t
+#define LOAD_IN(v) (v)
+#endif
+
 #ifdef OUT_F16
 #define OUT_T float16_t
 #define STORE_OUT(v) float16_t(v)
@@ -19,22 +27,15 @@ layout(constant_id = 0) const uint COOP_M = 16u;
 layout(constant_id = 1) const uint COOP_N = 16u;
 layout(constant_id = 2) const uint COOP_K = 16u;
 
-// Tier-B VK_KHR_cooperative_matrix Implicit-GEMM NCHW Conv2D (FP16 x FP16 -> FP32 accum -> FP16/FP32 out).
+// Tier-B VK_KHR_cooperative_matrix Implicit-GEMM NCHW Conv2D
+// Supports FP16->FP16, FP16->FP32, and W16A32 (FP32 input x FP16 weight -> FP32 output).
+// Zero integer division inside the inner K-tile loop (dedicated 1x1 fast path + incremental
+// (ic, kh, kw) stepping for general kernels) + shared-memory bias cache per workgroup.
 // Supports Turing sm_75+ shapes via specialization constants: 16x16x16, 16x8x16, 16x8x8.
-// Push constants (80 bytes) and bindings (0..3) match conv2d_gemm.comp.
-//
-// Workgroup tile: BM=64 (spatial outH*outW), BN=64 (outChannels/groups), BK=32 (kTotal)
-// using 4 subgroups (128 threads, 2x2 warp grid).
-//
-// Shared memory per workgroup (<= 24 KB):
-//   tileA: 64 * 40 * 2 = 5,120 bytes (implicit im2col [BM, BK], 16-byte aligned)
-//   tileB: 64 * 40 * 2 = 5,120 bytes (weights [BN, BK] loaded column-major, 16-byte aligned)
-//   tileC:  4 * 256 * 4 = 4,096 bytes (per-subgroup FP32 epilogue staging)
-//   Total = 14,336 bytes (14.0 KB <= 24 KB).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
-    float16_t inData[];
+    IN_T inData[];
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer WeightBuf {
@@ -81,6 +82,7 @@ const uint TILE_B_STRIDE = 40u;
 shared float16_t tileA[BM * TILE_A_STRIDE];
 shared float16_t tileB[BN * TILE_B_STRIDE];
 shared float tileC[4u * 256u];
+shared float sBias[BN];
 
 float loadBias(uint idx, uint dtype) {
     if (dtype == 1u) {
@@ -117,12 +119,14 @@ void storeAccTile(
     uint wGroupOcBase,
     uint outChannelsPerGroup,
     uint outSpatial,
+    uint baseCol,
     uint tileRowBase,
     uint tileColBase
 ) {
     coopMatStore(acc, tileC, cBase, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     uint elemCount = COOP_M * COOP_N;
+    uint localColBase = tileColBase - baseCol;
     for (uint idx = laneId; idx < elemCount; idx += 32u) {
         // Iterate r fastest so consecutive lanes coalesce NCHW spatial stores.
         uint c = idx / COOP_M;
@@ -133,9 +137,11 @@ void storeAccTile(
             uint oc = wGroupOcBase + gc;
             float val = tileC[cBase + r * COOP_N + c];
             if (pc.hasBias != 0u) {
-                val += loadBias(oc, pc.biasDType);
+                val += sBias[localColBase + c];
             }
-            val = activate(val, pc.activation);
+            if (pc.activation != 0u) {
+                val = activate(val, pc.activation);
+            }
             outData[(outBatchBase + oc) * outSpatial + gr] = STORE_OUT(val);
         }
     }
@@ -166,6 +172,16 @@ void main() {
     uint warpRow = (warpId >> 1u) * 32u;
     uint warpCol = (warpId & 1u) * 32u;
 
+    uint inBatchGroupBase = (nBatch * pc.inChannels + g * inChannelsPerGroup) * inSpatial;
+    uint wGroupOcBase = g * outChannelsPerGroup;
+    uint outBatchBase = nBatch * pc.outChannels;
+
+    // Cache output channel biases once per workgroup.
+    if (pc.hasBias != 0u && tid < BN) {
+        uint gc = baseCol + tid;
+        sBias[tid] = (gc < outChannelsPerGroup) ? loadBias(wGroupOcBase + gc, pc.biasDType) : 0.0;
+    }
+
     // Precompute spatial sampling base coordinates for tileA loader (64 threads along M, 2 along K).
     uint aRow = tid & 63u;
     uint aKBase = tid >> 6u;
@@ -180,14 +196,14 @@ void main() {
     uint bK = tid & 31u;
     uint bNBase = tid >> 5u;
 
-    uint inBatchGroupBase = (nBatch * pc.inChannels + g * inChannelsPerGroup) * inSpatial;
-    uint wGroupOcBase = g * outChannelsPerGroup;
-    uint outBatchBase = nBatch * pc.outChannels;
-
     int iInH = int(pc.inH);
     int iInW = int(pc.inW);
     int iDilH = int(pc.dilationH);
     int iDilW = int(pc.dilationW);
+
+    bool is1x1 = (pc.kernelH == 1u && pc.kernelW == 1u);
+    bool valid1x1 = validR && (baseH >= 0 && baseH < iInH && baseW >= 0 && baseW < iInW);
+    uint inPix1x1 = valid1x1 ? (inBatchGroupBase + uint(baseH) * pc.inW + uint(baseW)) : 0u;
 
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> acc00 =
         coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
@@ -206,23 +222,53 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> acc13 =
         coopmat<float, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0.0);
 
+    // Incremental (ic, kh, kw) tracker for general kernels (eliminates 32 idiv/tile).
+    uint icCur = 0u;
+    uint khCur = 0u;
+    uint kwCur = 0u;
+    if (!is1x1 && aKBase < kTotal) {
+        icCur = aKBase / kernelSpatial;
+        uint rem0 = aKBase - icCur * kernelSpatial;
+        khCur = rem0 / pc.kernelW;
+        kwCur = rem0 - khCur * pc.kernelW;
+    }
+
     for (uint kTile = 0u; kTile < kTotal; kTile += BK) {
-        // Implicit im2col load of A[BM, BK] into tileA (uniform k across each warp for coalesced spatial loads).
-        for (uint kOff = aKBase; kOff < BK; kOff += 2u) {
-            uint ak = kTile + kOff;
-            float16_t aVal = float16_t(0.0);
-            if (validR && ak < kTotal) {
-                uint ic = ak / kernelSpatial;
-                uint kRem = ak - ic * kernelSpatial;
-                uint kh = kRem / pc.kernelW;
-                uint kw = kRem - kh * pc.kernelW;
-                int ih = baseH + int(kh) * iDilH;
-                int iw = baseW + int(kw) * iDilW;
-                if (ih >= 0 && ih < iInH && iw >= 0 && iw < iInW) {
-                    aVal = inData[inBatchGroupBase + ic * inSpatial + uint(ih) * pc.inW + uint(iw)];
+        if (is1x1) {
+            // Fast 1x1 path: zero divisions, single linear channel stride.
+            uint rowBase = aRow * TILE_A_STRIDE;
+            for (uint kOff = aKBase; kOff < BK; kOff += 2u) {
+                uint ak = kTile + kOff;
+                tileA[rowBase + kOff] = (valid1x1 && ak < kTotal)
+                    ? LOAD_IN(inData[inPix1x1 + ak * inSpatial])
+                    : float16_t(0.0);
+            }
+        } else {
+            // General kernel path: zero divisions inside kOff loop via incremental (ic, kh, kw).
+            uint rowBase = aRow * TILE_A_STRIDE;
+            for (uint kOff = aKBase; kOff < BK; kOff += 2u) {
+                uint ak = kTile + kOff;
+                float16_t aVal = float16_t(0.0);
+                if (validR && ak < kTotal) {
+                    int ih = baseH + int(khCur) * iDilH;
+                    int iw = baseW + int(kwCur) * iDilW;
+                    if (ih >= 0 && ih < iInH && iw >= 0 && iw < iInW) {
+                        aVal = LOAD_IN(inData[inBatchGroupBase + icCur * inSpatial + uint(ih) * pc.inW + uint(iw)]);
+                    }
+                }
+                tileA[rowBase + kOff] = aVal;
+
+                // Advance (icCur, khCur, kwCur) by 2 steps without integer division.
+                kwCur += 2u;
+                while (kwCur >= pc.kernelW) {
+                    kwCur -= pc.kernelW;
+                    khCur += 1u;
+                    if (khCur >= pc.kernelH) {
+                        khCur = 0u;
+                        icCur += 1u;
+                    }
                 }
             }
-            tileA[aRow * TILE_A_STRIDE + kOff] = aVal;
         }
 
         // Coalesced, zero-padded load of W[BN, BK] into tileB.
@@ -270,14 +316,14 @@ void main() {
     }
 
     uint cBase = warpId * 256u;
-    storeAccTile(acc00, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow, baseCol + warpCol);
-    storeAccTile(acc01, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow, baseCol + warpCol + COOP_N);
-    storeAccTile(acc10, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow + COOP_M, baseCol + warpCol);
-    storeAccTile(acc11, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow + COOP_M, baseCol + warpCol + COOP_N);
+    storeAccTile(acc00, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow, baseCol + warpCol);
+    storeAccTile(acc01, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow, baseCol + warpCol + COOP_N);
+    storeAccTile(acc10, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow + COOP_M, baseCol + warpCol);
+    storeAccTile(acc11, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow + COOP_M, baseCol + warpCol + COOP_N);
     if (2u * COOP_N < 32u) {
-        storeAccTile(acc02, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow, baseCol + warpCol + 2u * COOP_N);
-        storeAccTile(acc03, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow, baseCol + warpCol + 3u * COOP_N);
-        storeAccTile(acc12, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow + COOP_M, baseCol + warpCol + 2u * COOP_N);
-        storeAccTile(acc13, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseRow + warpRow + COOP_M, baseCol + warpCol + 3u * COOP_N);
+        storeAccTile(acc02, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow, baseCol + warpCol + 2u * COOP_N);
+        storeAccTile(acc03, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow, baseCol + warpCol + 3u * COOP_N);
+        storeAccTile(acc12, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow + COOP_M, baseCol + warpCol + 2u * COOP_N);
+        storeAccTile(acc13, cBase, laneId, outBatchBase, wGroupOcBase, outChannelsPerGroup, outSpatial, baseCol, baseRow + warpRow + COOP_M, baseCol + warpCol + 3u * COOP_N);
     }
 }

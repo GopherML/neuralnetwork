@@ -1079,6 +1079,25 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	if err != nil {
 		return err
 	}
+	// Upgrade aligned Tier-B CoopMat MatMul shapes (K%8==0, N%8==0) to the 128-bit
+	// vectorized + software-pipelined uvec4/vec4 Tensor Core fast-path.
+	if s.runtime.hasCoopMatFP16 && k%8 == 0 && n%8 == 0 &&
+		left.offset%16 == 0 && right.offset%16 == 0 && dst.offset%16 == 0 {
+		switch op {
+		case OpMatMulCoopMatF16:
+			op = OpMatMulCoopMatV4F16
+		case OpMatMulNTCoopMatF16:
+			op = OpMatMulNTCoopMatV4F16
+		case OpMatMulCoopMatF16F32:
+			op = OpMatMulCoopMatV4F16F32
+		case OpMatMulNTCoopMatF16F32:
+			op = OpMatMulNTCoopMatV4F16F32
+		case OpMatMulCoopMatF32F16F32:
+			op = OpMatMulCoopMatV4F32F16F32
+		case OpMatMulNTCoopMatF32F16F32:
+			op = OpMatMulNTCoopMatV4F32F16F32
+		}
+	}
 
 	var push [12]byte
 	binary.LittleEndian.PutUint32(push[0:4], m)
@@ -1472,11 +1491,16 @@ func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device
 	qTile := uint32(16)
 	smallHead := spec.SeqQ > 16 && spec.HeadDim <= 64 && spec.ValueDim <= 64
 	if spec.Float16 {
-		// Note: OpSDPACoopMatF16 is intentionally not selected yet. Live NVIDIA
-		// Tesla T4 benchmarks showed sdpa_coopmat_f16.comp runs 2.46x-3.83x slower
-		// than Tier-A OpSDPA32F16 due to 4-warp/SM occupancy (local_size_x=64,
-		// 24 KiB SMEM, 16 coopmat accumulators) and 16-lane bank-conflicted softmax.
-		if smallHead {
+		if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 32 && spec.ValueDim <= 32 {
+			op = OpSDPACoopMatD32F16
+			qTile = 64
+		} else if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 64 && spec.ValueDim <= 64 {
+			op = OpSDPACoopMatD64F16
+			qTile = 64
+		} else if s.runtime.hasCoopMatFP16 && spec.HeadDim <= 128 && spec.ValueDim <= 128 {
+			op = OpSDPACoopMatF16
+			qTile = 32
+		} else if smallHead {
 			// Packed 2xFP16 BR_32 uses 14,720 bytes (< 16 KiB) shared memory.
 			op = OpSDPA32F16
 			qTile = 32
@@ -1601,6 +1625,65 @@ func (s *Scope) EncodeKVAppend(keys, values, target *Buffer, plane, prefix uint3
 	binary.LittleEndian.PutUint32(push[8:12], count)
 	groups := (count + 255) / 256
 	return s.dispatch(op, []*Buffer{keys, values, target}, push[:], groups, 1, 1)
+}
+
+// EncodeAddRMSNorm records fused residual addition + last-axis RMSNorm in a single dispatch.
+func (s *Scope) EncodeAddRMSNorm(residualOut, normOut, residual, x, weight *Buffer, rows, width uint32, epsilon float32, ioF16 bool, weightDType uint32) error {
+	if residualOut == nil || normOut == nil || residual == nil || x == nil || weight == nil {
+		return fmt.Errorf("%w: nil AddRMSNorm buffer", ErrInvalid)
+	}
+	if rows == 0 || width == 0 {
+		return nil
+	}
+	w16 := weightDType == DTypeFloat16 || weightDType == DTypeBFloat16
+	var op Op
+	switch {
+	case ioF16 && w16:
+		op = OpAddRMSNormF16W16
+	case ioF16:
+		op = OpAddRMSNormF16
+	case w16:
+		op = OpAddRMSNormF32W16
+	default:
+		op = OpAddRMSNormF32
+	}
+	var push [16]byte
+	binary.LittleEndian.PutUint32(push[0:4], rows)
+	binary.LittleEndian.PutUint32(push[4:8], width)
+	binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(epsilon))
+	binary.LittleEndian.PutUint32(push[12:16], weightDType)
+	return s.dispatch(op, []*Buffer{residual, x, weight, residualOut, normOut}, push[:], rows, 1, 1)
+}
+
+// EncodeQKVRoPEAppendKV records fused packed-QKV split, pairwise RoPE, and KV cache append.
+func (s *Scope) EncodeQKVRoPEAppendKV(packedQKV, cosine, sine, qDestination, kvCache *Buffer, spec device.QKVRoPEAppendKVSpec) error {
+	if packedQKV == nil || cosine == nil || sine == nil || qDestination == nil || kvCache == nil {
+		return fmt.Errorf("%w: nil QKVRoPEAppendKV buffer", ErrInvalid)
+	}
+	if spec.Rows == 0 || spec.HeadWidth == 0 {
+		return nil
+	}
+	if spec.HeadWidth%2 != 0 || spec.Plane%2 != 0 {
+		return fmt.Errorf("%w: QKVRoPEAppendKV requires even headWidth=%d and plane=%d", ErrInvalid, spec.HeadWidth, spec.Plane)
+	}
+	halfHead := spec.HeadWidth / 2
+	totalHeads := spec.QHeads + 2*spec.KVHeads
+	op := OpQKVRoPEAppendKVF32
+	if spec.CacheFloat16 {
+		op = OpQKVRoPEAppendKVF16
+	}
+	var push [28]byte
+	binary.LittleEndian.PutUint32(push[0:4], spec.Rows)
+	binary.LittleEndian.PutUint32(push[4:8], spec.QHeads)
+	binary.LittleEndian.PutUint32(push[8:12], spec.KVHeads)
+	binary.LittleEndian.PutUint32(push[12:16], halfHead)
+	binary.LittleEndian.PutUint32(push[16:20], spec.Position)
+	binary.LittleEndian.PutUint32(push[20:24], spec.TableOffset)
+	binary.LittleEndian.PutUint32(push[24:28], spec.Plane/2)
+	gx := (halfHead + 15) / 16
+	gy := (totalHeads + 3) / 4
+	gz := spec.Rows
+	return s.dispatch(op, []*Buffer{packedQKV, cosine, sine, qDestination, kvCache}, push[:], gx, gy, gz)
 }
 
 // EncodeBroadcast records a multidirectional rank 1..6 binary broadcast dispatch.
@@ -2064,6 +2147,9 @@ func (s *Scope) EncodeConv2D(input, weights, bias, dst *Buffer, spec device.Conv
 	} else {
 		if useDirect {
 			op = OpConv2DDirectF32Mixed
+		} else if s.runtime.hasCoopMatFP16 && weightDType == DTypeFloat16 && spec.Groups == 1 {
+			op = OpConv2DGemmCoopMatF32F16F32
+			gemmTileSize = 64
 		} else {
 			op = OpConv2DGemmF32Mixed
 		}
