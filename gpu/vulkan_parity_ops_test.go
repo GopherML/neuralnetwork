@@ -181,7 +181,7 @@ func TestVulkanQKVRoPEAppendKVParity(t *testing.T) {
 			for _, st := range steps {
 				packedVals := make([]float32, int(st.rows)*totalH*headWidth)
 				for i := range packedVals {
-					packedVals[i] = float32(((i*11 + int(st.pos)*7) % 31 - 15)) * 0.1
+					packedVals[i] = float32(((i*11+int(st.pos)*7)%31 - 15)) * 0.1
 				}
 				packedT := requireTensor(t, dev, st.rows, int64(totalH*headWidth))
 				qFused := requireTensor(t, dev, st.rows, qWidth)
