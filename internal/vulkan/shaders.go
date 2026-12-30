@@ -22,11 +22,13 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpFillF16: {file: "shaders/fill_f16.spv", bindings: 1, needs16Bit: true},
 
 	// Binary elementwise (FP32)
-	OpAdd:    {file: "shaders/add_f32.spv", bindings: 3},
-	OpSub:    {file: "shaders/sub_f32.spv", bindings: 3},
-	OpMul:    {file: "shaders/mul_f32.spv", bindings: 3},
-	OpDiv:    {file: "shaders/div_f32.spv", bindings: 3},
-	OpSwiGLU: {file: "shaders/swiglu_f32.spv", bindings: 3},
+	OpAdd:     {file: "shaders/add_f32.spv", bindings: 3},
+	OpAddVec4: {file: "shaders/add_f32_v4.spv", bindings: 3},
+	OpSub:     {file: "shaders/sub_f32.spv", bindings: 3},
+	OpMul:     {file: "shaders/mul_f32.spv", bindings: 3},
+	OpMulVec4: {file: "shaders/mul_f32_v4.spv", bindings: 3},
+	OpDiv:     {file: "shaders/div_f32.spv", bindings: 3},
+	OpSwiGLU:  {file: "shaders/swiglu_f32.spv", bindings: 3},
 
 	// Binary elementwise (FP16)
 	OpAddF16:     {file: "shaders/add_f16.spv", bindings: 3, needs16Bit: true},
@@ -38,18 +40,21 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpSwiGLUF16:  {file: "shaders/swiglu_f16.spv", bindings: 3, needs16Bit: true},
 
 	// Unary elementwise (FP32)
-	OpReLU:     {file: "shaders/relu_f32.spv", bindings: 2},
-	OpSigmoid:  {file: "shaders/sigmoid_f32.spv", bindings: 2},
-	OpGELU:     {file: "shaders/gelu_f32.spv", bindings: 2},
-	OpGELUTanh: {file: "shaders/gelu_tanh_f32.spv", bindings: 2},
-	OpErf:      {file: "shaders/erf_f32.spv", bindings: 2},
-	OpExp:      {file: "shaders/exp_f32.spv", bindings: 2},
-	OpSqrt:     {file: "shaders/sqrt_f32.spv", bindings: 2},
-	OpSiLU:     {file: "shaders/silu_f32.spv", bindings: 2},
-	OpTanh:     {file: "shaders/tanh_f32.spv", bindings: 2},
-	OpAbs:      {file: "shaders/abs_f32.spv", bindings: 2},
-	OpSin:      {file: "shaders/sin_f32.spv", bindings: 2},
-	OpCos:      {file: "shaders/cos_f32.spv", bindings: 2},
+	OpReLU:         {file: "shaders/relu_f32.spv", bindings: 2},
+	OpSigmoid:      {file: "shaders/sigmoid_f32.spv", bindings: 2},
+	OpGELU:         {file: "shaders/gelu_f32.spv", bindings: 2},
+	OpGELUVec4:     {file: "shaders/gelu_f32_v4.spv", bindings: 2},
+	OpGELUTanh:     {file: "shaders/gelu_tanh_f32.spv", bindings: 2},
+	OpGELUTanhVec4: {file: "shaders/gelu_tanh_f32_v4.spv", bindings: 2},
+	OpErf:          {file: "shaders/erf_f32.spv", bindings: 2},
+	OpErfVec4:      {file: "shaders/erf_f32_v4.spv", bindings: 2},
+	OpExp:          {file: "shaders/exp_f32.spv", bindings: 2},
+	OpSqrt:         {file: "shaders/sqrt_f32.spv", bindings: 2},
+	OpSiLU:         {file: "shaders/silu_f32.spv", bindings: 2},
+	OpTanh:         {file: "shaders/tanh_f32.spv", bindings: 2},
+	OpAbs:          {file: "shaders/abs_f32.spv", bindings: 2},
+	OpSin:          {file: "shaders/sin_f32.spv", bindings: 2},
+	OpCos:          {file: "shaders/cos_f32.spv", bindings: 2},
 
 	// Unary elementwise (FP16)
 	OpReLUF16:         {file: "shaders/relu_f16.spv", bindings: 2, needs16Bit: true},
@@ -68,9 +73,11 @@ var shaderSpecs = [opCount]shaderSpec{
 	OpSinF16:          {file: "shaders/sin_f16.spv", bindings: 2, needs16Bit: true},
 	OpCosF16:          {file: "shaders/cos_f16.spv", bindings: 2, needs16Bit: true},
 
-	// MatMul (2D, 64x64 large tile)
+	// MatMul (2D, 64x64 large tile + 64x128 FP32 vec4 fast-path)
 	OpMatMul:          {file: "shaders/matmul_f32.spv", bindings: 3},
 	OpMatMulNT:        {file: "shaders/matmul_nt_f32.spv", bindings: 3},
+	OpMatMulVec4:      {file: "shaders/matmul_f32_v4.spv", bindings: 3},
+	OpMatMulNTVec4:    {file: "shaders/matmul_nt_f32_v4.spv", bindings: 3},
 	OpMatMulF16:       {file: "shaders/matmul_f16.spv", bindings: 3, needs16Bit: true},
 	OpMatMulNTF16:     {file: "shaders/matmul_nt_f16.spv", bindings: 3, needs16Bit: true},
 	OpMatMulF16F32:    {file: "shaders/matmul_f16_f32.spv", bindings: 3, needs16Bit: true},

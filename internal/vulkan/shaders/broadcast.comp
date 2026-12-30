@@ -43,38 +43,60 @@ layout(std430, push_constant) uniform Push {
 
 void main() {
     uint col = gl_GlobalInvocationID.x;
-    uint row = gl_GlobalInvocationID.y;
-    if (col >= pc.colsVec || row >= pc.rows) {
+    uint row0 = gl_GlobalInvocationID.y * 4u;
+    if (col >= pc.colsVec || row0 >= pc.rows) {
         return;
     }
-    uint idx = row * pc.colsVec + col;
 #ifdef USE_F16
-    vec4 a = unpack4(matData[idx]);
     vec4 b = unpack4(rowData[col]);
 #else
-    vec4 a = matData[idx];
     vec4 b = rowData[col];
 #endif
-    if (pc.swap != 0u) {
-        vec4 t = a;
-        a = b;
-        b = t;
-    }
-    vec4 outVal;
+    uint baseIdx = row0 * pc.colsVec + col;
+    uint step = pc.colsVec;
+    uint maxR = min(4u, pc.rows - row0);
     if (pc.op == 0u) {
-        outVal = a + b;
-    } else if (pc.op == 1u) {
-        outVal = a - b;
-    } else if (pc.op == 2u) {
-        outVal = a * b;
-    } else {
-        outVal = a / b;
-    }
+        for (uint r = 0u; r < maxR; ++r) {
+            uint idx = baseIdx + r * step;
 #ifdef USE_F16
-    dstData[idx] = pack4(outVal);
+            dstData[idx] = pack4(unpack4(matData[idx]) + b);
 #else
-    dstData[idx] = outVal;
+            dstData[idx] = matData[idx] + b;
 #endif
+        }
+        return;
+    }
+    for (uint r = 0u; r < maxR; ++r) {
+        uint idx = baseIdx + r * step;
+#ifdef USE_F16
+        vec4 a = unpack4(matData[idx]);
+#else
+        vec4 a = matData[idx];
+#endif
+        vec4 outVal;
+        if (pc.swap == 0u) {
+            if (pc.op == 1u) {
+                outVal = a - b;
+            } else if (pc.op == 2u) {
+                outVal = a * b;
+            } else {
+                outVal = a / b;
+            }
+        } else {
+            if (pc.op == 1u) {
+                outVal = b - a;
+            } else if (pc.op == 2u) {
+                outVal = b * a;
+            } else {
+                outVal = b / a;
+            }
+        }
+#ifdef USE_F16
+        dstData[idx] = pack4(outVal);
+#else
+        dstData[idx] = outVal;
+#endif
+    }
 }
 #else
 

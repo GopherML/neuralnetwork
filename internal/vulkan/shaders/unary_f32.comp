@@ -16,6 +16,21 @@ layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
 layout(std430, push_constant) uniform Push {
     uint countVec; // count / 4
 } pc;
+#elif defined(USE_F32_VEC4)
+// Vectorized 4xFP32 (vec4 = 16 bytes/thread) unary elementwise fast-path for count % 4 == 0.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    vec4 src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    vec4 dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint countVec; // count / 4
+} pc;
 #else
 #ifdef USE_F16
 #extension GL_EXT_shader_16bit_storage : require
@@ -188,6 +203,12 @@ void main() {
     vec2 outLo = vec2(applyUnary(lo.x), applyUnary(lo.y));
     vec2 outHi = vec2(applyUnary(hi.x), applyUnary(hi.y));
     dst[idx] = uvec2(packHalf2x16(outLo), packHalf2x16(outHi));
+#elif defined(USE_F32_VEC4)
+    if (idx >= pc.countVec) {
+        return;
+    }
+    vec4 v = src[idx];
+    dst[idx] = vec4(applyUnary(v.x), applyUnary(v.y), applyUnary(v.z), applyUnary(v.w));
 #else
     if (idx >= pc.count) {
         return;

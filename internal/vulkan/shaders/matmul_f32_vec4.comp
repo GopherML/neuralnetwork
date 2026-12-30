@@ -1,0 +1,277 @@
+#version 450
+
+// Vectorized 64x128 FP32 MatMul (16x16 workgroup = 256 threads, 4x8 micro-tile
+// per thread, BK = 16) with 128-bit vec4 global loads/stores.
+// Requires N % 4 == 0 and K % 4 == 0. Pure Tier-A Vulkan 1.2.
+// Shared memory: (16*68 + 16*132) * 4 = 12,800 bytes (< 16 KiB).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ABuf {
+    vec4 A4[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BBuf {
+    vec4 B4[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer CBuf {
+    vec4 C4[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+shared float tileA[16][68];
+shared float tileB[16][132];
+
+#define MATMUL_K_STEP(K_IDX) { \
+    vec4 a  = vec4(tileA[K_IDX][ly4], tileA[K_IDX][ly4 + 1u], tileA[K_IDX][ly4 + 2u], tileA[K_IDX][ly4 + 3u]); \
+    vec4 b0 = vec4(tileB[K_IDX][lx4], tileB[K_IDX][lx4 + 1u], tileB[K_IDX][lx4 + 2u], tileB[K_IDX][lx4 + 3u]); \
+    vec4 b1 = vec4(tileB[K_IDX][lx4 + 64u], tileB[K_IDX][lx4 + 65u], tileB[K_IDX][lx4 + 66u], tileB[K_IDX][lx4 + 67u]); \
+    acc0a = fma(vec4(a.x), b0, acc0a); \
+    acc0b = fma(vec4(a.x), b1, acc0b); \
+    acc1a = fma(vec4(a.y), b0, acc1a); \
+    acc1b = fma(vec4(a.y), b1, acc1b); \
+    acc2a = fma(vec4(a.z), b0, acc2a); \
+    acc2b = fma(vec4(a.z), b1, acc2b); \
+    acc3a = fma(vec4(a.w), b0, acc3a); \
+    acc3b = fma(vec4(a.w), b1, acc3b); \
+}
+
+#define MATMUL_COMPUTE_16() { \
+    MATMUL_K_STEP(0u);  MATMUL_K_STEP(1u);  MATMUL_K_STEP(2u);  MATMUL_K_STEP(3u); \
+    MATMUL_K_STEP(4u);  MATMUL_K_STEP(5u);  MATMUL_K_STEP(6u);  MATMUL_K_STEP(7u); \
+    MATMUL_K_STEP(8u);  MATMUL_K_STEP(9u);  MATMUL_K_STEP(10u); MATMUL_K_STEP(11u); \
+    MATMUL_K_STEP(12u); MATMUL_K_STEP(13u); MATMUL_K_STEP(14u); MATMUL_K_STEP(15u); \
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    uint baseRow = gl_WorkGroupID.y * 64u;
+    uint baseCol = gl_WorkGroupID.x * 128u;
+    uint baseCol4 = baseCol >> 2u;
+    uint K4 = pc.K >> 2u;
+    uint N4 = pc.N >> 2u;
+
+    uint ly4 = ly * 4u;
+    uint lx4 = lx * 4u;
+
+    // A load indices: 64 rows x 4 vec4s = 256 vec4s (1 per thread)
+    uint aLocalRow = tid >> 2u;
+    uint aLocalK4  = tid & 3u;
+    uint aGlobalRow = baseRow + aLocalRow;
+
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+    // B[N, K] load indices: 128 rows x 4 vec4s = 512 vec4s (2 per thread)
+    uint bLocalN0 = tid >> 2u;
+    uint bLocalN1 = bLocalN0 + 64u;
+    uint bLocalK4 = tid & 3u;
+    uint bGlobalN0 = baseCol + bLocalN0;
+    uint bGlobalN1 = baseCol + bLocalN1;
+#else
+    // B[K, N] load indices: 16 rows x 32 vec4s = 512 vec4s (2 per thread)
+    uint bLocalK  = tid >> 4u;
+    uint bLocalC4 = tid & 15u;
+    uint bGlobalC4_0 = baseCol4 + bLocalC4;
+    uint bGlobalC4_1 = bGlobalC4_0 + 16u;
+#endif
+
+    vec4 acc0a = vec4(0.0); vec4 acc0b = vec4(0.0);
+    vec4 acc1a = vec4(0.0); vec4 acc1b = vec4(0.0);
+    vec4 acc2a = vec4(0.0); vec4 acc2b = vec4(0.0);
+    vec4 acc3a = vec4(0.0); vec4 acc3b = vec4(0.0);
+
+    bool fullTile = (baseRow + 64u <= pc.M) && (baseCol + 128u <= pc.N);
+    uint k4FullEnd = K4 & ~3u;
+
+    if (fullTile) {
+        uint aIdx = aGlobalRow * K4 + aLocalK4;
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+        uint bIdx0 = bGlobalN0 * K4 + bLocalK4;
+        uint bIdx1 = bGlobalN1 * K4 + bLocalK4;
+#else
+        uint bRowOff = bLocalK * N4;
+        uint bStep = 16u * N4;
+#endif
+
+        for (uint k4 = 0u; k4 < k4FullEnd; k4 += 4u) {
+            vec4 av = A4[aIdx];
+            aIdx += 4u;
+            uint ak0 = aLocalK4 * 4u;
+            tileA[ak0 + 0u][aLocalRow] = av.x;
+            tileA[ak0 + 1u][aLocalRow] = av.y;
+            tileA[ak0 + 2u][aLocalRow] = av.z;
+            tileA[ak0 + 3u][aLocalRow] = av.w;
+
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+            vec4 bv0 = B4[bIdx0];
+            vec4 bv1 = B4[bIdx1];
+            bIdx0 += 4u;
+            bIdx1 += 4u;
+            uint bk0 = bLocalK4 * 4u;
+            tileB[bk0 + 0u][bLocalN0] = bv0.x;
+            tileB[bk0 + 1u][bLocalN0] = bv0.y;
+            tileB[bk0 + 2u][bLocalN0] = bv0.z;
+            tileB[bk0 + 3u][bLocalN0] = bv0.w;
+            tileB[bk0 + 0u][bLocalN1] = bv1.x;
+            tileB[bk0 + 1u][bLocalN1] = bv1.y;
+            tileB[bk0 + 2u][bLocalN1] = bv1.z;
+            tileB[bk0 + 3u][bLocalN1] = bv1.w;
+#else
+            vec4 bv0 = B4[bRowOff + bGlobalC4_0];
+            vec4 bv1 = B4[bRowOff + bGlobalC4_1];
+            bRowOff += bStep;
+            uint bc0 = bLocalC4 * 4u;
+            tileB[bLocalK][bc0 + 0u]  = bv0.x;
+            tileB[bLocalK][bc0 + 1u]  = bv0.y;
+            tileB[bLocalK][bc0 + 2u]  = bv0.z;
+            tileB[bLocalK][bc0 + 3u]  = bv0.w;
+            tileB[bLocalK][bc0 + 64u] = bv1.x;
+            tileB[bLocalK][bc0 + 65u] = bv1.y;
+            tileB[bLocalK][bc0 + 66u] = bv1.z;
+            tileB[bLocalK][bc0 + 67u] = bv1.w;
+#endif
+
+            barrier();
+            MATMUL_COMPUTE_16();
+            barrier();
+        }
+
+        if (k4FullEnd < K4) {
+            bool akIn = (k4FullEnd + aLocalK4 < K4);
+            vec4 av = akIn ? A4[aIdx] : vec4(0.0);
+            uint ak0 = aLocalK4 * 4u;
+            tileA[ak0 + 0u][aLocalRow] = av.x;
+            tileA[ak0 + 1u][aLocalRow] = av.y;
+            tileA[ak0 + 2u][aLocalRow] = av.z;
+            tileA[ak0 + 3u][aLocalRow] = av.w;
+
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+            bool bkIn = (k4FullEnd + bLocalK4 < K4);
+            vec4 bv0 = bkIn ? B4[bIdx0] : vec4(0.0);
+            vec4 bv1 = bkIn ? B4[bIdx1] : vec4(0.0);
+            uint bk0 = bLocalK4 * 4u;
+            tileB[bk0 + 0u][bLocalN0] = bv0.x;
+            tileB[bk0 + 1u][bLocalN0] = bv0.y;
+            tileB[bk0 + 2u][bLocalN0] = bv0.z;
+            tileB[bk0 + 3u][bLocalN0] = bv0.w;
+            tileB[bk0 + 0u][bLocalN1] = bv1.x;
+            tileB[bk0 + 1u][bLocalN1] = bv1.y;
+            tileB[bk0 + 2u][bLocalN1] = bv1.z;
+            tileB[bk0 + 3u][bLocalN1] = bv1.w;
+#else
+            bool bkIn = (k4FullEnd * 4u + bLocalK < pc.K);
+            vec4 bv0 = bkIn ? B4[bRowOff + bGlobalC4_0] : vec4(0.0);
+            vec4 bv1 = bkIn ? B4[bRowOff + bGlobalC4_1] : vec4(0.0);
+            uint bc0 = bLocalC4 * 4u;
+            tileB[bLocalK][bc0 + 0u]  = bv0.x;
+            tileB[bLocalK][bc0 + 1u]  = bv0.y;
+            tileB[bLocalK][bc0 + 2u]  = bv0.z;
+            tileB[bLocalK][bc0 + 3u]  = bv0.w;
+            tileB[bLocalK][bc0 + 64u] = bv1.x;
+            tileB[bLocalK][bc0 + 65u] = bv1.y;
+            tileB[bLocalK][bc0 + 66u] = bv1.z;
+            tileB[bLocalK][bc0 + 67u] = bv1.w;
+#endif
+
+            barrier();
+            MATMUL_COMPUTE_16();
+            barrier();
+        }
+
+        uint outRow = baseRow + ly4;
+        uint outCol4_0 = baseCol4 + lx;
+        uint outCol4_1 = outCol4_0 + 16u;
+        C4[(outRow + 0u) * N4 + outCol4_0] = acc0a;
+        C4[(outRow + 0u) * N4 + outCol4_1] = acc0b;
+        C4[(outRow + 1u) * N4 + outCol4_0] = acc1a;
+        C4[(outRow + 1u) * N4 + outCol4_1] = acc1b;
+        C4[(outRow + 2u) * N4 + outCol4_0] = acc2a;
+        C4[(outRow + 2u) * N4 + outCol4_1] = acc2b;
+        C4[(outRow + 3u) * N4 + outCol4_0] = acc3a;
+        C4[(outRow + 3u) * N4 + outCol4_1] = acc3b;
+        return;
+    }
+
+    // Boundary tile path
+    bool aRowIn = (aGlobalRow < pc.M);
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+    bool bN0In = (bGlobalN0 < pc.N);
+    bool bN1In = (bGlobalN1 < pc.N);
+#else
+    bool bC0In = (bGlobalC4_0 < N4);
+    bool bC1In = (bGlobalC4_1 < N4);
+#endif
+
+    for (uint k4 = 0u; k4 < K4; k4 += 4u) {
+        bool akIn = (k4 + aLocalK4 < K4);
+        vec4 av = (aRowIn && akIn) ? A4[aGlobalRow * K4 + k4 + aLocalK4] : vec4(0.0);
+        uint ak0 = aLocalK4 * 4u;
+        tileA[ak0 + 0u][aLocalRow] = av.x;
+        tileA[ak0 + 1u][aLocalRow] = av.y;
+        tileA[ak0 + 2u][aLocalRow] = av.z;
+        tileA[ak0 + 3u][aLocalRow] = av.w;
+
+#if defined(TRANSPOSE_B) && TRANSPOSE_B != 0
+        bool bkIn = (k4 + bLocalK4 < K4);
+        vec4 bv0 = (bN0In && bkIn) ? B4[bGlobalN0 * K4 + k4 + bLocalK4] : vec4(0.0);
+        vec4 bv1 = (bN1In && bkIn) ? B4[bGlobalN1 * K4 + k4 + bLocalK4] : vec4(0.0);
+        uint bk0 = bLocalK4 * 4u;
+        tileB[bk0 + 0u][bLocalN0] = bv0.x;
+        tileB[bk0 + 1u][bLocalN0] = bv0.y;
+        tileB[bk0 + 2u][bLocalN0] = bv0.z;
+        tileB[bk0 + 3u][bLocalN0] = bv0.w;
+        tileB[bk0 + 0u][bLocalN1] = bv1.x;
+        tileB[bk0 + 1u][bLocalN1] = bv1.y;
+        tileB[bk0 + 2u][bLocalN1] = bv1.z;
+        tileB[bk0 + 3u][bLocalN1] = bv1.w;
+#else
+        uint bk = k4 * 4u + bLocalK;
+        bool bkIn = (bk < pc.K);
+        uint bRowOff = bk * N4;
+        vec4 bv0 = (bkIn && bC0In) ? B4[bRowOff + bGlobalC4_0] : vec4(0.0);
+        vec4 bv1 = (bkIn && bC1In) ? B4[bRowOff + bGlobalC4_1] : vec4(0.0);
+        uint bc0 = bLocalC4 * 4u;
+        tileB[bLocalK][bc0 + 0u]  = bv0.x;
+        tileB[bLocalK][bc0 + 1u]  = bv0.y;
+        tileB[bLocalK][bc0 + 2u]  = bv0.z;
+        tileB[bLocalK][bc0 + 3u]  = bv0.w;
+        tileB[bLocalK][bc0 + 64u] = bv1.x;
+        tileB[bLocalK][bc0 + 65u] = bv1.y;
+        tileB[bLocalK][bc0 + 66u] = bv1.z;
+        tileB[bLocalK][bc0 + 67u] = bv1.w;
+#endif
+
+        barrier();
+        MATMUL_COMPUTE_16();
+        barrier();
+    }
+
+    uint outRow = baseRow + ly4;
+    uint outCol4_0 = baseCol4 + lx;
+    uint outCol4_1 = outCol4_0 + 16u;
+    bool c0In = (outCol4_0 < N4);
+    bool c1In = (outCol4_1 < N4);
+    if (outRow + 0u < pc.M) {
+        if (c0In) C4[(outRow + 0u) * N4 + outCol4_0] = acc0a;
+        if (c1In) C4[(outRow + 0u) * N4 + outCol4_1] = acc0b;
+    }
+    if (outRow + 1u < pc.M) {
+        if (c0In) C4[(outRow + 1u) * N4 + outCol4_0] = acc1a;
+        if (c1In) C4[(outRow + 1u) * N4 + outCol4_1] = acc1b;
+    }
+    if (outRow + 2u < pc.M) {
+        if (c0In) C4[(outRow + 2u) * N4 + outCol4_0] = acc2a;
+        if (c1In) C4[(outRow + 2u) * N4 + outCol4_1] = acc2b;
+    }
+    if (outRow + 3u < pc.M) {
+        if (c0In) C4[(outRow + 3u) * N4 + outCol4_0] = acc3a;
+        if (c1In) C4[(outRow + 3u) * N4 + outCol4_1] = acc3b;
+    }
+}

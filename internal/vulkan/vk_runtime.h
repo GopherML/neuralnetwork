@@ -14,6 +14,7 @@ typedef struct nn_vk_context nn_vk_context;
 typedef struct nn_vk_scope nn_vk_scope;
 
 #define NN_VK_MAX_COOP_MAT_PROPS 128U
+#define NN_VK_TRANSFER_SLOTS 4U
 
 typedef struct nn_vk_coop_mat_prop {
     uint32_t mSize;
@@ -100,22 +101,48 @@ void nn_vk_free_slab(
     int wasMapped
 );
 
-int nn_vk_staging_upload(
+int nn_vk_transfer_upload_record(
     nn_vk_context* ctx,
+    uint32_t slotIdx,
     uint64_t dstBuffer,
     uint64_t dstOffset,
     const void* srcData,
     uint64_t size,
+    uint64_t* outChunk,
     char* errBuf,
     size_t errBufCap
 );
 
-int nn_vk_staging_download(
+int nn_vk_transfer_download_record(
     nn_vk_context* ctx,
+    uint32_t slotIdx,
     uint64_t srcBuffer,
     uint64_t srcOffset,
-    void* dstData,
     uint64_t size,
+    uint64_t* outChunk,
+    char* errBuf,
+    size_t errBufCap
+);
+
+int nn_vk_transfer_submit(
+    nn_vk_context* ctx,
+    uint32_t slotIdx,
+    char* errBuf,
+    size_t errBufCap
+);
+
+int nn_vk_transfer_wait(
+    nn_vk_context* ctx,
+    uint32_t slotIdx,
+    char* errBuf,
+    size_t errBufCap
+);
+
+int nn_vk_transfer_download_wait_copy(
+    nn_vk_context* ctx,
+    uint32_t slotIdx,
+    void* dstData,
+    uint64_t chunk,
     char* errBuf,
     size_t errBufCap
 );
@@ -123,6 +150,13 @@ int nn_vk_staging_download(
 int nn_vk_scope_create(
     nn_vk_context* ctx,
     nn_vk_scope** outScope,
+    char* errBuf,
+    size_t errBufCap
+);
+
+int nn_vk_scope_reset(
+    nn_vk_context* ctx,
+    nn_vk_scope* scope,
     char* errBuf,
     size_t errBufCap
 );
@@ -156,7 +190,14 @@ int nn_vk_scope_dispatch(
     size_t errBufCap
 );
 
-int nn_vk_scope_commit(
+int nn_vk_scope_end(
+    nn_vk_context* ctx,
+    nn_vk_scope* scope,
+    char* errBuf,
+    size_t errBufCap
+);
+
+int nn_vk_scope_submit(
     nn_vk_context* ctx,
     nn_vk_scope* scope,
     char* errBuf,

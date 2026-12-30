@@ -26,11 +26,7 @@
 //     Shared memory: (32*65 + 32*65 + 32*33 + 32*32) * 4 = 24,960 bytes (24.4 KiB <= 28 KiB).
 // All variants use disjoint sRed reduction, exp2, and 4 barriers per 32 keys,
 // staying Vulkan 1.2 clean (no OpCapability Float16 / Int16).
-#if defined(BR_32) && !defined(USE_F16) && !defined(D_32)
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-#else
 layout(local_size_x = 8, local_size_y = 16, local_size_z = 1) in;
-#endif
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf {
     IO_T qData[];
@@ -70,27 +66,25 @@ const float LOG2E = 1.4426950408889634;
 
 #if !defined(USE_F16) && !defined(D_32)
 
-// BR_32 + F32 (HeadDim <= 64 && ValueDim <= 64): 16x16 workgroup (256 threads)
-// so a single workgroup saturates 8 warps per core inside 24.4 KiB shared memory.
+// BR_32 + F32 (HeadDim <= 64 && ValueDim <= 64): 8x16 workgroup (128 threads),
+// 2x4 QK micro-tile, 2x8 PV micro-tile, 8-way disjoint sRed reduction.
+// Shared memory: (32*65 + 32*65 + 32*33 + 32*16) * 4 = 22,912 bytes (22.4 KiB).
 shared float sQ[32][65];
 shared float sKV[32][65];
 shared float sSP[32][33];
-shared float sRed[32][32];
+shared float sRed[32][16];
 
-float reduceMax16(uint row) {
-    float m0 = max(max(sRed[row][0],  sRed[row][1]),  max(sRed[row][2],  sRed[row][3]));
-    float m1 = max(max(sRed[row][4],  sRed[row][5]),  max(sRed[row][6],  sRed[row][7]));
-    float m2 = max(max(sRed[row][8],  sRed[row][9]),  max(sRed[row][10], sRed[row][11]));
-    float m3 = max(max(sRed[row][12], sRed[row][13]), max(sRed[row][14], sRed[row][15]));
+float reduceMax8(uint row) {
+    float m0 = max(sRed[row][0], sRed[row][1]);
+    float m1 = max(sRed[row][2], sRed[row][3]);
+    float m2 = max(sRed[row][4], sRed[row][5]);
+    float m3 = max(sRed[row][6], sRed[row][7]);
     return max(max(m0, m1), max(m2, m3));
 }
 
-float reduceSum16(uint row) {
-    float s0 = (sRed[row][16] + sRed[row][17]) + (sRed[row][18] + sRed[row][19]);
-    float s1 = (sRed[row][20] + sRed[row][21]) + (sRed[row][22] + sRed[row][23]);
-    float s2 = (sRed[row][24] + sRed[row][25]) + (sRed[row][26] + sRed[row][27]);
-    float s3 = (sRed[row][28] + sRed[row][29]) + (sRed[row][30] + sRed[row][31]);
-    return (s0 + s1) + (s2 + s3);
+float reduceSum8(uint row) {
+    return ((sRed[row][8] + sRed[row][9]) + (sRed[row][10] + sRed[row][11])) +
+           ((sRed[row][12] + sRed[row][13]) + (sRed[row][14] + sRed[row][15]));
 }
 
 void main() {
@@ -104,9 +98,9 @@ void main() {
     uint qTileBase = gl_WorkGroupID.x * 32u;
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
-    uint tid = ly * 16u + lx;
-    uint loadR = tid >> 6u;
-    uint loadC = tid & 63u;
+    uint tid = ly * 8u + lx;
+    uint loadR = tid >> 6u;  // 0..1
+    uint loadC = tid & 63u;  // 0..63
 
     uint r0 = ly;
     uint r1 = ly + 16u;
@@ -134,157 +128,205 @@ void main() {
     float rowSum0 = 0.0;
     float rowMax1 = negInf;
     float rowSum1 = 0.0;
-    vec4 o0 = vec4(0.0);
-    vec4 o1 = vec4(0.0);
+    vec4 o0a = vec4(0.0);
+    vec4 o0b = vec4(0.0);
+    vec4 o1a = vec4(0.0);
+    vec4 o1b = vec4(0.0);
 
     uint dLimit = (pc.headDim + 3u) & ~3u;
     bool cInQ = (loadC < pc.headDim);
-    for (uint s = 0u; s < 32u; s += 4u) {
+    for (uint s = 0u; s < 32u; s += 2u) {
         uint qr = qTileBase + loadR + s;
         sQ[loadR + s][loadC] = (qr < pc.seqQ && cInQ) ? qData[qHeadBase + qr * pc.headDim + loadC] : 0.0;
     }
     barrier();
 
     uint k0 = lx;
-    uint k1 = lx + 16u;
+    uint k1 = lx + 8u;
+    uint k2 = lx + 16u;
+    uint k3 = lx + 24u;
     bool cInK = (loadC < pc.headDim);
     bool cInV = (loadC < pc.valueDim);
-    uint kStep4 = 4u * pc.headDim;
-    uint vStep4 = 4u * pc.valueDim;
+    uint kStep2 = 2u * pc.headDim;
+    uint vStep2 = 2u * pc.valueDim;
 
     for (uint kBase = 0u; kBase < pc.seqK; kBase += 32u) {
         uint tileK = min(32u, pc.seqK - kBase);
         uint cLimit = (tileK + 3u) & ~3u;
 
-        uint kb0 = kHeadBase + (kBase + loadR) * pc.headDim + loadC;
-        sKV[loadR][loadC]       = (loadR < tileK && cInK)       ? kData[kb0]                 : 0.0;
-        sKV[loadR + 4u][loadC]  = (loadR + 4u < tileK && cInK)  ? kData[kb0 + kStep4]        : 0.0;
-        sKV[loadR + 8u][loadC]  = (loadR + 8u < tileK && cInK)  ? kData[kb0 + 2u * kStep4]   : 0.0;
-        sKV[loadR + 12u][loadC] = (loadR + 12u < tileK && cInK) ? kData[kb0 + 3u * kStep4]   : 0.0;
-        sKV[loadR + 16u][loadC] = (loadR + 16u < tileK && cInK) ? kData[kb0 + 4u * kStep4]   : 0.0;
-        sKV[loadR + 20u][loadC] = (loadR + 20u < tileK && cInK) ? kData[kb0 + 5u * kStep4]   : 0.0;
-        sKV[loadR + 24u][loadC] = (loadR + 24u < tileK && cInK) ? kData[kb0 + 6u * kStep4]   : 0.0;
-        sKV[loadR + 28u][loadC] = (loadR + 28u < tileK && cInK) ? kData[kb0 + 7u * kStep4]   : 0.0;
+        uint kb = kHeadBase + (kBase + loadR) * pc.headDim + loadC;
+        if (tileK == 32u && cInK) {
+            for (uint s = 0u; s < 32u; s += 2u) {
+                sKV[loadR + s][loadC] = kData[kb];
+                kb += kStep2;
+            }
+        } else {
+            for (uint s = 0u; s < 32u; s += 2u) {
+                sKV[loadR + s][loadC] = (loadR + s < tileK && cInK) ? kData[kb] : 0.0;
+                kb += kStep2;
+            }
+        }
         barrier();
 
-        float s00 = 0.0, s01 = 0.0;
-        float s10 = 0.0, s11 = 0.0;
+        float s00 = 0.0, s01 = 0.0, s02 = 0.0, s03 = 0.0;
+        float s10 = 0.0, s11 = 0.0, s12 = 0.0, s13 = 0.0;
         for (uint d = 0u; d < dLimit; d += 4u) {
             float qa0 = sQ[r0][d];      float qb0 = sQ[r1][d];
             float kv0 = sKV[k0][d];     float kv1 = sKV[k1][d];
+            float kv2 = sKV[k2][d];     float kv3 = sKV[k3][d];
             s00 = fma(qa0, kv0, s00);   s01 = fma(qa0, kv1, s01);
+            s02 = fma(qa0, kv2, s02);   s03 = fma(qa0, kv3, s03);
             s10 = fma(qb0, kv0, s10);   s11 = fma(qb0, kv1, s11);
+            s12 = fma(qb0, kv2, s12);   s13 = fma(qb0, kv3, s13);
 
             float qa1 = sQ[r0][d + 1u]; float qb1 = sQ[r1][d + 1u];
             kv0 = sKV[k0][d + 1u];      kv1 = sKV[k1][d + 1u];
+            kv2 = sKV[k2][d + 1u];      kv3 = sKV[k3][d + 1u];
             s00 = fma(qa1, kv0, s00);   s01 = fma(qa1, kv1, s01);
+            s02 = fma(qa1, kv2, s02);   s03 = fma(qa1, kv3, s03);
             s10 = fma(qb1, kv0, s10);   s11 = fma(qb1, kv1, s11);
+            s12 = fma(qb1, kv2, s12);   s13 = fma(qb1, kv3, s13);
 
             float qa2 = sQ[r0][d + 2u]; float qb2 = sQ[r1][d + 2u];
             kv0 = sKV[k0][d + 2u];      kv1 = sKV[k1][d + 2u];
+            kv2 = sKV[k2][d + 2u];      kv3 = sKV[k3][d + 2u];
             s00 = fma(qa2, kv0, s00);   s01 = fma(qa2, kv1, s01);
+            s02 = fma(qa2, kv2, s02);   s03 = fma(qa2, kv3, s03);
             s10 = fma(qb2, kv0, s10);   s11 = fma(qb2, kv1, s11);
+            s12 = fma(qb2, kv2, s12);   s13 = fma(qb2, kv3, s13);
 
             float qa3 = sQ[r0][d + 3u]; float qb3 = sQ[r1][d + 3u];
             kv0 = sKV[k0][d + 3u];      kv1 = sKV[k1][d + 3u];
+            kv2 = sKV[k2][d + 3u];      kv3 = sKV[k3][d + 3u];
             s00 = fma(qa3, kv0, s00);   s01 = fma(qa3, kv1, s01);
+            s02 = fma(qa3, kv2, s02);   s03 = fma(qa3, kv3, s03);
             s10 = fma(qb3, kv0, s10);   s11 = fma(qb3, kv1, s11);
+            s12 = fma(qb3, kv2, s12);   s13 = fma(qb3, kv3, s13);
         }
 
-        float sc00 = negInf, sc01 = negInf;
+        float sc00 = negInf, sc01 = negInf, sc02 = negInf, sc03 = negInf;
         if (qValid0) {
             if (k0 < tileK) { sc00 = s00 * scaleLog2; if (pc.hasMask != 0u) sc00 += maskData[maskRowBase0 + (kBase + k0) * pc.maskStrides[3]] * LOG2E; }
             if (k1 < tileK) { sc01 = s01 * scaleLog2; if (pc.hasMask != 0u) sc01 += maskData[maskRowBase0 + (kBase + k1) * pc.maskStrides[3]] * LOG2E; }
+            if (k2 < tileK) { sc02 = s02 * scaleLog2; if (pc.hasMask != 0u) sc02 += maskData[maskRowBase0 + (kBase + k2) * pc.maskStrides[3]] * LOG2E; }
+            if (k3 < tileK) { sc03 = s03 * scaleLog2; if (pc.hasMask != 0u) sc03 += maskData[maskRowBase0 + (kBase + k3) * pc.maskStrides[3]] * LOG2E; }
         }
-        float sc10 = negInf, sc11 = negInf;
+        float sc10 = negInf, sc11 = negInf, sc12 = negInf, sc13 = negInf;
         if (qValid1) {
             if (k0 < tileK) { sc10 = s10 * scaleLog2; if (pc.hasMask != 0u) sc10 += maskData[maskRowBase1 + (kBase + k0) * pc.maskStrides[3]] * LOG2E; }
             if (k1 < tileK) { sc11 = s11 * scaleLog2; if (pc.hasMask != 0u) sc11 += maskData[maskRowBase1 + (kBase + k1) * pc.maskStrides[3]] * LOG2E; }
+            if (k2 < tileK) { sc12 = s12 * scaleLog2; if (pc.hasMask != 0u) sc12 += maskData[maskRowBase1 + (kBase + k2) * pc.maskStrides[3]] * LOG2E; }
+            if (k3 < tileK) { sc13 = s13 * scaleLog2; if (pc.hasMask != 0u) sc13 += maskData[maskRowBase1 + (kBase + k3) * pc.maskStrides[3]] * LOG2E; }
         }
 
-        sRed[r0][lx] = max(sc00, sc01);
-        sRed[r1][lx] = max(sc10, sc11);
+        sRed[r0][lx] = max(max(sc00, sc01), max(sc02, sc03));
+        sRed[r1][lx] = max(max(sc10, sc11), max(sc12, sc13));
         barrier();
 
-        float tileMax0 = reduceMax16(r0);
+        float tileMax0 = reduceMax8(r0);
         float newMax0 = max(tileMax0, rowMax0);
         float alpha0 = (rowSum0 == 0.0) ? 0.0 : ((newMax0 == rowMax0) ? 1.0 : exp2(rowMax0 - newMax0));
 
-        float tileMax1 = reduceMax16(r1);
+        float tileMax1 = reduceMax8(r1);
         float newMax1 = max(tileMax1, rowMax1);
         float alpha1 = (rowSum1 == 0.0) ? 0.0 : ((newMax1 == rowMax1) ? 1.0 : exp2(rowMax1 - newMax1));
 
-        float p00 = 0.0, p01 = 0.0;
+        float p00 = 0.0, p01 = 0.0, p02 = 0.0, p03 = 0.0;
         if (qValid0 && newMax0 > negInf) {
             if (k0 < tileK) p00 = (sc00 == negInf) ? 0.0 : exp2(sc00 - newMax0);
             if (k1 < tileK) p01 = (sc01 == negInf) ? 0.0 : exp2(sc01 - newMax0);
+            if (k2 < tileK) p02 = (sc02 == negInf) ? 0.0 : exp2(sc02 - newMax0);
+            if (k3 < tileK) p03 = (sc03 == negInf) ? 0.0 : exp2(sc03 - newMax0);
         }
-        sSP[r0][k0] = p00;
-        sSP[r0][k1] = p01;
-        sRed[r0][16u + lx] = p00 + p01;
+        sSP[r0][k0] = p00; sSP[r0][k1] = p01; sSP[r0][k2] = p02; sSP[r0][k3] = p03;
+        sRed[r0][8u + lx] = (p00 + p01) + (p02 + p03);
 
-        float p10 = 0.0, p11 = 0.0;
+        float p10 = 0.0, p11 = 0.0, p12 = 0.0, p13 = 0.0;
         if (qValid1 && newMax1 > negInf) {
             if (k0 < tileK) p10 = (sc10 == negInf) ? 0.0 : exp2(sc10 - newMax1);
             if (k1 < tileK) p11 = (sc11 == negInf) ? 0.0 : exp2(sc11 - newMax1);
+            if (k2 < tileK) p12 = (sc12 == negInf) ? 0.0 : exp2(sc12 - newMax1);
+            if (k3 < tileK) p13 = (sc13 == negInf) ? 0.0 : exp2(sc13 - newMax1);
         }
-        sSP[r1][k0] = p10;
-        sSP[r1][k1] = p11;
-        sRed[r1][16u + lx] = p10 + p11;
+        sSP[r1][k0] = p10; sSP[r1][k1] = p11; sSP[r1][k2] = p12; sSP[r1][k3] = p13;
+        sRed[r1][8u + lx] = (p10 + p11) + (p12 + p13);
 
-        uint vb0 = vHeadBase + (kBase + loadR) * pc.valueDim + loadC;
-        sKV[loadR][loadC]       = (loadR < tileK && cInV)       ? vData[vb0]                 : 0.0;
-        sKV[loadR + 4u][loadC]  = (loadR + 4u < tileK && cInV)  ? vData[vb0 + vStep4]        : 0.0;
-        sKV[loadR + 8u][loadC]  = (loadR + 8u < tileK && cInV)  ? vData[vb0 + 2u * vStep4]   : 0.0;
-        sKV[loadR + 12u][loadC] = (loadR + 12u < tileK && cInV) ? vData[vb0 + 3u * vStep4]   : 0.0;
-        sKV[loadR + 16u][loadC] = (loadR + 16u < tileK && cInV) ? vData[vb0 + 4u * vStep4]   : 0.0;
-        sKV[loadR + 20u][loadC] = (loadR + 20u < tileK && cInV) ? vData[vb0 + 5u * vStep4]   : 0.0;
-        sKV[loadR + 24u][loadC] = (loadR + 24u < tileK && cInV) ? vData[vb0 + 6u * vStep4]   : 0.0;
-        sKV[loadR + 28u][loadC] = (loadR + 28u < tileK && cInV) ? vData[vb0 + 7u * vStep4]   : 0.0;
+        uint vb = vHeadBase + (kBase + loadR) * pc.valueDim + loadC;
+        if (tileK == 32u && cInV) {
+            for (uint s = 0u; s < 32u; s += 2u) {
+                sKV[loadR + s][loadC] = vData[vb];
+                vb += vStep2;
+            }
+        } else {
+            for (uint s = 0u; s < 32u; s += 2u) {
+                sKV[loadR + s][loadC] = (loadR + s < tileK && cInV) ? vData[vb] : 0.0;
+                vb += vStep2;
+            }
+        }
         barrier();
 
         rowMax0 = newMax0;
-        rowSum0 = rowSum0 * alpha0 + reduceSum16(r0);
+        rowSum0 = rowSum0 * alpha0 + reduceSum8(r0);
         rowMax1 = newMax1;
-        rowSum1 = rowSum1 * alpha1 + reduceSum16(r1);
+        rowSum1 = rowSum1 * alpha1 + reduceSum8(r1);
 
-        o0 *= alpha0;
-        o1 *= alpha1;
+        o0a *= alpha0; o0b *= alpha0;
+        o1a *= alpha1; o1b *= alpha1;
         for (uint c = 0u; c < cLimit; c += 4u) {
-            vec4 v0 = vec4(sKV[c][lx],      sKV[c][lx + 16u],      sKV[c][lx + 32u],      sKV[c][lx + 48u]);
-            o0 = fma(vec4(sSP[r0][c]), v0, o0);
-            o1 = fma(vec4(sSP[r1][c]), v0, o1);
+            vec4 va0 = vec4(sKV[c][lx],       sKV[c][lx + 8u],       sKV[c][lx + 16u],       sKV[c][lx + 24u]);
+            vec4 vb0 = vec4(sKV[c][lx + 32u], sKV[c][lx + 40u],      sKV[c][lx + 48u],       sKV[c][lx + 56u]);
+            float w0 = sSP[r0][c]; float w1 = sSP[r1][c];
+            o0a = fma(vec4(w0), va0, o0a); o0b = fma(vec4(w0), vb0, o0b);
+            o1a = fma(vec4(w1), va0, o1a); o1b = fma(vec4(w1), vb0, o1b);
 
-            vec4 v1 = vec4(sKV[c + 1u][lx], sKV[c + 1u][lx + 16u], sKV[c + 1u][lx + 32u], sKV[c + 1u][lx + 48u]);
-            o0 = fma(vec4(sSP[r0][c + 1u]), v1, o0);
-            o1 = fma(vec4(sSP[r1][c + 1u]), v1, o1);
+            vec4 va1 = vec4(sKV[c + 1u][lx],       sKV[c + 1u][lx + 8u],  sKV[c + 1u][lx + 16u],  sKV[c + 1u][lx + 24u]);
+            vec4 vb1 = vec4(sKV[c + 1u][lx + 32u], sKV[c + 1u][lx + 40u], sKV[c + 1u][lx + 48u],  sKV[c + 1u][lx + 56u]);
+            w0 = sSP[r0][c + 1u]; w1 = sSP[r1][c + 1u];
+            o0a = fma(vec4(w0), va1, o0a); o0b = fma(vec4(w0), vb1, o0b);
+            o1a = fma(vec4(w1), va1, o1a); o1b = fma(vec4(w1), vb1, o1b);
 
-            vec4 v2 = vec4(sKV[c + 2u][lx], sKV[c + 2u][lx + 16u], sKV[c + 2u][lx + 32u], sKV[c + 2u][lx + 48u]);
-            o0 = fma(vec4(sSP[r0][c + 2u]), v2, o0);
-            o1 = fma(vec4(sSP[r1][c + 2u]), v2, o1);
+            vec4 va2 = vec4(sKV[c + 2u][lx],       sKV[c + 2u][lx + 8u],  sKV[c + 2u][lx + 16u],  sKV[c + 2u][lx + 24u]);
+            vec4 vb2 = vec4(sKV[c + 2u][lx + 32u], sKV[c + 2u][lx + 40u], sKV[c + 2u][lx + 48u],  sKV[c + 2u][lx + 56u]);
+            w0 = sSP[r0][c + 2u]; w1 = sSP[r1][c + 2u];
+            o0a = fma(vec4(w0), va2, o0a); o0b = fma(vec4(w0), vb2, o0b);
+            o1a = fma(vec4(w1), va2, o1a); o1b = fma(vec4(w1), vb2, o1b);
 
-            vec4 v3 = vec4(sKV[c + 3u][lx], sKV[c + 3u][lx + 16u], sKV[c + 3u][lx + 32u], sKV[c + 3u][lx + 48u]);
-            o0 = fma(vec4(sSP[r0][c + 3u]), v3, o0);
-            o1 = fma(vec4(sSP[r1][c + 3u]), v3, o1);
+            vec4 va3 = vec4(sKV[c + 3u][lx],       sKV[c + 3u][lx + 8u],  sKV[c + 3u][lx + 16u],  sKV[c + 3u][lx + 24u]);
+            vec4 vb3 = vec4(sKV[c + 3u][lx + 32u], sKV[c + 3u][lx + 40u], sKV[c + 3u][lx + 48u],  sKV[c + 3u][lx + 56u]);
+            w0 = sSP[r0][c + 3u]; w1 = sSP[r1][c + 3u];
+            o0a = fma(vec4(w0), va3, o0a); o0b = fma(vec4(w0), vb3, o0b);
+            o1a = fma(vec4(w1), va3, o1a); o1b = fma(vec4(w1), vb3, o1b);
         }
         barrier();
     }
 
     if (qValid0) {
-        vec4 sv = o0 * ((rowSum0 > 0.0) ? (1.0 / rowSum0) : 0.0);
+        float inv0 = (rowSum0 > 0.0) ? (1.0 / rowSum0) : 0.0;
+        vec4 sa = o0a * inv0;
+        vec4 sb = o0b * inv0;
         uint outRow0 = outHeadBase + qRow0 * pc.valueDim;
-        if (lx < pc.valueDim) outData[outRow0 + lx] = sv.x;
-        if (16u + lx < pc.valueDim) outData[outRow0 + 16u + lx] = sv.y;
-        if (32u + lx < pc.valueDim) outData[outRow0 + 32u + lx] = sv.z;
-        if (48u + lx < pc.valueDim) outData[outRow0 + 48u + lx] = sv.w;
+        if (lx < pc.valueDim) outData[outRow0 + lx] = sa.x;
+        if (8u + lx < pc.valueDim) outData[outRow0 + 8u + lx] = sa.y;
+        if (16u + lx < pc.valueDim) outData[outRow0 + 16u + lx] = sa.z;
+        if (24u + lx < pc.valueDim) outData[outRow0 + 24u + lx] = sa.w;
+        if (32u + lx < pc.valueDim) outData[outRow0 + 32u + lx] = sb.x;
+        if (40u + lx < pc.valueDim) outData[outRow0 + 40u + lx] = sb.y;
+        if (48u + lx < pc.valueDim) outData[outRow0 + 48u + lx] = sb.z;
+        if (56u + lx < pc.valueDim) outData[outRow0 + 56u + lx] = sb.w;
     }
     if (qValid1) {
-        vec4 sv = o1 * ((rowSum1 > 0.0) ? (1.0 / rowSum1) : 0.0);
+        float inv1 = (rowSum1 > 0.0) ? (1.0 / rowSum1) : 0.0;
+        vec4 sa = o1a * inv1;
+        vec4 sb = o1b * inv1;
         uint outRow1 = outHeadBase + qRow1 * pc.valueDim;
-        if (lx < pc.valueDim) outData[outRow1 + lx] = sv.x;
-        if (16u + lx < pc.valueDim) outData[outRow1 + 16u + lx] = sv.y;
-        if (32u + lx < pc.valueDim) outData[outRow1 + 32u + lx] = sv.z;
-        if (48u + lx < pc.valueDim) outData[outRow1 + 48u + lx] = sv.w;
+        if (lx < pc.valueDim) outData[outRow1 + lx] = sa.x;
+        if (8u + lx < pc.valueDim) outData[outRow1 + 8u + lx] = sa.y;
+        if (16u + lx < pc.valueDim) outData[outRow1 + 16u + lx] = sa.z;
+        if (24u + lx < pc.valueDim) outData[outRow1 + 24u + lx] = sa.w;
+        if (32u + lx < pc.valueDim) outData[outRow1 + 32u + lx] = sb.x;
+        if (40u + lx < pc.valueDim) outData[outRow1 + 40u + lx] = sb.y;
+        if (48u + lx < pc.valueDim) outData[outRow1 + 48u + lx] = sb.z;
+        if (56u + lx < pc.valueDim) outData[outRow1 + 56u + lx] = sb.w;
     }
 }
 
