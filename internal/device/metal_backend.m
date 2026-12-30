@@ -964,14 +964,29 @@ static id<MTLComputePipelineState> nn_metal_new_pipeline(id<MTLLibrary> library,
 	return pipeline;
 }
 
+static MTLCompileOptions *nn_metal_new_compile_options(void) {
+	MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
+	if (@available(macOS 15.0, *)) {
+		[options setMathMode:MTLMathModeSafe];
+		[options setMathFloatingPointFunctions:MTLMathFloatingPointFunctionsPrecise];
+		return options;
+	}
+#endif
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	[options setFastMathEnabled:NO];
+#pragma clang diagnostic pop
+	return options;
+}
+
 // This pipeline shares the runtime owner and is compiled only on first tensor matmul.
 static void nn_metal_initialize_tensor_matmul(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s%s%s",
 			nnMetalShaderHeader, nnMetalMatMulDimensionsSource, nnMetalMatMulSource, nnMetalMatMulF32Source];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1007,8 +1022,7 @@ static void nn_metal_initialize_tensor_matmul_mixed(void) {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s%s",
 			nnMetalShaderHeader, nnMetalMatMulDimensionsSource, nnMetalMatMulMixedSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1062,8 +1076,7 @@ static void nn_metal_initialize_tensor_matmul_quant(void) {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s%s",
 			nnMetalShaderHeader, nnMetalMatMulDimensionsSource, nnMetalMatMulQuantSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1109,8 +1122,7 @@ static void nn_metal_initialize_tensor_elementwise(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorElementwiseSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1225,8 +1237,7 @@ static void nn_metal_initialize_tensor_broadcast(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorBroadcastSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1277,8 +1288,7 @@ static void nn_metal_initialize_tensor_reduce_sum(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorReduceSumSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1318,8 +1328,7 @@ static void nn_metal_initialize_tensor_reduce_minmax(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorReduceMinMaxSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1355,8 +1364,7 @@ static void nn_metal_initialize_tensor_grid_sample_2d(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorGridSample2DSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1388,8 +1396,7 @@ static void nn_metal_initialize_tensor_topk(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorTopKSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1433,8 +1440,7 @@ static void nn_metal_initialize_tensor_gather_elements(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorGatherElementsSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1468,8 +1474,7 @@ static void nn_metal_initialize_tensor_tile(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorTileSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1501,8 +1506,7 @@ static void nn_metal_initialize_tensor_slice_axis(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorSliceAxisSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1535,8 +1539,7 @@ static void nn_metal_initialize_tensor_pad(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorPadSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1568,8 +1571,7 @@ static void nn_metal_initialize_tensor_where(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorWhereSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1610,8 +1612,7 @@ static void nn_metal_initialize_tensor_softmax(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorSoftmaxSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1646,8 +1647,7 @@ static void nn_metal_initialize_tensor_layernorm(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorLayerNormSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1686,8 +1686,7 @@ static void nn_metal_initialize_tensor_add_rmsnorm(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorAddRMSNormSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1719,8 +1718,7 @@ static void nn_metal_initialize_tensor_argmax(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorArgMaxSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1755,8 +1753,7 @@ static void nn_metal_initialize_tensor_batchnorm(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorBatchNormSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1790,8 +1787,7 @@ static void nn_metal_initialize_tensor_pool2d(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorPool2DSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1825,8 +1821,7 @@ static void nn_metal_initialize_tensor_cast(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorCastSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1876,8 +1871,7 @@ static void nn_metal_initialize_tensor_conv2d(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorConv2DSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1934,8 +1928,7 @@ static void nn_metal_initialize_tensor_conv_transpose2d(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorConvTranspose2DSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -1969,8 +1962,7 @@ static void nn_metal_initialize_dynamic_quantize(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalDynamicQuantizeSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -2003,8 +1995,7 @@ static void nn_metal_initialize_tensor_resize(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorResizeSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -2038,8 +2029,7 @@ static void nn_metal_initialize_tensor_transpose(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorTransposeSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -2074,8 +2064,7 @@ static void nn_metal_initialize_tensor_concat(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalTensorConcatSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -2108,8 +2097,7 @@ static void nn_metal_initialize_batched_matmul(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalBatchedMatMulSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
@@ -2166,8 +2154,7 @@ static void nn_metal_initialize_attention_math(void) {
 	@autoreleasepool {
 		NSError *error = nil;
 		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalAttentionMathSource];
-		MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-		[options setFastMathEnabled:NO];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
 		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
 		[options release];
 		if (library == nil) {
