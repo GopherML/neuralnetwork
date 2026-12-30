@@ -83,6 +83,7 @@ layout(std430, push_constant) uniform Push {
 
 shared float sSum[32];
 shared float sVar[32];
+shared float sX0;
 
 float reduceSum32(uint tid, float val) {
     sSum[tid] = val;
@@ -137,7 +138,11 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint widthVec = pc.width >> 2u;
     uint start = row * widthVec;
-    float x0 = firstSumElem(start);
+    if (tid == 0u) {
+        sX0 = firstSumElem(start);
+    }
+    barrier();
+    float x0 = sX0;
     float invW = 1.0 / float(pc.width);
 
     if (widthVec <= 128u) {
@@ -365,6 +370,7 @@ layout(std430, push_constant) uniform Push {
 } pc;
 
 shared float sdata[256];
+shared float sX0;
 
 float computeSumElem(uint idx) {
     float s = LOAD_IO(resIn[idx]) + LOAD_IO(xIn[idx]);
@@ -383,7 +389,11 @@ void main() {
     }
     uint tid = gl_LocalInvocationID.x;
     uint start = row * pc.width;
-    float x0 = computeSumElem(start);
+    if (tid == 0u) {
+        sX0 = computeSumElem(start);
+    }
+    barrier();
+    float x0 = sX0;
 
     float localSum = 0.0;
     for (uint i = tid; i < pc.width; i += 256u) {
