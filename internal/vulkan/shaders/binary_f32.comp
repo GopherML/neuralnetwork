@@ -1,5 +1,63 @@
 #version 450
 
+#ifdef USE_F16_VEC4
+// Packed 4xFP16 (uvec2 = 8 bytes/thread) binary elementwise fast-path for count % 4 == 0.
+// Pure Tier-A Vulkan 1.2: zero 16-bit capability required.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LeftBuf {
+    uvec2 left[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer RightBuf {
+    uvec2 right[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    uvec2 dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint countVec; // count / 4
+} pc;
+
+float nn_sigmoid(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    float e = exp(-abs(x));
+    return (x < 0.0 ? e : 1.0) / (1.0 + e);
+}
+
+vec2 applyBinary2(vec2 a, vec2 b) {
+#if defined(OP_ADD)
+    return a + b;
+#elif defined(OP_SUB)
+    return a - b;
+#elif defined(OP_MUL)
+    return a * b;
+#elif defined(OP_DIV)
+    return a / b;
+#elif defined(OP_SWIGLU)
+    return vec2((a.x * nn_sigmoid(a.x)) * b.x, (a.y * nn_sigmoid(a.y)) * b.y);
+#else
+#error "binary_f32.comp requires one of OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_SWIGLU"
+#endif
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.countVec) {
+        return;
+    }
+    uvec2 la = left[idx];
+    uvec2 rb = right[idx];
+    vec2 lo = applyBinary2(unpackHalf2x16(la.x), unpackHalf2x16(rb.x));
+    vec2 hi = applyBinary2(unpackHalf2x16(la.y), unpackHalf2x16(rb.y));
+    dst[idx] = uvec2(packHalf2x16(lo), packHalf2x16(hi));
+}
+#else
+
 #ifdef USE_F16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -61,3 +119,4 @@ void main() {
 #endif
     dst[idx] = STORE_F32(outVal);
 }
+#endif

@@ -1012,13 +1012,47 @@ func (m *metalBackend) encodeTensorBroadcast(scope, left, right, result any, ope
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if spec.Float16 {
+	if spec.Int32 {
+		status = C.nn_metal_scope_encode_tensor_broadcast_i32(scopeHandle, leftHandle, rightHandle, resultHandle, params)
+	} else if spec.OutInt32 {
+		if spec.Float16 {
+			status = C.nn_metal_scope_encode_tensor_broadcast_cmp_f16_i32(scopeHandle, leftHandle, rightHandle, resultHandle, params)
+		} else {
+			status = C.nn_metal_scope_encode_tensor_broadcast_cmp_f32_i32(scopeHandle, leftHandle, rightHandle, resultHandle, params)
+		}
+	} else if spec.Float16 {
 		status = C.nn_metal_scope_encode_tensor_broadcast_f16(scopeHandle, leftHandle, rightHandle, resultHandle, params)
 	} else {
 		status = C.nn_metal_scope_encode_tensor_broadcast(scopeHandle, leftHandle, rightHandle, resultHandle, params)
 	}
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor broadcast")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorLogicalNot(scope, input, result any, count uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_logical_not_i32(scopeHandle, inputHandle, resultHandle, C.uint32_t(count))
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor logical not")
 	}
 	return nil
 }
@@ -1123,6 +1157,39 @@ func (m *metalBackend) encodeTensorReduceSum(scope, input, result any, outer, ax
 	)
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor reduce sum")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorReduceSumInt32(scope, input, result any, outer, axisSize, inner uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_reduce_sum_i32(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(outer),
+		C.uint32_t(axisSize),
+		C.uint32_t(inner),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor reduce sum i32")
 	}
 	return nil
 }
@@ -1461,7 +1528,6 @@ func (m *metalBackend) encodeTensorWhere(scope, condition, x, y, result any, spe
 		yHandle      C.NNMetalBuffer
 		resultHandle C.NNMetalBuffer
 		params       C.NNMetalWhereParams
-		isFloat16    C.uint32_t
 		status       C.int
 	)
 	if scopeHandle, err = m.scopeHandle(scope); err != nil {
@@ -1488,20 +1554,30 @@ func (m *metalBackend) encodeTensorWhere(scope, condition, x, y, result any, spe
 		params.xStrides[i] = C.uint32_t(spec.XStrides[i])
 		params.yStrides[i] = C.uint32_t(spec.YStrides[i])
 	}
-	if spec.Float16 {
-		isFloat16 = 1
+	var (
+		dataDType C.uint32_t
+		condInt32 C.uint32_t
+	)
+	if spec.Int32 {
+		dataDType = 2
+	} else if spec.Float16 {
+		dataDType = 1
+	}
+	if spec.CondInt32 {
+		condInt32 = 1
 	}
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	status = C.nn_metal_scope_encode_tensor_where(
+	status = C.nn_metal_scope_encode_tensor_where_typed(
 		scopeHandle,
 		condHandle,
 		xHandle,
 		yHandle,
 		resultHandle,
 		params,
-		isFloat16,
+		dataDType,
+		condInt32,
 	)
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor where")

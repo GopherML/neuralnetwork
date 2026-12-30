@@ -4,6 +4,7 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define IO_T uint16_t
+#define ACC_T float
 uint nn_f32_to_f16_bits(float x) {
     uint raw = floatBitsToUint(x);
     if ((raw & 0x7fffffffu) > 0x7f800000u) {
@@ -13,13 +14,22 @@ uint nn_f32_to_f16_bits(float x) {
 }
 #define LOAD_IO(v) unpackHalf2x16(uint(v)).x
 #define STORE_IO(v) uint16_t(nn_f32_to_f16_bits(v))
-#else
-#define IO_T float
+#define ACC_ZERO 0.0
+#elif defined(USE_I32)
+#define IO_T int
+#define ACC_T int
 #define LOAD_IO(v) (v)
 #define STORE_IO(v) (v)
+#define ACC_ZERO 0
+#else
+#define IO_T float
+#define ACC_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#define ACC_ZERO 0.0
 #endif
 
-// Axis ReduceSum with FP32 accumulation for Float32 and Float16 tensors.
+// Axis ReduceSum with FP32 accumulation for Float32/Float16 and Int32 accumulation for Int32.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
@@ -38,7 +48,7 @@ layout(std430, push_constant) uniform Push {
     uint gridX;
 } pc;
 
-shared float sdata[256];
+shared ACC_T sdata[256];
 
 void main() {
     uint row = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
@@ -48,7 +58,7 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint start = row * pc.axisSize;
 
-    float localSum = 0.0;
+    ACC_T localSum = ACC_ZERO;
     for (uint i = tid; i < pc.axisSize; i += 256u) {
         localSum += LOAD_IO(src[start + i]);
     }
@@ -85,7 +95,7 @@ void main() {
     uint base = o * pc.axisSize * pc.inner + inIdx;
     uint stride = pc.inner;
 
-    float sum = 0.0;
+    ACC_T sum = ACC_ZERO;
     for (uint a = 0u; a < pc.axisSize; ++a) {
         sum += LOAD_IO(src[base + a * stride]);
     }

@@ -1,5 +1,22 @@
 #version 450
 
+#ifdef USE_F16_VEC4
+// Packed 4xFP16 (uvec2 = 8 bytes/thread) unary elementwise fast-path for count % 4 == 0.
+// Pure Tier-A Vulkan 1.2: zero 16-bit capability required.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
+    uvec2 src[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
+    uvec2 dst[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint countVec; // count / 4
+} pc;
+#else
 #ifdef USE_F16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -25,6 +42,7 @@ layout(std430, set = 0, binding = 1) writeonly buffer DstBuf {
 layout(std430, push_constant) uniform Push {
     uint count;
 } pc;
+#endif
 
 float nn_sigmoid(float x) {
     if (isnan(x)) {
@@ -128,39 +146,53 @@ float nn_gelu_tanh(float x) {
     return x * nn_sigmoid(2.0 * inner);
 }
 
+float applyUnary(float x) {
+#if defined(OP_RELU)
+    return nn_relu(x);
+#elif defined(OP_SIGMOID)
+    return nn_sigmoid(x);
+#elif defined(OP_GELU)
+    return nn_gelu(x);
+#elif defined(OP_GELU_TANH)
+    return nn_gelu_tanh(x);
+#elif defined(OP_ERF)
+    return nn_erf(x);
+#elif defined(OP_EXP)
+    return exp(x);
+#elif defined(OP_SQRT)
+    return sqrt(x);
+#elif defined(OP_SILU)
+    return nn_silu(x);
+#elif defined(OP_TANH)
+    return nn_tanh(x);
+#elif defined(OP_ABS)
+    return abs(x);
+#elif defined(OP_SIN)
+    return sin(x);
+#elif defined(OP_COS)
+    return cos(x);
+#else
+#error "unary_f32.comp requires a valid OP_* macro"
+#endif
+}
+
 void main() {
     uint idx = gl_GlobalInvocationID.x;
+#ifdef USE_F16_VEC4
+    if (idx >= pc.countVec) {
+        return;
+    }
+    uvec2 raw = src[idx];
+    vec2 lo = unpackHalf2x16(raw.x);
+    vec2 hi = unpackHalf2x16(raw.y);
+    vec2 outLo = vec2(applyUnary(lo.x), applyUnary(lo.y));
+    vec2 outHi = vec2(applyUnary(hi.x), applyUnary(hi.y));
+    dst[idx] = uvec2(packHalf2x16(outLo), packHalf2x16(outHi));
+#else
     if (idx >= pc.count) {
         return;
     }
     float x = LOAD_F32(src[idx]);
-    float outVal;
-#if defined(OP_RELU)
-    outVal = nn_relu(x);
-#elif defined(OP_SIGMOID)
-    outVal = nn_sigmoid(x);
-#elif defined(OP_GELU)
-    outVal = nn_gelu(x);
-#elif defined(OP_GELU_TANH)
-    outVal = nn_gelu_tanh(x);
-#elif defined(OP_ERF)
-    outVal = nn_erf(x);
-#elif defined(OP_EXP)
-    outVal = exp(x);
-#elif defined(OP_SQRT)
-    outVal = sqrt(x);
-#elif defined(OP_SILU)
-    outVal = nn_silu(x);
-#elif defined(OP_TANH)
-    outVal = nn_tanh(x);
-#elif defined(OP_ABS)
-    outVal = abs(x);
-#elif defined(OP_SIN)
-    outVal = sin(x);
-#elif defined(OP_COS)
-    outVal = cos(x);
-#else
-#error "unary_f32.comp requires a valid OP_* macro"
+    dst[idx] = STORE_F32(applyUnary(x));
 #endif
-    dst[idx] = STORE_F32(outVal);
 }

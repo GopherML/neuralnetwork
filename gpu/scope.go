@@ -259,11 +259,12 @@ func (s *Scope) Cast(input, destination *Tensor) (err error) {
 		srcDType   = srcStorage.dtype
 		dstDType   = dstStorage.dtype
 	)
-	if !srcDType.isFloating() {
-		return state.reject("cast", fmt.Errorf("%w: cast requires floating-point input tensor, got %s", ErrInvalid, srcDType))
-	}
-	if !dstDType.isFloating() {
-		return state.reject("cast", fmt.Errorf("%w: cast requires floating-point destination tensor, got %s", ErrInvalid, dstDType))
+	var supportedCast = (srcDType.isFloating() && dstDType.isFloating()) ||
+		(srcDType == Int32 && dstDType == Int32) ||
+		((srcDType == Float32 || srcDType == Float16) && dstDType == Int32) ||
+		(srcDType == Int32 && (dstDType == Float32 || dstDType == Float16))
+	if !supportedCast {
+		return state.reject("cast", fmt.Errorf("%w: unsupported cast dtype pair %s to %s", ErrInvalid, srcDType, dstDType))
 	}
 	if !slices.Equal(input.state.shape, destination.state.shape) {
 		return state.reject("cast", fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
@@ -705,28 +706,205 @@ func (s *Scope) DivBroadcast(left, right, destination *Tensor) (err error) {
 	return s.broadcast("div broadcast", device.BroadcastDiv, device.ElementwiseDiv, true, left, right, destination)
 }
 
-// Equal records an elementwise comparison (left == right), writing 1.0 for
-// true and 0.0 for false with the multidirectional broadcasting,
-// Float32/Float16 dtype, and ownership rules of AddBroadcast. NaN compares
-// unequal to every value including itself.
+// Equal records an elementwise comparison (left == right) with multidirectional
+// broadcasting up to rank 6. For Float32, Float16, or Int32 matching inputs,
+// destination may be Int32 (writing 1 or 0). For backward compatibility,
+// Float32/Float16 inputs also accept a matching Float32/Float16 destination
+// (writing 1.0 or 0.0). NaN compares unequal to every value including itself.
 func (s *Scope) Equal(left, right, destination *Tensor) (err error) {
-	return s.broadcast("equal", device.BroadcastEqual, 0, false, left, right, destination)
+	return s.compare("equal", device.BroadcastEqual, true, left, right, destination)
 }
 
-// Greater records an elementwise comparison (left > right), writing 1.0 for
-// true and 0.0 for false with the multidirectional broadcasting,
-// Float32/Float16 dtype, and ownership rules of AddBroadcast. NaN comparisons
-// evaluate to 0.0.
+// Greater records an elementwise comparison (left > right) with the
+// broadcasting, dtype, and ownership rules of Equal.
 func (s *Scope) Greater(left, right, destination *Tensor) (err error) {
-	return s.broadcast("greater", device.BroadcastGreater, 0, false, left, right, destination)
+	return s.compare("greater", device.BroadcastGreater, true, left, right, destination)
+}
+
+// GreaterOrEqual records an elementwise comparison (left >= right) with
+// multidirectional broadcasting up to rank 6 for matching Float32, Float16, or
+// Int32 inputs, writing Int32 (1 or 0) into destination. NaN comparisons
+// evaluate to 0.
+func (s *Scope) GreaterOrEqual(left, right, destination *Tensor) (err error) {
+	return s.compare("greater or equal", device.BroadcastGreaterOrEqual, false, left, right, destination)
+}
+
+// Less records an elementwise comparison (left < right) with the broadcasting,
+// dtype, and ownership rules of GreaterOrEqual.
+func (s *Scope) Less(left, right, destination *Tensor) (err error) {
+	return s.compare("less", device.BroadcastLess, false, left, right, destination)
+}
+
+// LessOrEqual records an elementwise comparison (left <= right) with the
+// broadcasting, dtype, and ownership rules of GreaterOrEqual.
+func (s *Scope) LessOrEqual(left, right, destination *Tensor) (err error) {
+	return s.compare("less or equal", device.BroadcastLessOrEqual, false, left, right, destination)
+}
+
+// LogicalAnd records an elementwise logical AND ((left != 0) && (right != 0))
+// with multidirectional broadcasting up to rank 6 for Int32 tensors, writing
+// Int32 (1 or 0) into destination.
+func (s *Scope) LogicalAnd(left, right, destination *Tensor) (err error) {
+	return s.logicalBinary("logical and", device.BroadcastLogicalAnd, left, right, destination)
+}
+
+// LogicalOr records an elementwise logical OR ((left != 0) || (right != 0))
+// with multidirectional broadcasting up to rank 6 for Int32 tensors, writing
+// Int32 (1 or 0) into destination.
+func (s *Scope) LogicalOr(left, right, destination *Tensor) (err error) {
+	return s.logicalBinary("logical or", device.BroadcastLogicalOr, left, right, destination)
+}
+
+// LogicalNot records an elementwise logical NOT (input == 0 ? 1 : 0) for Int32
+// tensors of identical shape, writing Int32 (1 or 0) into destination.
+func (s *Scope) LogicalNot(input, destination *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject("logical not", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+	)
+	if srcStorage.dtype != Int32 || dstStorage.dtype != Int32 {
+		return state.reject("logical not", fmt.Errorf("%w: logical not requires int32 tensors, got %s and %s", ErrInvalid, srcStorage.dtype, dstStorage.dtype))
+	}
+	if !slices.Equal(input.state.shape, destination.state.shape) {
+		return state.reject("logical not", fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
+	}
+	if dstStorage.count > math.MaxUint32 {
+		return state.reject("logical not", fmt.Errorf("%w: tensor element count exceeds the Metal logical not index range", ErrInvalid))
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject("logical not", err)
+	}
+	if dstStorage.count == 0 {
+		return nil
+	}
+	if err = state.commands.encodeLogicalNot(srcStorage.buffer, dstStorage.buffer, uint32(dstStorage.count)); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode logical not: %w", err)
+	}
+	return nil
+}
+
+func (s *Scope) compare(
+	name string,
+	operation device.BroadcastOperation,
+	allowFloatOutput bool,
+	left, right, destination *Tensor,
+) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if left == nil || left.state == nil || right == nil || right.state == nil || destination == nil || destination.state == nil {
+		return state.reject(name, fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	var (
+		leftStorage  = left.state.storage
+		rightStorage = right.state.storage
+		dstStorage   = destination.state.storage
+		inDType      = leftStorage.dtype
+		dstDType     = dstStorage.dtype
+	)
+	if (inDType != Float32 && inDType != Float16 && inDType != Int32) || rightStorage.dtype != inDType {
+		return state.reject(name, fmt.Errorf("%w: %s requires matching float32, float16, or int32 inputs", ErrInvalid, name))
+	}
+	if dstDType != Int32 {
+		if !allowFloatOutput || inDType == Int32 || dstDType != inDType {
+			return state.reject(name, fmt.Errorf("%w: %s requires int32 destination (got %s)", ErrInvalid, name, dstDType))
+		}
+	}
+	if leftStorage.count > math.MaxUint32 || rightStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal broadcast index range", ErrInvalid))
+	}
+	var (
+		expectedShape [maxBroadcastRank]int64
+		expectedRank  int
+		spec          device.BroadcastSpec
+	)
+	if expectedShape, expectedRank, spec, _, err = buildBroadcastSpec(left.state.shape, right.state.shape); err != nil {
+		return state.reject(name, err)
+	}
+	spec.Float16 = inDType == Float16
+	spec.Int32 = inDType == Int32
+	spec.OutInt32 = dstDType == Int32
+	if !slices.Equal(destination.state.shape, expectedShape[:expectedRank]) {
+		return state.reject(name, fmt.Errorf("%w: destination shape %v must match broadcast shape %v", ErrInvalid, destination.state.shape, expectedShape[:expectedRank]))
+	}
+	if err = state.acquire(destination, left, right); err != nil {
+		return state.reject(name, err)
+	}
+	if err = state.commands.encodeBroadcast(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer, operation, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode %s: %w", name, err)
+	}
+	return nil
+}
+
+func (s *Scope) logicalBinary(
+	name string,
+	operation device.BroadcastOperation,
+	left, right, destination *Tensor,
+) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if left == nil || left.state == nil || right == nil || right.state == nil || destination == nil || destination.state == nil {
+		return state.reject(name, fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	var (
+		leftStorage  = left.state.storage
+		rightStorage = right.state.storage
+		dstStorage   = destination.state.storage
+	)
+	if leftStorage.dtype != Int32 || rightStorage.dtype != Int32 || dstStorage.dtype != Int32 {
+		return state.reject(name, fmt.Errorf("%w: %s requires int32 tensors", ErrInvalid, name))
+	}
+	if leftStorage.count > math.MaxUint32 || rightStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
+		return state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal broadcast index range", ErrInvalid))
+	}
+	var (
+		expectedShape [maxBroadcastRank]int64
+		expectedRank  int
+		spec          device.BroadcastSpec
+	)
+	if expectedShape, expectedRank, spec, _, err = buildBroadcastSpec(left.state.shape, right.state.shape); err != nil {
+		return state.reject(name, err)
+	}
+	spec.Int32 = true
+	spec.OutInt32 = true
+	if !slices.Equal(destination.state.shape, expectedShape[:expectedRank]) {
+		return state.reject(name, fmt.Errorf("%w: destination shape %v must match broadcast shape %v", ErrInvalid, destination.state.shape, expectedShape[:expectedRank]))
+	}
+	if err = state.acquire(destination, left, right); err != nil {
+		return state.reject(name, err)
+	}
+	if err = state.commands.encodeBroadcast(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer, operation, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode %s: %w", name, err)
+	}
+	return nil
 }
 
 // Where records an elementwise ternary select (condition != 0 ? x : y) with
 // NumPy-style multidirectional broadcasting across condition, x, and y up to
-// rank 6. All four tensors must share a Float32 or Float16 dtype, belong to
-// the scope's device, contain at most 2³²−1 elements each, and destination
-// must match the broadcast output shape without aliasing any input (including
-// through Tensor.View). Duplicate read inputs are permitted.
+// rank 6. x, y, and destination must share a Float32, Float16, or Int32 dtype;
+// condition must be Int32 or match destination's floating-point dtype. All
+// tensors must belong to the scope's device, contain at most 2³²−1 elements
+// each, and destination must match the broadcast output shape without aliasing
+// any input (including through Tensor.View). Duplicate read inputs are permitted.
 func (s *Scope) Where(condition, x, y, destination *Tensor) (err error) {
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
@@ -745,9 +923,12 @@ func (s *Scope) Where(condition, x, y, destination *Tensor) (err error) {
 		dstStorage  = destination.state.storage
 		dstDType    = dstStorage.dtype
 	)
-	if (dstDType != Float32 && dstDType != Float16) ||
-		condStorage.dtype != dstDType || xStorage.dtype != dstDType || yStorage.dtype != dstDType {
-		return state.reject("where", fmt.Errorf("%w: where requires matching float32 or float16 tensors", ErrInvalid))
+	if (dstDType != Float32 && dstDType != Float16 && dstDType != Int32) ||
+		xStorage.dtype != dstDType || yStorage.dtype != dstDType {
+		return state.reject("where", fmt.Errorf("%w: where requires matching float32, float16, or int32 data tensors", ErrInvalid))
+	}
+	if condStorage.dtype != Int32 && (dstDType == Int32 || condStorage.dtype != dstDType) {
+		return state.reject("where", fmt.Errorf("%w: where condition must be int32 or match data dtype %s, got %s", ErrInvalid, dstDType, condStorage.dtype))
 	}
 	if condStorage.count > math.MaxUint32 || xStorage.count > math.MaxUint32 ||
 		yStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
@@ -762,6 +943,8 @@ func (s *Scope) Where(condition, x, y, destination *Tensor) (err error) {
 		return state.reject("where", err)
 	}
 	spec.Float16 = dstDType == Float16
+	spec.Int32 = dstDType == Int32
+	spec.CondInt32 = condStorage.dtype == Int32
 	if !slices.Equal(destination.state.shape, expectedShape[:expectedRank]) {
 		return state.reject("where", fmt.Errorf("%w: destination shape %v must match broadcast shape %v", ErrInvalid, destination.state.shape, expectedShape[:expectedRank]))
 	}
@@ -1487,8 +1670,8 @@ func (s *Scope) ReduceSum(input, destination *Tensor, axis int) (err error) {
 		dstShape   = destination.state.shape
 		rank       = len(srcShape)
 	)
-	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
-		return state.reject("reduce sum", fmt.Errorf("%w: reduce sum requires float32 or float16 tensors, got %s", ErrInvalid, srcStorage.dtype))
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 && srcStorage.dtype != Int32 {
+		return state.reject("reduce sum", fmt.Errorf("%w: reduce sum requires float32, float16, or int32 tensors, got %s", ErrInvalid, srcStorage.dtype))
 	}
 	if dstStorage.dtype != srcStorage.dtype {
 		return state.reject("reduce sum", fmt.Errorf("%w: reduce sum requires matching %s tensors, got %s", ErrInvalid, srcStorage.dtype, dstStorage.dtype))

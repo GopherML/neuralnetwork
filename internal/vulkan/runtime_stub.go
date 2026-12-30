@@ -84,6 +84,9 @@ func (*Scope) EncodeKVAppend(*Buffer, *Buffer, *Buffer, uint32, uint32, bool) er
 func (*Scope) EncodeBroadcast(*Buffer, *Buffer, *Buffer, device.BroadcastOperation, device.BroadcastSpec) error {
 	return ErrBackendUnavailable
 }
+func (*Scope) EncodeLogicalNot(*Buffer, *Buffer, uint32) error {
+	return ErrBackendUnavailable
+}
 func (*Scope) EncodeAddRowVector(*Buffer, *Buffer, uint32, uint32, bool) error {
 	return ErrBackendUnavailable
 }
@@ -155,6 +158,9 @@ func (*Scope) EncodeTile(*Buffer, *Buffer, device.TileSpec) error {
 	return ErrBackendUnavailable
 }
 func (*Scope) EncodeReduceSum(*Buffer, *Buffer, uint32, uint32, uint32, bool) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeReduceSumInt32(*Buffer, *Buffer, uint32, uint32, uint32) error {
 	return ErrBackendUnavailable
 }
 func (*Scope) EncodeReduceMinMax(*Buffer, *Buffer, uint32, uint32, uint32, bool, bool) error {

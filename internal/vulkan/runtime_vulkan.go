@@ -757,9 +757,6 @@ func (s *Scope) EncodeElementwise(left, right, dst *Buffer, op Op) error {
 	if count == 0 {
 		return nil
 	}
-	var push [4]byte
-	binary.LittleEndian.PutUint32(push[0:4], count)
-	groups := (count + 255) / 256
 
 	var bufs []*Buffer
 	if right != nil {
@@ -767,6 +764,36 @@ func (s *Scope) EncodeElementwise(left, right, dst *Buffer, op Op) error {
 	} else {
 		bufs = []*Buffer{left, dst}
 	}
+
+	// Packed 4xFP16 (uvec2 = 8 bytes/thread) fast-path for hot ViT FP16 elementwise ops.
+	if elemBytes == 2 && count%4 == 0 {
+		var vecOp Op
+		switch op {
+		case OpAddF16:
+			vecOp = OpAddF16Vec4
+		case OpMulF16:
+			vecOp = OpMulF16Vec4
+		case OpGELUF16:
+			vecOp = OpGELUF16Vec4
+		case OpGELUTanhF16:
+			vecOp = OpGELUTanhF16Vec4
+		case OpErfF16:
+			vecOp = OpErfF16Vec4
+		}
+		if vecOp != 0 {
+			countVec := count / 4
+			groups := (countVec + 255) / 256
+			if groups <= 65535 {
+				var push [4]byte
+				binary.LittleEndian.PutUint32(push[0:4], countVec)
+				return s.dispatch(vecOp, bufs, push[:], groups, 1, 1)
+			}
+		}
+	}
+
+	var push [4]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	groups := (count + 255) / 256
 	return s.dispatch(op, bufs, push[:], groups, 1, 1)
 }
 
@@ -1063,6 +1090,64 @@ func (s *Scope) EncodeTranspose(src, dst *Buffer, spec device.TransposeSpec) err
 		return s.dispatch(op, []*Buffer{src, dst}, push[:], gx, gy, 1)
 	}
 
+	// Fast-path for inner-contiguous N-D transposes (e.g. 4D attention [B, S, H, D] <-> [B, H, S, D]):
+	// pack contiguous inner elements into 16-byte uvec4 (or 4-byte uint for 2B elements).
+	if spec.Rank >= 2 && spec.Rank <= 6 && spec.InStrides[spec.Rank-1] == 1 && spec.OutStrides[spec.Rank-1] == 1 {
+		vecElems := uint32(16) / spec.ElemBytes
+		innerDim := spec.Dims[spec.Rank-1]
+		if innerDim > 0 && innerDim%vecElems == 0 && spec.Count%vecElems == 0 &&
+			src.byteSize >= uint64(spec.Count)*uint64(spec.ElemBytes) &&
+			dst.byteSize >= uint64(spec.Count)*uint64(spec.ElemBytes) {
+			aligned := true
+			for d := uint32(0); d < spec.Rank-1; d++ {
+				if spec.InStrides[d]%vecElems != 0 || spec.OutStrides[d]%vecElems != 0 {
+					aligned = false
+					break
+				}
+			}
+			if aligned {
+				countVec := spec.Count / vecElems
+				groups := (countVec + 255) / 256
+				gx, gy := grid2D(groups)
+				var push [64]byte
+				binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
+				binary.LittleEndian.PutUint32(push[4:8], countVec)
+				binary.LittleEndian.PutUint32(push[8:12], gx)
+				binary.LittleEndian.PutUint32(push[12:16], 0)
+				for i := uint32(0); i < spec.Rank-1; i++ {
+					binary.LittleEndian.PutUint32(push[16+i*4:20+i*4], spec.OutStrides[i]/vecElems)
+					binary.LittleEndian.PutUint32(push[40+i*4:44+i*4], spec.InStrides[i]/vecElems)
+				}
+				binary.LittleEndian.PutUint32(push[16+(spec.Rank-1)*4:20+(spec.Rank-1)*4], 1)
+				binary.LittleEndian.PutUint32(push[40+(spec.Rank-1)*4:44+(spec.Rank-1)*4], 1)
+				return s.dispatch(OpTransposeVec4, []*Buffer{src, dst}, push[:], gx, gy, 1)
+			}
+		}
+		if spec.ElemBytes == 2 && innerDim > 0 && innerDim%2 == 0 && spec.Count%2 == 0 {
+			aligned2 := true
+			for d := uint32(0); d < spec.Rank-1; d++ {
+				if spec.InStrides[d]%2 != 0 || spec.OutStrides[d]%2 != 0 {
+					aligned2 = false
+					break
+				}
+			}
+			if aligned2 {
+				countU32 := spec.Count / 2
+				var push [56]byte
+				binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
+				binary.LittleEndian.PutUint32(push[4:8], countU32)
+				for i := uint32(0); i < spec.Rank-1; i++ {
+					binary.LittleEndian.PutUint32(push[8+i*4:12+i*4], spec.OutStrides[i]/2)
+					binary.LittleEndian.PutUint32(push[32+i*4:36+i*4], spec.InStrides[i]/2)
+				}
+				binary.LittleEndian.PutUint32(push[8+(spec.Rank-1)*4:12+(spec.Rank-1)*4], 1)
+				binary.LittleEndian.PutUint32(push[32+(spec.Rank-1)*4:36+(spec.Rank-1)*4], 1)
+				groups := (countU32 + 255) / 256
+				return s.dispatch(OpTransposeGeneralU32, []*Buffer{src, dst}, push[:], groups, 1, 1)
+			}
+		}
+	}
+
 	op := OpTransposeGeneralU32
 	if spec.ElemBytes == 2 {
 		op = OpTransposeGeneralU16
@@ -1091,6 +1176,32 @@ func (s *Scope) EncodeLayerNorm(input, weight, bias, dst *Buffer, rows, width ui
 	if bias != nil {
 		hasBias = 1
 		biasBuf = bias
+	}
+
+	// Fast-path for homogeneous F32/F16 LayerNorm with width % 4 == 0:
+	// 4x vectorized loads/stores, single-read register cache for width <= 512,
+	// and 4-barrier shared-memory reduction.
+	if width%4 == 0 {
+		if ioFloat16 && weightDType == DTypeFloat16 && (hasBias == 0 || biasDType == DTypeFloat16) {
+			gx, gy := grid2D(rows)
+			var push [20]byte
+			binary.LittleEndian.PutUint32(push[0:4], rows)
+			binary.LittleEndian.PutUint32(push[4:8], width)
+			binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(epsilon))
+			binary.LittleEndian.PutUint32(push[12:16], hasBias)
+			binary.LittleEndian.PutUint32(push[16:20], gx)
+			return s.dispatch(OpLayerNormVec4F16, []*Buffer{input, weight, biasBuf, dst}, push[:], gx, gy, 1)
+		}
+		if !ioFloat16 && weightDType == DTypeFloat32 && (hasBias == 0 || biasDType == DTypeFloat32) && (width <= 512 || rows >= 256) {
+			gx, gy := grid2D(rows)
+			var push [20]byte
+			binary.LittleEndian.PutUint32(push[0:4], rows)
+			binary.LittleEndian.PutUint32(push[4:8], width)
+			binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(epsilon))
+			binary.LittleEndian.PutUint32(push[12:16], hasBias)
+			binary.LittleEndian.PutUint32(push[16:20], gx)
+			return s.dispatch(OpLayerNormVec4F32, []*Buffer{input, weight, biasBuf, dst}, push[:], gx, gy, 1)
+		}
 	}
 
 	var op Op
@@ -1333,12 +1444,66 @@ func (s *Scope) EncodeBroadcast(left, right, dst *Buffer, operation device.Broad
 	if spec.Count == 0 {
 		return nil
 	}
-	if operation > device.BroadcastGreater {
+	if operation > device.BroadcastLogicalOr {
 		return fmt.Errorf("%w: broadcast operation %d", ErrUnsupported, operation)
 	}
-	op := OpBroadcastF32
-	if spec.Float16 {
+	if !spec.Int32 && !spec.OutInt32 && operation <= device.BroadcastDiv &&
+		spec.Rank == 2 && spec.OutStrides[1] == 1 && spec.Dims[1] >= 64 && spec.Dims[1]%4 == 0 &&
+		spec.OutStrides[0] == spec.Dims[1] && spec.Dims[0] > 0 && spec.Dims[0] <= 65535*8 {
+		rows := spec.Dims[0]
+		colsVec := spec.Dims[1] / 4
+		gx := (colsVec + 31) / 32
+		gy := (rows + 7) / 8
+		if gx <= 65535 && gy <= 65535 {
+			leftIsMat := spec.LeftStrides[0] == spec.Dims[1] && spec.LeftStrides[1] == 1 && spec.RightStrides[0] == 0 && spec.RightStrides[1] == 1
+			rightIsMat := spec.RightStrides[0] == spec.Dims[1] && spec.RightStrides[1] == 1 && spec.LeftStrides[0] == 0 && spec.LeftStrides[1] == 1
+			if leftIsMat || rightIsMat {
+				op := OpBroadcastRowVec4F32
+				if spec.Float16 {
+					op = OpBroadcastRowVec4F16
+				}
+				matBuf, rowBuf := left, right
+				swap := uint32(0)
+				if rightIsMat {
+					matBuf, rowBuf = right, left
+					swap = 1
+				}
+				var push [16]byte
+				binary.LittleEndian.PutUint32(push[0:4], uint32(operation))
+				binary.LittleEndian.PutUint32(push[4:8], swap)
+				binary.LittleEndian.PutUint32(push[8:12], rows)
+				binary.LittleEndian.PutUint32(push[12:16], colsVec)
+				return s.dispatch(op, []*Buffer{matBuf, rowBuf, dst}, push[:], gx, gy, 1)
+			}
+		}
+	}
+
+	var op Op
+	switch {
+	case spec.Int32:
+		if operation < device.BroadcastEqual || operation > device.BroadcastLogicalOr {
+			return fmt.Errorf("%w: int32 broadcast operation %d", ErrUnsupported, operation)
+		}
+		op = OpBroadcastI32
+	case spec.OutInt32:
+		if operation < device.BroadcastEqual || operation > device.BroadcastLessOrEqual {
+			return fmt.Errorf("%w: comparison broadcast operation %d", ErrUnsupported, operation)
+		}
+		if spec.Float16 {
+			op = OpBroadcastCmpF16I32
+		} else {
+			op = OpBroadcastCmpF32I32
+		}
+	case spec.Float16:
+		if operation > device.BroadcastGreater {
+			return fmt.Errorf("%w: float16 broadcast operation %d", ErrUnsupported, operation)
+		}
 		op = OpBroadcastF16
+	default:
+		if operation > device.BroadcastGreater {
+			return fmt.Errorf("%w: float32 broadcast operation %d", ErrUnsupported, operation)
+		}
+		op = OpBroadcastF32
 	}
 	var push [84]byte
 	binary.LittleEndian.PutUint32(push[0:4], uint32(operation))
@@ -1353,6 +1518,20 @@ func (s *Scope) EncodeBroadcast(left, right, dst *Buffer, operation device.Broad
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groups, 1, 1)
 }
 
+// EncodeLogicalNot records an Int32 elementwise logical NOT (x == 0 ? 1 : 0).
+func (s *Scope) EncodeLogicalNot(input, dst *Buffer, count uint32) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil logical not buffer", ErrInvalid)
+	}
+	if count == 0 {
+		return nil
+	}
+	var push [4]byte
+	binary.LittleEndian.PutUint32(push[0:4], count)
+	groups := (count + 255) / 256
+	return s.dispatch(OpLogicalNotI32, []*Buffer{input, dst}, push[:], groups, 1, 1)
+}
+
 // EncodeAddRowVector records an in-place row-vector addition values[..., c] += rowVector[c].
 func (s *Scope) EncodeAddRowVector(values, rowVector *Buffer, rows, cols uint32, float16 bool) error {
 	if values == nil || rowVector == nil {
@@ -1361,6 +1540,21 @@ func (s *Scope) EncodeAddRowVector(values, rowVector *Buffer, rows, cols uint32,
 	count := rows * cols
 	if count == 0 {
 		return nil
+	}
+	if cols >= 64 && cols%4 == 0 && rows <= 65535*8 {
+		colsVec := cols / 4
+		gx := (colsVec + 31) / 32
+		gy := (rows + 7) / 8
+		if gx <= 65535 && gy <= 65535 {
+			op := OpAddRowVectorVec4F32
+			if float16 {
+				op = OpAddRowVectorVec4F16
+			}
+			var push [8]byte
+			binary.LittleEndian.PutUint32(push[0:4], rows)
+			binary.LittleEndian.PutUint32(push[4:8], colsVec)
+			return s.dispatch(op, []*Buffer{values, rowVector}, push[:], gx, gy, 1)
+		}
 	}
 	op := OpAddRowVectorF32
 	if float16 {
@@ -1569,9 +1763,23 @@ func (s *Scope) EncodeWhere(condition, x, y, dst *Buffer, spec device.WhereSpec)
 	if spec.Count == 0 {
 		return nil
 	}
-	op := OpWhereF32
-	if spec.Float16 {
+	var op Op
+	switch {
+	case spec.Int32:
+		if !spec.CondInt32 {
+			return fmt.Errorf("%w: int32 where requires int32 condition", ErrUnsupported)
+		}
+		op = OpWhereI32
+	case spec.CondInt32:
+		if spec.Float16 {
+			op = OpWhereCondI32F16
+		} else {
+			op = OpWhereCondI32F32
+		}
+	case spec.Float16:
 		op = OpWhereF16
+	default:
+		op = OpWhereF32
 	}
 	var push [104]byte
 	binary.LittleEndian.PutUint32(push[0:4], spec.Rank)
@@ -1615,6 +1823,10 @@ func (s *Scope) EncodeCast(input, dst *Buffer, count uint32, srcDType, dstDType 
 		op = OpCastI32ToF32
 	case srcDType == DTypeFloat32 && dstDType == DTypeInt32:
 		op = OpCastF32ToI32
+	case srcDType == DTypeInt32 && dstDType == DTypeFloat16:
+		op = OpCastI32ToF16
+	case srcDType == DTypeFloat16 && dstDType == DTypeInt32:
+		op = OpCastF16ToI32
 	default:
 		return fmt.Errorf("%w: cast %d -> %d", ErrUnsupported, srcDType, dstDType)
 	}
@@ -2334,6 +2546,35 @@ func (s *Scope) EncodeReduceSum(input, dst *Buffer, outer, axisSize, inner uint3
 	binary.LittleEndian.PutUint32(push[12:16], totalSlices)
 	binary.LittleEndian.PutUint32(push[16:20], gx)
 	return s.dispatch(op, []*Buffer{input, dst}, push[:], gx, gy, 1)
+}
+
+// EncodeReduceSumInt32 records an Int32 axis sum reduction.
+func (s *Scope) EncodeReduceSumInt32(input, dst *Buffer, outer, axisSize, inner uint32) error {
+	if input == nil || dst == nil {
+		return fmt.Errorf("%w: nil reduce sum buffer", ErrInvalid)
+	}
+	if outer == 0 || axisSize == 0 || inner == 0 {
+		return nil
+	}
+	if inner == 1 {
+		gx, gy := grid2D(outer)
+		var push [12]byte
+		binary.LittleEndian.PutUint32(push[0:4], outer)
+		binary.LittleEndian.PutUint32(push[4:8], axisSize)
+		binary.LittleEndian.PutUint32(push[8:12], gx)
+		return s.dispatch(OpReduceSumLastI32, []*Buffer{input, dst}, push[:], gx, gy, 1)
+	}
+
+	totalSlices := outer * inner
+	groups := (totalSlices + 255) / 256
+	gx, gy := grid2D(groups)
+	var push [20]byte
+	binary.LittleEndian.PutUint32(push[0:4], outer)
+	binary.LittleEndian.PutUint32(push[4:8], axisSize)
+	binary.LittleEndian.PutUint32(push[8:12], inner)
+	binary.LittleEndian.PutUint32(push[12:16], totalSlices)
+	binary.LittleEndian.PutUint32(push[16:20], gx)
+	return s.dispatch(OpReduceSumStridedI32, []*Buffer{input, dst}, push[:], gx, gy, 1)
 }
 
 // EncodeReduceMinMax records an axis min or max reduction with NaN propagation.

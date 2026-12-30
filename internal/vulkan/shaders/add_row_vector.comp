@@ -1,5 +1,51 @@
 #version 450
 
+#if defined(MODE_VEC4)
+// Vectorized in-place values[row * cols + col] += rowVector[col] for cols % 4 == 0.
+// Processes 4 elements/thread (vec4 for FP32, uvec2 = 4xFP16 for FP16) with zero
+// integer modulo and pure Tier-A Vulkan 1.2 (no 16-bit capability required).
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+#ifdef USE_F16
+layout(std430, set = 0, binding = 0) buffer ValuesBuf {
+    uvec2 values[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer RowVecBuf {
+    uvec2 rowVec[];
+};
+#else
+layout(std430, set = 0, binding = 0) buffer ValuesBuf {
+    vec4 values[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer RowVecBuf {
+    vec4 rowVec[];
+};
+#endif
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint colsVec; // cols / 4
+} pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (col >= pc.colsVec || row >= pc.rows) {
+        return;
+    }
+    uint idx = row * pc.colsVec + col;
+#ifdef USE_F16
+    uvec2 pv = values[idx];
+    uvec2 pr = rowVec[col];
+    vec2 lo = unpackHalf2x16(pv.x) + unpackHalf2x16(pr.x);
+    vec2 hi = unpackHalf2x16(pv.y) + unpackHalf2x16(pr.y);
+    values[idx] = uvec2(packHalf2x16(lo), packHalf2x16(hi));
+#else
+    values[idx] = values[idx] + rowVec[col];
+#endif
+}
+#else
+
 #ifdef USE_F16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -37,3 +83,4 @@ void main() {
     float v = LOAD_IO(values[idx]) + LOAD_IO(rowVec[col]);
     values[idx] = STORE_IO(v);
 }
+#endif

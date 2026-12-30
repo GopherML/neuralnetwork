@@ -795,3 +795,1199 @@ func BenchmarkViT384SDPA(b *testing.B) {
 		})
 	}
 }
+
+func runBatchedScopeBench(b *testing.B, rt *Runtime, reps int, encode func(sc *Scope) error) {
+	b.Helper()
+	warmup, err := rt.NewScope()
+	if err != nil {
+		b.Fatalf("warmup scope: %v", err)
+	}
+	if err := encode(warmup); err != nil {
+		_ = warmup.Release()
+		b.Fatalf("warmup encode: %v", err)
+	}
+	if err := warmup.Commit(); err != nil {
+		_ = warmup.Release()
+		b.Fatalf("warmup commit: %v", err)
+	}
+	if err := warmup.Wait(); err != nil {
+		_ = warmup.Release()
+		b.Fatalf("warmup wait: %v", err)
+	}
+	_ = warmup.Release()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sc, err := rt.NewScope()
+		if err != nil {
+			b.Fatalf("NewScope: %v", err)
+		}
+		for r := 0; r < reps; r++ {
+			if err := encode(sc); err != nil {
+				_ = sc.Release()
+				b.Fatalf("encode: %v", err)
+			}
+		}
+		if err := sc.Commit(); err != nil {
+			_ = sc.Release()
+			b.Fatalf("Commit: %v", err)
+		}
+		if err := sc.Wait(); err != nil {
+			_ = sc.Release()
+			b.Fatalf("Wait: %v", err)
+		}
+		_ = sc.Release()
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*reps)/1e6, "ms/op")
+}
+
+func BenchmarkViT384NonSDPABreakdown(b *testing.B) {
+	rt, err := Open()
+	if errors.Is(err, ErrBackendUnavailable) {
+		b.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		b.Fatalf("Open() failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	const reps = 10
+
+	for _, f16 := range []bool{true, false} {
+		dtName := "F32"
+		elemBytes := uint64(4)
+		dtTag := DTypeFloat32
+		if f16 {
+			if !rt.DeviceInfo().Has16BitStorage {
+				continue
+			}
+			dtName = "F16"
+			elemBytes = 2
+			dtTag = DTypeFloat16
+		}
+
+		// 1. LayerNorm [2501, 384] and [626, 384]
+		for _, rows := range []uint32{2501, 626} {
+			b.Run("LayerNorm_"+dtName+"_"+u32Str(rows)+"x384", func(b *testing.B) {
+				const width = 384
+				inBuf, err := rt.NewByteBuffer(uint64(rows) * width * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer inBuf.Release()
+				wBuf, err := rt.NewByteBuffer(width * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer wBuf.Release()
+				bBuf, err := rt.NewByteBuffer(width * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer bBuf.Release()
+				outBuf, err := rt.NewByteBuffer(uint64(rows) * width * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer outBuf.Release()
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeLayerNorm(inBuf, wBuf, bBuf, outBuf, rows, width, 1e-6, f16, dtTag, dtTag)
+				})
+			})
+		}
+
+		// 2. Transpose 4D [1, 2501, 6, 64] -> [1, 6, 2501, 64] (coalesced rank-3 [6, 2501, 64]) and reverse
+		for _, seq := range []uint32{2501, 626} {
+			b.Run("Transpose4D_Fwd_"+dtName+"_1x"+u32Str(seq)+"x6x64", func(b *testing.B) {
+				count := seq * 6 * 64
+				srcBuf, err := rt.NewByteBuffer(uint64(count) * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer srcBuf.Release()
+				dstBuf, err := rt.NewByteBuffer(uint64(count) * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer dstBuf.Release()
+				spec := device.TransposeSpec{
+					Rank:       3,
+					Count:      count,
+					ElemBytes:  uint32(elemBytes),
+					Dims:       [6]uint32{6, seq, 64},
+					OutStrides: [6]uint32{seq * 64, 64, 1},
+					InStrides:  [6]uint32{64, 384, 1},
+				}
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeTranspose(srcBuf, dstBuf, spec)
+				})
+			})
+
+			b.Run("Transpose4D_Rev_"+dtName+"_1x6x"+u32Str(seq)+"x64", func(b *testing.B) {
+				count := seq * 6 * 64
+				srcBuf, err := rt.NewByteBuffer(uint64(count) * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer srcBuf.Release()
+				dstBuf, err := rt.NewByteBuffer(uint64(count) * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer dstBuf.Release()
+				spec := device.TransposeSpec{
+					Rank:       3,
+					Count:      count,
+					ElemBytes:  uint32(elemBytes),
+					Dims:       [6]uint32{seq, 6, 64},
+					OutStrides: [6]uint32{384, 64, 1},
+					InStrides:  [6]uint32{64, seq * 64, 1},
+				}
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeTranspose(srcBuf, dstBuf, spec)
+				})
+			})
+		}
+
+		// 3. GELU / GELUTanh / Erf [2501, 1536]
+		for _, opCase := range []struct {
+			name string
+			op32 Op
+			op16 Op
+		}{
+			{"GELU", OpGELU, OpGELUF16},
+			{"GELUTanh", OpGELUTanh, OpGELUTanhF16},
+			{"Erf", OpErf, OpErfF16},
+		} {
+			b.Run(opCase.name+"_"+dtName+"_2501x1536", func(b *testing.B) {
+				const count = 2501 * 1536
+				srcBuf, err := rt.NewByteBuffer(uint64(count) * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer srcBuf.Release()
+				dstBuf, err := rt.NewByteBuffer(uint64(count) * elemBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer dstBuf.Release()
+				op := opCase.op32
+				if f16 {
+					op = opCase.op16
+				}
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeElementwise(srcBuf, nil, dstBuf, op)
+				})
+			})
+		}
+
+		// 4. Residual Add [2501, 384] and [2501, 1536]
+		b.Run("Add_"+dtName+"_2501x384", func(b *testing.B) {
+			const count = 2501 * 384
+			aBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+			defer aBuf.Release()
+			bBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+			defer bBuf.Release()
+			cBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+			defer cBuf.Release()
+			op := OpAdd
+			if f16 {
+				op = OpAddF16
+			}
+			runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+				return sc.EncodeElementwise(aBuf, bBuf, cBuf, op)
+			})
+		})
+
+		// 5. Broadcast Bias Add [2501, 1536] + [1536] and AddRowVector [2501, 1536] + [1536]
+		b.Run("BroadcastAddRow_"+dtName+"_2501x1536", func(b *testing.B) {
+			const rows, cols = 2501, 1536
+			const count = rows * cols
+			lBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+			defer lBuf.Release()
+			rBuf, _ := rt.NewByteBuffer(uint64(cols) * elemBytes)
+			defer rBuf.Release()
+			dBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+			defer dBuf.Release()
+			spec := device.BroadcastSpec{
+				Rank:         2,
+				Count:        count,
+				Dims:         [6]uint32{rows, cols},
+				OutStrides:   [6]uint32{cols, 1},
+				LeftStrides:  [6]uint32{cols, 1},
+				RightStrides: [6]uint32{0, 1},
+				Float16:      f16,
+			}
+			runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+				return sc.EncodeBroadcast(lBuf, rBuf, dBuf, device.BroadcastAdd, spec)
+			})
+		})
+
+		b.Run("AddRowVector_"+dtName+"_2501x1536", func(b *testing.B) {
+			const rows, cols = 2501, 1536
+			lBuf, _ := rt.NewByteBuffer(uint64(rows*cols) * elemBytes)
+			defer lBuf.Release()
+			rBuf, _ := rt.NewByteBuffer(uint64(cols) * elemBytes)
+			defer rBuf.Release()
+			runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+				return sc.EncodeAddRowVector(lBuf, rBuf, rows, cols, f16)
+			})
+		})
+
+		// 6. GridSample2D (deformable attention & spatial warp shapes)
+		for _, gs := range []struct {
+			name                string
+			batch, ch, inH, inW uint32
+			outH, outW          uint32
+		}{
+			{"B8_C32_50x50_Q300x4", 8, 32, 50, 50, 300, 4},
+			{"B1_C256_50x50_Q300x4", 1, 256, 50, 50, 300, 4},
+			{"B1_C384_50x50_Q50x50", 1, 384, 50, 50, 50, 50},
+		} {
+			b.Run("GridSample2D_"+dtName+"_"+gs.name, func(b *testing.B) {
+				inBuf, _ := rt.NewByteBuffer(uint64(gs.batch*gs.ch*gs.inH*gs.inW) * elemBytes)
+				defer inBuf.Release()
+				gridBuf, _ := rt.NewByteBuffer(uint64(gs.batch*gs.outH*gs.outW*2) * elemBytes)
+				defer gridBuf.Release()
+				outBuf, _ := rt.NewByteBuffer(uint64(gs.batch*gs.ch*gs.outH*gs.outW) * elemBytes)
+				defer outBuf.Release()
+				spec := device.GridSample2DSpec{
+					Batch: gs.batch, Channels: gs.ch,
+					InH: gs.inH, InW: gs.inW,
+					OutH: gs.outH, OutW: gs.outW,
+					Mode:        device.GridSampleBilinear,
+					PaddingMode: device.GridSamplePadZeros,
+					Float16:     f16,
+				}
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeGridSample2D(inBuf, gridBuf, outBuf, spec)
+				})
+			})
+		}
+
+		// 7. TopK(N=2500, K=300)
+		b.Run("TopK_"+dtName+"_N2500_K300", func(b *testing.B) {
+			const n, k = 2500, 300
+			inBuf, _ := rt.NewByteBuffer(uint64(n) * elemBytes)
+			defer inBuf.Release()
+			valBuf, _ := rt.NewByteBuffer(uint64(k) * elemBytes)
+			defer valBuf.Release()
+			idxBuf, _ := rt.NewByteBuffer(uint64(k) * 4)
+			defer idxBuf.Release()
+			// Populate non-constant input so TopK streaming exercises realistic merges.
+			if f16 {
+				bits := make([]uint16, n)
+				for i := range bits {
+					bits[i] = float32ToFloat16Bits(float32(((i*37+13)%1000)-500) * 0.01)
+				}
+				_ = inBuf.UploadUint16(bits)
+			} else {
+				vals := make([]float32, n)
+				for i := range vals {
+					vals[i] = float32(((i*37+13)%1000)-500) * 0.01
+				}
+				_ = inBuf.Upload(vals)
+			}
+			spec := device.TopKSpec{
+				Outer: 1, AxisSize: n, Inner: 1, K: k, Largest: true, Float16: f16,
+			}
+			runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+				return sc.EncodeTopK(inBuf, valBuf, idxBuf, spec)
+			})
+		})
+	}
+}
+
+func BenchmarkViT384OptimizationGuards(b *testing.B) {
+	rt, err := Open()
+	if errors.Is(err, ErrBackendUnavailable) {
+		b.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		b.Fatalf("Open() failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	const reps = 10
+
+	for _, f16 := range []bool{true, false} {
+		dtName := "F32"
+		elemBytes := uint64(4)
+		dtTag := DTypeFloat32
+		if f16 {
+			if !rt.DeviceInfo().Has16BitStorage {
+				continue
+			}
+			dtName = "F16"
+			elemBytes = 2
+			dtTag = DTypeFloat16
+		}
+
+		// LayerNorm guards
+		for _, tc := range []struct {
+			name        string
+			rows, width uint32
+		}{
+			{"1024x256", 1024, 256},
+			{"64x768", 64, 768},
+			{"16x1024", 16, 1024},
+			{"32x384", 32, 384},
+			{"128x385_odd", 128, 385},
+		} {
+			b.Run("LayerNorm_"+dtName+"_"+tc.name, func(b *testing.B) {
+				inBuf, _ := rt.NewByteBuffer(uint64(tc.rows*tc.width) * elemBytes)
+				defer inBuf.Release()
+				wBuf, _ := rt.NewByteBuffer(uint64(tc.width) * elemBytes)
+				defer wBuf.Release()
+				bBuf, _ := rt.NewByteBuffer(uint64(tc.width) * elemBytes)
+				defer bBuf.Release()
+				outBuf, _ := rt.NewByteBuffer(uint64(tc.rows*tc.width) * elemBytes)
+				defer outBuf.Release()
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeLayerNorm(inBuf, wBuf, bBuf, outBuf, tc.rows, tc.width, 1e-6, f16, dtTag, dtTag)
+				})
+			})
+		}
+
+		// Transpose guards (H=12 D=32, small 4D, B=2 rank-4, odd inner)
+		for _, tc := range []struct {
+			name string
+			spec device.TransposeSpec
+		}{
+			{
+				"Fwd_1x2501x12x32",
+				device.TransposeSpec{
+					Rank: 3, Count: 2501 * 12 * 32, ElemBytes: uint32(elemBytes),
+					Dims: [6]uint32{12, 2501, 32}, OutStrides: [6]uint32{2501 * 32, 32, 1}, InStrides: [6]uint32{32, 384, 1},
+				},
+			},
+			{
+				"Rev_1x12x2501x32",
+				device.TransposeSpec{
+					Rank: 3, Count: 2501 * 12 * 32, ElemBytes: uint32(elemBytes),
+					Dims: [6]uint32{2501, 12, 32}, OutStrides: [6]uint32{384, 32, 1}, InStrides: [6]uint32{32, 2501 * 32, 1},
+				},
+			},
+			{
+				"Small_1x64x6x64",
+				device.TransposeSpec{
+					Rank: 3, Count: 64 * 6 * 64, ElemBytes: uint32(elemBytes),
+					Dims: [6]uint32{6, 64, 64}, OutStrides: [6]uint32{64 * 64, 64, 1}, InStrides: [6]uint32{64, 384, 1},
+				},
+			},
+			{
+				"Rank4_2x128x8x32",
+				device.TransposeSpec{
+					Rank: 4, Count: 2 * 128 * 8 * 32, ElemBytes: uint32(elemBytes),
+					Dims:       [6]uint32{2, 8, 128, 32},
+					OutStrides: [6]uint32{8 * 128 * 32, 128 * 32, 32, 1},
+					InStrides:  [6]uint32{128 * 8 * 32, 32, 8 * 32, 1},
+				},
+			},
+			{
+				"OddInner_1x64x6x13",
+				device.TransposeSpec{
+					Rank: 3, Count: 64 * 6 * 13, ElemBytes: uint32(elemBytes),
+					Dims: [6]uint32{6, 64, 13}, OutStrides: [6]uint32{64 * 13, 13, 1}, InStrides: [6]uint32{13, 78, 1},
+				},
+			},
+		} {
+			b.Run("Transpose_"+dtName+"_"+tc.name, func(b *testing.B) {
+				srcBuf, _ := rt.NewByteBuffer(uint64(tc.spec.Count) * elemBytes)
+				defer srcBuf.Release()
+				dstBuf, _ := rt.NewByteBuffer(uint64(tc.spec.Count) * elemBytes)
+				defer dstBuf.Release()
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeTranspose(srcBuf, dstBuf, tc.spec)
+				})
+			})
+		}
+
+		// BroadcastAddRow & AddRowVector guards
+		for _, tc := range []struct {
+			name       string
+			rows, cols uint32
+		}{
+			{"2501x384", 2501, 384},
+			{"626x1536", 626, 1536},
+			{"64x256", 64, 256},
+			{"256x13_odd", 256, 13},
+		} {
+			b.Run("BroadcastAddRow_"+dtName+"_"+tc.name, func(b *testing.B) {
+				count := tc.rows * tc.cols
+				lBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+				defer lBuf.Release()
+				rBuf, _ := rt.NewByteBuffer(uint64(tc.cols) * elemBytes)
+				defer rBuf.Release()
+				dBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+				defer dBuf.Release()
+				spec := device.BroadcastSpec{
+					Rank: 2, Count: count, Dims: [6]uint32{tc.rows, tc.cols},
+					OutStrides: [6]uint32{tc.cols, 1}, LeftStrides: [6]uint32{tc.cols, 1}, RightStrides: [6]uint32{0, 1},
+					Float16: f16,
+				}
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeBroadcast(lBuf, rBuf, dBuf, device.BroadcastAdd, spec)
+				})
+			})
+			b.Run("AddRowVector_"+dtName+"_"+tc.name, func(b *testing.B) {
+				lBuf, _ := rt.NewByteBuffer(uint64(tc.rows*tc.cols) * elemBytes)
+				defer lBuf.Release()
+				rBuf, _ := rt.NewByteBuffer(uint64(tc.cols) * elemBytes)
+				defer rBuf.Release()
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeAddRowVector(lBuf, rBuf, tc.rows, tc.cols, f16)
+				})
+			})
+		}
+
+		// GELU guards
+		for _, tc := range []struct {
+			name  string
+			count uint32
+		}{
+			{"626x1536", 626 * 1536},
+			{"64x384", 64 * 384},
+		} {
+			b.Run("GELU_"+dtName+"_"+tc.name, func(b *testing.B) {
+				srcBuf, _ := rt.NewByteBuffer(uint64(tc.count) * elemBytes)
+				defer srcBuf.Release()
+				dstBuf, _ := rt.NewByteBuffer(uint64(tc.count) * elemBytes)
+				defer dstBuf.Release()
+				op := OpGELU
+				if f16 {
+					op = OpGELUF16
+				}
+				runBatchedScopeBench(b, rt, reps, func(sc *Scope) error {
+					return sc.EncodeElementwise(srcBuf, nil, dstBuf, op)
+				})
+			})
+		}
+	}
+}
+
+func u32Str(v uint32) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [16]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}
+
+func TestTransposeVec4AndOddEdgeParity(t *testing.T) {
+	rt, err := Open()
+	if errors.Is(err, ErrBackendUnavailable) {
+		t.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	cases := []struct {
+		name string
+		f16  bool
+		spec device.TransposeSpec
+	}{
+		{
+			"F16_Fwd_1x65x6x64", true,
+			device.TransposeSpec{
+				Rank: 3, Count: 65 * 6 * 64, ElemBytes: 2,
+				Dims: [6]uint32{6, 65, 64}, OutStrides: [6]uint32{65 * 64, 64, 1}, InStrides: [6]uint32{64, 384, 1},
+			},
+		},
+		{
+			"F16_Rev_1x6x65x64", true,
+			device.TransposeSpec{
+				Rank: 3, Count: 65 * 6 * 64, ElemBytes: 2,
+				Dims: [6]uint32{65, 6, 64}, OutStrides: [6]uint32{384, 64, 1}, InStrides: [6]uint32{64, 65 * 64, 1},
+			},
+		},
+		{
+			"F32_Fwd_1x65x6x64", false,
+			device.TransposeSpec{
+				Rank: 3, Count: 65 * 6 * 64, ElemBytes: 4,
+				Dims: [6]uint32{6, 65, 64}, OutStrides: [6]uint32{65 * 64, 64, 1}, InStrides: [6]uint32{64, 384, 1},
+			},
+		},
+		{
+			"F32_Rev_1x6x65x64", false,
+			device.TransposeSpec{
+				Rank: 3, Count: 65 * 6 * 64, ElemBytes: 4,
+				Dims: [6]uint32{65, 6, 64}, OutStrides: [6]uint32{384, 64, 1}, InStrides: [6]uint32{64, 65 * 64, 1},
+			},
+		},
+		{
+			"F16_Rank4_2x13x5x16", true,
+			device.TransposeSpec{
+				Rank: 4, Count: 2 * 13 * 5 * 16, ElemBytes: 2,
+				Dims: [6]uint32{2, 5, 13, 16}, OutStrides: [6]uint32{5 * 13 * 16, 13 * 16, 16, 1}, InStrides: [6]uint32{13 * 5 * 16, 16, 5 * 16, 1},
+			},
+		},
+		{
+			"F32_Rank4_2x13x5x16", false,
+			device.TransposeSpec{
+				Rank: 4, Count: 2 * 13 * 5 * 16, ElemBytes: 4,
+				Dims: [6]uint32{2, 5, 13, 16}, OutStrides: [6]uint32{5 * 13 * 16, 13 * 16, 16, 1}, InStrides: [6]uint32{13 * 5 * 16, 16, 5 * 16, 1},
+			},
+		},
+		{
+			"F16_EvenNon8_1x9x4x6", true,
+			device.TransposeSpec{
+				Rank: 3, Count: 9 * 4 * 6, ElemBytes: 2,
+				Dims: [6]uint32{4, 9, 6}, OutStrides: [6]uint32{9 * 6, 6, 1}, InStrides: [6]uint32{6, 24, 1},
+			},
+		},
+		{
+			"F16_OddInner_1x7x5x13", true,
+			device.TransposeSpec{
+				Rank: 3, Count: 7 * 5 * 13, ElemBytes: 2,
+				Dims: [6]uint32{5, 7, 13}, OutStrides: [6]uint32{7 * 13, 13, 1}, InStrides: [6]uint32{13, 65, 1},
+			},
+		},
+		{
+			"F32_OddInner_1x7x5x13", false,
+			device.TransposeSpec{
+				Rank: 3, Count: 7 * 5 * 13, ElemBytes: 4,
+				Dims: [6]uint32{5, 7, 13}, OutStrides: [6]uint32{7 * 13, 13, 1}, InStrides: [6]uint32{13, 65, 1},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.f16 && !rt.DeviceInfo().Has16BitStorage {
+				t.Skip("device lacks 16-bit storage support")
+			}
+			n := int(tc.spec.Count)
+			elemBytes := uint64(tc.spec.ElemBytes)
+			srcBuf, err := rt.NewByteBuffer(uint64(n) * elemBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srcBuf.Release()
+			dstBuf, err := rt.NewByteBuffer(uint64(n) * elemBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dstBuf.Release()
+
+			if tc.f16 {
+				src := make([]uint16, n)
+				for i := range src {
+					src[i] = uint16((i*131 + 17) & 0xffff)
+				}
+				if err := srcBuf.UploadUint16(src); err != nil {
+					t.Fatal(err)
+				}
+				sc, err := rt.NewScope()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sc.EncodeTranspose(srcBuf, dstBuf, tc.spec); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				if err := sc.Commit(); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				if err := sc.Wait(); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				_ = sc.Release()
+
+				got := make([]uint16, n)
+				if err := dstBuf.DownloadUint16(got); err != nil {
+					t.Fatal(err)
+				}
+				for idx := uint32(0); idx < tc.spec.Count; idx++ {
+					rem := idx
+					inIdx := uint32(0)
+					for d := uint32(0); d < tc.spec.Rank; d++ {
+						c := rem / tc.spec.OutStrides[d]
+						rem -= c * tc.spec.OutStrides[d]
+						inIdx += c * tc.spec.InStrides[d]
+					}
+					if got[idx] != src[inIdx] {
+						t.Fatalf("idx=%d got=0x%04x want=0x%04x (inIdx=%d)", idx, got[idx], src[inIdx], inIdx)
+					}
+				}
+			} else {
+				src := make([]float32, n)
+				for i := range src {
+					src[i] = float32(i)*0.25 - 10.0
+				}
+				if err := srcBuf.Upload(src); err != nil {
+					t.Fatal(err)
+				}
+				sc, err := rt.NewScope()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sc.EncodeTranspose(srcBuf, dstBuf, tc.spec); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				if err := sc.Commit(); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				if err := sc.Wait(); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				_ = sc.Release()
+
+				got := make([]float32, n)
+				if err := dstBuf.Download(got); err != nil {
+					t.Fatal(err)
+				}
+				for idx := uint32(0); idx < tc.spec.Count; idx++ {
+					rem := idx
+					inIdx := uint32(0)
+					for d := uint32(0); d < tc.spec.Rank; d++ {
+						c := rem / tc.spec.OutStrides[d]
+						rem -= c * tc.spec.OutStrides[d]
+						inIdx += c * tc.spec.InStrides[d]
+					}
+					if got[idx] != src[inIdx] {
+						t.Fatalf("idx=%d got=%g want=%g (inIdx=%d)", idx, got[idx], src[inIdx], inIdx)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestBroadcastRowVec4AndAddRowVectorParity(t *testing.T) {
+	rt, err := Open()
+	if errors.Is(err, ErrBackendUnavailable) {
+		t.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	shapes := []struct {
+		name       string
+		rows, cols uint32
+	}{
+		{"19x384_vec4", 19, 384},
+		{"7x1536_vec4", 7, 1536},
+		{"11x67_odd", 11, 67},
+		{"11x12_narrow", 11, 12},
+	}
+
+	for _, f16 := range []bool{false, true} {
+		if f16 && !rt.DeviceInfo().Has16BitStorage {
+			continue
+		}
+		dtName := "F32"
+		elemBytes := uint64(4)
+		tol := 1e-5
+		if f16 {
+			dtName = "F16"
+			elemBytes = 2
+			tol = 5e-3
+		}
+		for _, sh := range shapes {
+			for _, swap := range []bool{false, true} {
+				for _, op := range []device.BroadcastOperation{
+					device.BroadcastAdd,
+					device.BroadcastSub,
+					device.BroadcastMul,
+					device.BroadcastDiv,
+				} {
+					name := dtName + "_" + sh.name + "_op" + u32Str(uint32(op))
+					if swap {
+						name += "_swap"
+					}
+					t.Run("Broadcast_"+name, func(t *testing.T) {
+						count := int(sh.rows * sh.cols)
+						mat := make([]float32, count)
+						row := make([]float32, sh.cols)
+						for i := range mat {
+							mat[i] = float32(((i*7+3)%17)-8)*0.25 + 2.5
+						}
+						for i := range row {
+							row[i] = float32(((i*5+1)%11)-5)*0.25 + 3.0
+						}
+
+						matBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+						defer matBuf.Release()
+						rowBuf, _ := rt.NewByteBuffer(uint64(sh.cols) * elemBytes)
+						defer rowBuf.Release()
+						dstBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+						defer dstBuf.Release()
+
+						if f16 {
+							mb := make([]uint16, count)
+							rb := make([]uint16, sh.cols)
+							for i, v := range mat {
+								mb[i] = float32ToFloat16Bits(v)
+								mat[i] = f16ToF32(mb[i])
+							}
+							for i, v := range row {
+								rb[i] = float32ToFloat16Bits(v)
+								row[i] = f16ToF32(rb[i])
+							}
+							_ = matBuf.UploadUint16(mb)
+							_ = rowBuf.UploadUint16(rb)
+						} else {
+							_ = matBuf.Upload(mat)
+							_ = rowBuf.Upload(row)
+						}
+
+						spec := device.BroadcastSpec{
+							Rank:       2,
+							Count:      uint32(count),
+							Dims:       [6]uint32{sh.rows, sh.cols},
+							OutStrides: [6]uint32{sh.cols, 1},
+							Float16:    f16,
+						}
+						lBuf, rBuf := matBuf, rowBuf
+						if swap {
+							lBuf, rBuf = rowBuf, matBuf
+							spec.LeftStrides = [6]uint32{0, 1}
+							spec.RightStrides = [6]uint32{sh.cols, 1}
+						} else {
+							spec.LeftStrides = [6]uint32{sh.cols, 1}
+							spec.RightStrides = [6]uint32{0, 1}
+						}
+
+						sc, err := rt.NewScope()
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := sc.EncodeBroadcast(lBuf, rBuf, dstBuf, op, spec); err != nil {
+							_ = sc.Release()
+							t.Fatal(err)
+						}
+						if err := sc.Commit(); err != nil {
+							_ = sc.Release()
+							t.Fatal(err)
+						}
+						if err := sc.Wait(); err != nil {
+							_ = sc.Release()
+							t.Fatal(err)
+						}
+						_ = sc.Release()
+
+						got := make([]float32, count)
+						if f16 {
+							bits := make([]uint16, count)
+							_ = dstBuf.DownloadUint16(bits)
+							for i, b := range bits {
+								got[i] = f16ToF32(b)
+							}
+						} else {
+							_ = dstBuf.Download(got)
+						}
+
+						var maxAbs float64
+						for r := 0; r < int(sh.rows); r++ {
+							for c := 0; c < int(sh.cols); c++ {
+								a := mat[r*int(sh.cols)+c]
+								b := row[c]
+								if swap {
+									a, b = b, a
+								}
+								var want float32
+								switch op {
+								case device.BroadcastAdd:
+									want = a + b
+								case device.BroadcastSub:
+									want = a - b
+								case device.BroadcastMul:
+									want = a * b
+								case device.BroadcastDiv:
+									want = a / b
+								}
+								if d := math.Abs(float64(got[r*int(sh.cols)+c] - want)); d > maxAbs {
+									maxAbs = d
+								}
+							}
+						}
+						if maxAbs >= tol {
+							t.Fatalf("%s max_abs=%g >= %g", name, maxAbs, tol)
+						}
+					})
+				}
+			}
+
+			t.Run("AddRowVector_"+dtName+"_"+sh.name, func(t *testing.T) {
+				count := int(sh.rows * sh.cols)
+				mat := make([]float32, count)
+				row := make([]float32, sh.cols)
+				for i := range mat {
+					mat[i] = float32(((i*11+2)%19)-9) * 0.25
+				}
+				for i := range row {
+					row[i] = float32(((i*3+1)%13)-6) * 0.125
+				}
+				valBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+				defer valBuf.Release()
+				rowBuf, _ := rt.NewByteBuffer(uint64(sh.cols) * elemBytes)
+				defer rowBuf.Release()
+				if f16 {
+					mb := make([]uint16, count)
+					rb := make([]uint16, sh.cols)
+					for i, v := range mat {
+						mb[i] = float32ToFloat16Bits(v)
+						mat[i] = f16ToF32(mb[i])
+					}
+					for i, v := range row {
+						rb[i] = float32ToFloat16Bits(v)
+						row[i] = f16ToF32(rb[i])
+					}
+					_ = valBuf.UploadUint16(mb)
+					_ = rowBuf.UploadUint16(rb)
+				} else {
+					_ = valBuf.Upload(mat)
+					_ = rowBuf.Upload(row)
+				}
+				sc, err := rt.NewScope()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sc.EncodeAddRowVector(valBuf, rowBuf, sh.rows, sh.cols, f16); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				if err := sc.Commit(); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				if err := sc.Wait(); err != nil {
+					_ = sc.Release()
+					t.Fatal(err)
+				}
+				_ = sc.Release()
+
+				got := make([]float32, count)
+				if f16 {
+					bits := make([]uint16, count)
+					_ = valBuf.DownloadUint16(bits)
+					for i, b := range bits {
+						got[i] = f16ToF32(b)
+					}
+				} else {
+					_ = valBuf.Download(got)
+				}
+				var maxAbs float64
+				for r := 0; r < int(sh.rows); r++ {
+					for c := 0; c < int(sh.cols); c++ {
+						want := mat[r*int(sh.cols)+c] + row[c]
+						if d := math.Abs(float64(got[r*int(sh.cols)+c] - want)); d > maxAbs {
+							maxAbs = d
+						}
+					}
+				}
+				if maxAbs >= tol {
+					t.Fatalf("AddRowVector %s max_abs=%g >= %g", sh.name, maxAbs, tol)
+				}
+			})
+		}
+	}
+}
+
+func TestLayerNormVec4AndEdgeParity(t *testing.T) {
+	rt, err := Open()
+	if errors.Is(err, ErrBackendUnavailable) {
+		t.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	cases := []struct {
+		name    string
+		rows    uint32
+		width   uint32
+		f16     bool
+		hasBias bool
+		offset  float32
+	}{
+		{"F32_37x384_bias", 37, 384, false, true, 0.0},
+		{"F32_37x384_nobias", 37, 384, false, false, 0.0},
+		{"F16_37x384_bias", 37, 384, true, true, 0.0},
+		{"F16_37x384_nobias", 37, 384, true, false, 0.0},
+		{"F32_17x256_shifted", 17, 256, false, true, 1000.0},
+		{"F16_17x256_shifted", 17, 256, true, true, 500.0},
+		{"F32_260x768_stream", 260, 768, false, true, 0.0},
+		{"F16_9x768_stream", 9, 768, true, true, 0.0},
+		{"F32_13x385_odd", 13, 385, false, true, 0.0},
+		{"F16_13x385_odd", 13, 385, true, true, 0.0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.f16 && !rt.DeviceInfo().Has16BitStorage {
+				t.Skip("device lacks 16-bit storage support")
+			}
+			const eps = float32(1e-5)
+			count := int(tc.rows * tc.width)
+			in := make([]float32, count)
+			w := make([]float32, tc.width)
+			b := make([]float32, tc.width)
+			for i := range in {
+				in[i] = tc.offset + float32(((i*13+5)%23)-11)*0.125
+			}
+			for i := range w {
+				w[i] = 0.75 + float32((i%7)-3)*0.1
+				b[i] = float32((i%9)-4) * 0.05
+			}
+
+			elemBytes := uint64(4)
+			dtTag := DTypeFloat32
+			tol := 5e-5
+			if tc.f16 {
+				elemBytes = 2
+				dtTag = DTypeFloat16
+				tol = 5e-3
+			}
+			inBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+			defer inBuf.Release()
+			wBuf, _ := rt.NewByteBuffer(uint64(tc.width) * elemBytes)
+			defer wBuf.Release()
+			var bBuf *Buffer
+			if tc.hasBias {
+				bBuf, _ = rt.NewByteBuffer(uint64(tc.width) * elemBytes)
+				defer bBuf.Release()
+			}
+			outBuf, _ := rt.NewByteBuffer(uint64(count) * elemBytes)
+			defer outBuf.Release()
+
+			if tc.f16 {
+				ib := make([]uint16, count)
+				wb := make([]uint16, tc.width)
+				bb := make([]uint16, tc.width)
+				for i, v := range in {
+					ib[i] = float32ToFloat16Bits(v)
+					in[i] = f16ToF32(ib[i])
+				}
+				for i, v := range w {
+					wb[i] = float32ToFloat16Bits(v)
+					w[i] = f16ToF32(wb[i])
+				}
+				for i, v := range b {
+					bb[i] = float32ToFloat16Bits(v)
+					b[i] = f16ToF32(bb[i])
+				}
+				_ = inBuf.UploadUint16(ib)
+				_ = wBuf.UploadUint16(wb)
+				if bBuf != nil {
+					_ = bBuf.UploadUint16(bb)
+				}
+			} else {
+				_ = inBuf.Upload(in)
+				_ = wBuf.Upload(w)
+				if bBuf != nil {
+					_ = bBuf.Upload(b)
+				}
+			}
+
+			sc, err := rt.NewScope()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sc.EncodeLayerNorm(inBuf, wBuf, bBuf, outBuf, tc.rows, tc.width, eps, tc.f16, dtTag, dtTag); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			if err := sc.Commit(); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			if err := sc.Wait(); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			_ = sc.Release()
+
+			got := make([]float32, count)
+			if tc.f16 {
+				bits := make([]uint16, count)
+				_ = outBuf.DownloadUint16(bits)
+				for i, v := range bits {
+					got[i] = f16ToF32(v)
+				}
+			} else {
+				_ = outBuf.Download(got)
+			}
+
+			var maxAbs float64
+			for r := 0; r < int(tc.rows); r++ {
+				base := r * int(tc.width)
+				mean := 0.0
+				for c := 0; c < int(tc.width); c++ {
+					mean += float64(in[base+c])
+				}
+				mean /= float64(tc.width)
+				variance := 0.0
+				for c := 0; c < int(tc.width); c++ {
+					d := float64(in[base+c]) - mean
+					variance += d * d
+				}
+				variance /= float64(tc.width)
+				invStd := 1.0 / math.Sqrt(variance+float64(eps))
+				for c := 0; c < int(tc.width); c++ {
+					want := (float64(in[base+c]) - mean) * invStd * float64(w[c])
+					if tc.hasBias {
+						want += float64(b[c])
+					}
+					if diff := math.Abs(float64(got[base+c]) - want); diff > maxAbs {
+						maxAbs = diff
+					}
+				}
+			}
+			if maxAbs >= tol {
+				t.Fatalf("%s max_abs=%g >= %g", tc.name, maxAbs, tol)
+			}
+		})
+	}
+}
+
+func TestElementwiseF16Vec4AndOddParity(t *testing.T) {
+	rt, err := Open()
+	if errors.Is(err, ErrBackendUnavailable) {
+		t.Skipf("Vulkan backend unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+	if !rt.DeviceInfo().Has16BitStorage {
+		t.Skip("device lacks 16-bit storage support")
+	}
+
+	counts := []int{1536, 384, 19, 22}
+	for _, n := range counts {
+		src := make([]float32, n)
+		rhs := make([]float32, n)
+		srcBits := make([]uint16, n)
+		rhsBits := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			v := float32(((i*17+3)%41)-20) * 0.25
+			if i == 0 {
+				v = -12.0
+			} else if i == 1 {
+				v = 12.0
+			} else if i == 2 {
+				v = 0.0
+			}
+			srcBits[i] = float32ToFloat16Bits(v)
+			src[i] = f16ToF32(srcBits[i])
+			rv := float32(((i*11+5)%19)-9) * 0.125
+			rhsBits[i] = float32ToFloat16Bits(rv)
+			rhs[i] = f16ToF32(rhsBits[i])
+		}
+
+		srcBuf, _ := rt.NewByteBuffer(uint64(n * 2))
+		rhsBuf, _ := rt.NewByteBuffer(uint64(n * 2))
+		dstBuf, _ := rt.NewByteBuffer(uint64(n * 2))
+		_ = srcBuf.UploadUint16(srcBits)
+		_ = rhsBuf.UploadUint16(rhsBits)
+
+		unaryCases := []struct {
+			name string
+			op   Op
+			fn   func(float64) float64
+		}{
+			{"GELU", OpGELUF16, func(x float64) float64 { return 0.5 * x * (1.0 + math.Erf(x/math.Sqrt2)) }},
+			{"GELUTanh", OpGELUTanhF16, func(x float64) float64 {
+				return 0.5 * x * (1.0 + math.Tanh(math.Sqrt(2.0/math.Pi)*(x+0.044715*x*x*x)))
+			}},
+			{"Erf", OpErfF16, math.Erf},
+		}
+		for _, tc := range unaryCases {
+			sc, err := rt.NewScope()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sc.EncodeElementwise(srcBuf, nil, dstBuf, tc.op); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			if err := sc.Commit(); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			if err := sc.Wait(); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			_ = sc.Release()
+
+			outBits := make([]uint16, n)
+			_ = dstBuf.DownloadUint16(outBits)
+			var maxAbs float64
+			for i := 0; i < n; i++ {
+				got := float64(f16ToF32(outBits[i]))
+				want := tc.fn(float64(src[i]))
+				if d := math.Abs(got - want); d > maxAbs {
+					maxAbs = d
+				}
+			}
+			if maxAbs >= 1e-2 {
+				t.Fatalf("%s n=%d max_abs=%g >= 1e-2", tc.name, n, maxAbs)
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			op   Op
+			fn   func(a, b float64) float64
+		}{
+			{"Add", OpAddF16, func(a, b float64) float64 { return a + b }},
+			{"Mul", OpMulF16, func(a, b float64) float64 { return a * b }},
+		} {
+			sc, err := rt.NewScope()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sc.EncodeElementwise(srcBuf, rhsBuf, dstBuf, tc.op); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			if err := sc.Commit(); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			if err := sc.Wait(); err != nil {
+				_ = sc.Release()
+				t.Fatal(err)
+			}
+			_ = sc.Release()
+
+			outBits := make([]uint16, n)
+			_ = dstBuf.DownloadUint16(outBits)
+			var maxAbs float64
+			for i := 0; i < n; i++ {
+				got := float64(f16ToF32(outBits[i]))
+				want := tc.fn(float64(src[i]), float64(rhs[i]))
+				if d := math.Abs(got - want); d > maxAbs {
+					maxAbs = d
+				}
+			}
+			if maxAbs >= 1e-2 {
+				t.Fatalf("%s n=%d max_abs=%g >= 1e-2", tc.name, n, maxAbs)
+			}
+		}
+
+		srcBuf.Release()
+		rhsBuf.Release()
+		dstBuf.Release()
+	}
+}

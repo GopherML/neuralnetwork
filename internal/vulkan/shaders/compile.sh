@@ -9,7 +9,7 @@ FLAGS=(--target-env=vulkan1.2 -O)
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/fill_f32.comp" -o "${DIR}/fill_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/fill_f32.comp" -o "${DIR}/fill_f16.spv"
 
-# Binary elementwise (FP32 + FP16)
+# Binary elementwise (FP32 + FP16 + packed 4xFP16 fast-path for Add/Mul)
 for pair in \
   "add:OP_ADD" \
   "sub:OP_SUB" \
@@ -22,8 +22,10 @@ do
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" "${DIR}/binary_f32.comp" -o "${DIR}/${name}_f32.spv"
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" -DUSE_F16 "${DIR}/binary_f32.comp" -o "${DIR}/${name}_f16.spv"
 done
+"${GLSLC}" "${FLAGS[@]}" -DOP_ADD -DUSE_F16_VEC4 "${DIR}/binary_f32.comp" -o "${DIR}/add_f16_v4.spv"
+"${GLSLC}" "${FLAGS[@]}" -DOP_MUL -DUSE_F16_VEC4 "${DIR}/binary_f32.comp" -o "${DIR}/mul_f16_v4.spv"
 
-# Unary elementwise (FP32 + FP16)
+# Unary elementwise (FP32 + FP16 + packed 4xFP16 fast-path for GELU/GELUTanh/Erf)
 for pair in \
   "relu:OP_RELU" \
   "sigmoid:OP_SIGMOID" \
@@ -43,6 +45,9 @@ do
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" "${DIR}/unary_f32.comp" -o "${DIR}/${name}_f32.spv"
   "${GLSLC}" "${FLAGS[@]}" "-D${macro}" -DUSE_F16 "${DIR}/unary_f32.comp" -o "${DIR}/${name}_f16.spv"
 done
+"${GLSLC}" "${FLAGS[@]}" -DOP_GELU -DUSE_F16_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/gelu_f16_v4.spv"
+"${GLSLC}" "${FLAGS[@]}" -DOP_GELU_TANH -DUSE_F16_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/gelu_tanh_f16_v4.spv"
+"${GLSLC}" "${FLAGS[@]}" -DOP_ERF -DUSE_F16_VEC4 "${DIR}/unary_f32.comp" -o "${DIR}/erf_f16_v4.spv"
 
 # MatMul (64x64 large tile + 32x32 compact tile; FP32, FP16, mixed F16->F32, F32xF16->F32, F32xBF16->F32; normal + right-transposed)
 "${GLSLC}" "${FLAGS[@]}" -DTRANSPOSE_B=0 "${DIR}/matmul_f32.comp" -o "${DIR}/matmul_f32.spv"
@@ -89,9 +94,10 @@ done
 "${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DB_F16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_32_f32_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DTILE_32 -DB_BF16 "${DIR}/batched_matmul.comp" -o "${DIR}/batched_matmul_32_f32_bf16.spv"
 
-# Transpose (2D tiled + general rank 1..6; u32 for FP32/Int32, u16 for FP16/BF16)
+# Transpose (2D tiled + inner-contiguous 16B uvec4 + general rank 1..6; u32 for FP32/Int32, u16 for FP16/BF16)
 "${GLSLC}" "${FLAGS[@]}" -DMODE_2D "${DIR}/transpose.comp" -o "${DIR}/transpose_2d_u32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMODE_2D -DUSE_U16 "${DIR}/transpose.comp" -o "${DIR}/transpose_2d_u16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 "${DIR}/transpose.comp" -o "${DIR}/transpose_vec4.spv"
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/transpose.comp" -o "${DIR}/transpose_general_u32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_U16 "${DIR}/transpose.comp" -o "${DIR}/transpose_general_u16.spv"
 
@@ -99,6 +105,8 @@ done
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/layernorm.comp" -o "${DIR}/layernorm_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMIXED_WB "${DIR}/layernorm.comp" -o "${DIR}/layernorm_f32_mixed.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/layernorm.comp" -o "${DIR}/layernorm_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 "${DIR}/layernorm.comp" -o "${DIR}/layernorm_vec4_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 "${DIR}/layernorm.comp" -o "${DIR}/layernorm_vec4_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/layernorm_cf.comp" -o "${DIR}/layernorm_cf_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMIXED_WB "${DIR}/layernorm_cf.comp" -o "${DIR}/layernorm_cf_f32_mixed.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/layernorm_cf.comp" -o "${DIR}/layernorm_cf_f16.spv"
@@ -123,11 +131,19 @@ done
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/kv_append.comp" -o "${DIR}/kv_append_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DCACHE_F16 "${DIR}/kv_append.comp" -o "${DIR}/kv_append_f16.spv"
 
-# Broadcast, AddRowVector, Scale, Concat, SliceAxis, Clip, Where, Cast
+# Broadcast, LogicalNot, AddRowVector, Scale, Concat, SliceAxis, Clip, Where, Cast
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/broadcast.comp" -o "${DIR}/broadcast_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/broadcast.comp" -o "${DIR}/broadcast_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_ROW_VEC4 "${DIR}/broadcast.comp" -o "${DIR}/broadcast_row_vec4_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_ROW_VEC4 -DUSE_F16 "${DIR}/broadcast.comp" -o "${DIR}/broadcast_row_vec4_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DCMP_I32 "${DIR}/broadcast.comp" -o "${DIR}/broadcast_cmp_f32_i32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_F16 -DCMP_I32 "${DIR}/broadcast.comp" -o "${DIR}/broadcast_cmp_f16_i32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_I32 "${DIR}/broadcast.comp" -o "${DIR}/broadcast_i32.spv"
+"${GLSLC}" "${FLAGS[@]}" "${DIR}/logical_not.comp" -o "${DIR}/logical_not_i32.spv"
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/add_row_vector.comp" -o "${DIR}/add_row_vector_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/add_row_vector.comp" -o "${DIR}/add_row_vector_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 "${DIR}/add_row_vector.comp" -o "${DIR}/add_row_vector_vec4_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 "${DIR}/add_row_vector.comp" -o "${DIR}/add_row_vector_vec4_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/scale.comp" -o "${DIR}/scale_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/scale.comp" -o "${DIR}/scale_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/concat.comp" -o "${DIR}/concat_u32.spv"
@@ -138,6 +154,9 @@ done
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/clip.comp" -o "${DIR}/clip_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/where.comp" -o "${DIR}/where_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/where.comp" -o "${DIR}/where_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DCOND_I32 "${DIR}/where.comp" -o "${DIR}/where_cond_i32_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_F16 -DCOND_I32 "${DIR}/where.comp" -o "${DIR}/where_cond_i32_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_I32 "${DIR}/where.comp" -o "${DIR}/where_i32.spv"
 
 for pair in \
   "cast_f32_to_f16:CAST_F32_TO_F16" \
@@ -147,7 +166,9 @@ for pair in \
   "cast_f16_to_bf16:CAST_F16_TO_BF16" \
   "cast_bf16_to_f16:CAST_BF16_TO_F16" \
   "cast_i32_to_f32:CAST_I32_TO_F32" \
-  "cast_f32_to_i32:CAST_F32_TO_I32"
+  "cast_f32_to_i32:CAST_F32_TO_I32" \
+  "cast_i32_to_f16:CAST_I32_TO_F16" \
+  "cast_f16_to_i32:CAST_F16_TO_I32"
 do
   name="${pair%%:*}"
   macro="${pair##*:}"
@@ -223,8 +244,10 @@ done
 
 "${GLSLC}" "${FLAGS[@]}" -DMODE_LAST_AXIS "${DIR}/reduce_sum.comp" -o "${DIR}/reduce_sum_last_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMODE_LAST_AXIS -DUSE_F16 "${DIR}/reduce_sum.comp" -o "${DIR}/reduce_sum_last_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_LAST_AXIS -DUSE_I32 "${DIR}/reduce_sum.comp" -o "${DIR}/reduce_sum_last_i32.spv"
 "${GLSLC}" "${FLAGS[@]}" "${DIR}/reduce_sum.comp" -o "${DIR}/reduce_sum_strided_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/reduce_sum.comp" -o "${DIR}/reduce_sum_strided_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_I32 "${DIR}/reduce_sum.comp" -o "${DIR}/reduce_sum_strided_i32.spv"
 
 "${GLSLC}" "${FLAGS[@]}" -DMODE_LAST_AXIS "${DIR}/reduce_minmax.comp" -o "${DIR}/reduce_minmax_last_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMODE_LAST_AXIS -DUSE_F16 "${DIR}/reduce_minmax.comp" -o "${DIR}/reduce_minmax_last_f16.spv"

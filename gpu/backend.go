@@ -36,6 +36,7 @@ type commandBuffer interface {
 	encodeResizeBilinear2D(input, destination allocation, spec device.Resize2DSpec) (err error)
 	encodeResizeBicubic2D(input, destination allocation, spec device.Resize2DSpec) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
+	encodeLogicalNot(input, destination allocation, count uint32) (err error)
 	encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error)
 	encodeReduceMinMax(input, destination allocation, outer, axisSize, inner uint32, isMin bool, dtype DType) (err error)
 	encodeGridSample2D(input, grid, destination allocation, spec device.GridSample2DSpec) (err error)
@@ -166,9 +167,22 @@ func (m metalCommandBuffer) encodeCast(input, destination allocation, count uint
 		input.(*device.Buffer),
 		destination.(*device.Buffer),
 		count,
-		layerNormDTypeTag(srcDType),
-		layerNormDTypeTag(dstDType),
+		castDTypeTag(srcDType),
+		castDTypeTag(dstDType),
 	)
+}
+
+func castDTypeTag(dtype DType) (tag uint32) {
+	switch dtype {
+	case Float16:
+		return 1
+	case BFloat16:
+		return 2
+	case Int32:
+		return 3
+	default:
+		return 0
+	}
 }
 
 func (m metalCommandBuffer) encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error) {
@@ -229,7 +243,14 @@ func (m metalCommandBuffer) encodeBroadcast(left, right, destination allocation,
 	return m.EncodeTensorBroadcast(left.(*device.Buffer), right.(*device.Buffer), destination.(*device.Buffer), operation, spec)
 }
 
+func (m metalCommandBuffer) encodeLogicalNot(input, destination allocation, count uint32) (err error) {
+	return m.EncodeTensorLogicalNot(input.(*device.Buffer), destination.(*device.Buffer), count)
+}
+
 func (m metalCommandBuffer) encodeReduceSum(input, destination allocation, outer, axisSize, inner uint32, dtype DType) (err error) {
+	if dtype == Int32 {
+		return m.EncodeTensorReduceSumInt32(input.(*device.Buffer), destination.(*device.Buffer), outer, axisSize, inner)
+	}
 	return m.EncodeTensorReduceSum(input.(*device.Buffer), destination.(*device.Buffer), outer, axisSize, inner, dtype == Float16)
 }
 

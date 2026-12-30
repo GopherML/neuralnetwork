@@ -417,6 +417,10 @@ func (c *fakeCommandBuffer) encodeBroadcast(_, _, _ allocation, _ device.Broadca
 	return c.encodeErr
 }
 
+func (c *fakeCommandBuffer) encodeLogicalNot(_, _ allocation, _ uint32) (err error) {
+	return c.encodeErr
+}
+
 func (c *fakeCommandBuffer) encodeReduceSum(_, _ allocation, _, _, _ uint32, _ DType) (err error) {
 	c.backend.reduceSums.Add(1)
 	return c.encodeErr

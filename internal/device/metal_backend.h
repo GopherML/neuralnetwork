@@ -199,6 +199,14 @@ int nn_metal_scope_encode_tensor_reduce_sum(
 	uint32_t inner,
 	uint32_t isFloat16
 );
+int nn_metal_scope_encode_tensor_reduce_sum_i32(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t outer,
+	uint32_t axisSize,
+	uint32_t inner
+);
 int nn_metal_scope_encode_tensor_reduce_minmax(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -324,6 +332,16 @@ int nn_metal_scope_encode_tensor_where(
 	NNMetalBuffer result,
 	NNMetalWhereParams params,
 	uint32_t isFloat16
+);
+int nn_metal_scope_encode_tensor_where_typed(
+	NNMetalScope scope,
+	NNMetalBuffer condition,
+	NNMetalBuffer x,
+	NNMetalBuffer y,
+	NNMetalBuffer result,
+	NNMetalWhereParams params,
+	uint32_t dataDType,
+	uint32_t condInt32
 );
 int nn_metal_scope_encode_tensor_layernorm(
 	NNMetalScope scope,
@@ -650,6 +668,33 @@ int nn_metal_scope_encode_tensor_broadcast_f16(
 	NNMetalBuffer right,
 	NNMetalBuffer result,
 	NNMetalBroadcastParams params
+);
+int nn_metal_scope_encode_tensor_broadcast_cmp_f32_i32(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer result,
+	NNMetalBroadcastParams params
+);
+int nn_metal_scope_encode_tensor_broadcast_cmp_f16_i32(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer result,
+	NNMetalBroadcastParams params
+);
+int nn_metal_scope_encode_tensor_broadcast_i32(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer result,
+	NNMetalBroadcastParams params
+);
+int nn_metal_scope_encode_tensor_logical_not_i32(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t count
 );
 int nn_metal_scope_encode_kv_append(
 	NNMetalScope scope, NNMetalBuffer keys, NNMetalBuffer values,

@@ -1,31 +1,121 @@
 #version 450
 
+#if defined(MODE_ROW_VEC4)
+// Vectorized 2D row-vector broadcast arithmetic (Add/Sub/Mul/Div) over [rows, cols]
+// where cols % 4 == 0. Processes 4 elements/thread (vec4 for FP32, uvec2 = 4xFP16
+// for FP16) with zero integer division/modulo and pure Tier-A Vulkan 1.2 (no 16-bit cap).
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+#ifdef USE_F16
+layout(std430, set = 0, binding = 0) readonly buffer MatBuf {
+    uvec2 matData[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer RowBuf {
+    uvec2 rowData[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    uvec2 dstData[];
+};
+vec4 unpack4(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+uvec2 pack4(vec4 v) {
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+#else
+layout(std430, set = 0, binding = 0) readonly buffer MatBuf {
+    vec4 matData[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer RowBuf {
+    vec4 rowData[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
+    vec4 dstData[];
+};
+#endif
+
+layout(std430, push_constant) uniform Push {
+    uint op;      // 0=Add, 1=Sub, 2=Mul, 3=Div
+    uint swap;    // 0: mat op row, 1: row op mat
+    uint rows;
+    uint colsVec; // cols / 4
+} pc;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (col >= pc.colsVec || row >= pc.rows) {
+        return;
+    }
+    uint idx = row * pc.colsVec + col;
+#ifdef USE_F16
+    vec4 a = unpack4(matData[idx]);
+    vec4 b = unpack4(rowData[col]);
+#else
+    vec4 a = matData[idx];
+    vec4 b = rowData[col];
+#endif
+    if (pc.swap != 0u) {
+        vec4 t = a;
+        a = b;
+        b = t;
+    }
+    vec4 outVal;
+    if (pc.op == 0u) {
+        outVal = a + b;
+    } else if (pc.op == 1u) {
+        outVal = a - b;
+    } else if (pc.op == 2u) {
+        outVal = a * b;
+    } else {
+        outVal = a / b;
+    }
+#ifdef USE_F16
+    dstData[idx] = pack4(outVal);
+#else
+    dstData[idx] = outVal;
+#endif
+}
+#else
+
 #ifdef USE_F16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#define IO_T uint16_t
-#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
-#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#define IN_T uint16_t
+#define LOAD_IN(v) unpackHalf2x16(uint(v)).x
+#elif defined(USE_I32)
+#define IN_T int
+#define LOAD_IN(v) (v)
 #else
-#define IO_T float
-#define LOAD_IO(v) (v)
-#define STORE_IO(v) (v)
+#define IN_T float
+#define LOAD_IN(v) (v)
 #endif
 
-// Multidirectional broadcast binary ops (Add/Sub/Mul/Div/Equal/Greater), rank 1..6.
+#if defined(CMP_I32) || defined(USE_I32)
+#define OUT_T int
+#define STORE_OUT(v) (v)
+#elif defined(USE_F16)
+#define OUT_T uint16_t
+#define STORE_OUT(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define OUT_T float
+#define STORE_OUT(v) (v)
+#endif
+
+// Multidirectional broadcast binary ops (Add/Sub/Mul/Div/Comparisons/Logical), rank 1..6.
 // Push constants: 84 bytes (<= 128).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer LeftBuf {
-    IO_T leftData[];
+    IN_T leftData[];
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer RightBuf {
-    IO_T rightData[];
+    IN_T rightData[];
 };
 
 layout(std430, set = 0, binding = 2) writeonly buffer DstBuf {
-    IO_T dstData[];
+    OUT_T dstData[];
 };
 
 layout(std430, push_constant) uniform Push {
@@ -37,6 +127,26 @@ layout(std430, push_constant) uniform Push {
     uint rightStrides[6];
 } pc;
 
+#if defined(USE_I32)
+int applyOp(uint op, int a, int b) {
+    if (op == 4u) return (a == b) ? 1 : 0;
+    if (op == 5u) return (a > b) ? 1 : 0;
+    if (op == 6u) return (a >= b) ? 1 : 0;
+    if (op == 7u) return (a < b) ? 1 : 0;
+    if (op == 8u) return (a <= b) ? 1 : 0;
+    if (op == 9u) return (a != 0 && b != 0) ? 1 : 0;
+    return (a != 0 || b != 0) ? 1 : 0;
+}
+#elif defined(CMP_I32)
+int applyOp(uint op, float a, float b) {
+    if (isnan(a) || isnan(b)) return 0;
+    if (op == 4u) return (a == b) ? 1 : 0;
+    if (op == 5u) return (a > b) ? 1 : 0;
+    if (op == 6u) return (a >= b) ? 1 : 0;
+    if (op == 7u) return (a < b) ? 1 : 0;
+    return (a <= b) ? 1 : 0;
+}
+#else
 float applyOp(uint op, float a, float b) {
     if (op == 0u) return a + b;
     if (op == 1u) return a - b;
@@ -45,6 +155,7 @@ float applyOp(uint op, float a, float b) {
     if (op == 4u) return (!isnan(a) && !isnan(b) && a == b) ? 1.0 : 0.0;
     return (!isnan(a) && !isnan(b) && a > b) ? 1.0 : 0.0;
 }
+#endif
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -61,7 +172,13 @@ void main() {
         leftIdx += coord * pc.leftStrides[d];
         rightIdx += coord * pc.rightStrides[d];
     }
-    float a = LOAD_IO(leftData[leftIdx]);
-    float b = LOAD_IO(rightData[rightIdx]);
-    dstData[idx] = STORE_IO(applyOp(pc.op, a, b));
+#if defined(USE_I32)
+    int a = LOAD_IN(leftData[leftIdx]);
+    int b = LOAD_IN(rightData[rightIdx]);
+#else
+    float a = LOAD_IN(leftData[leftIdx]);
+    float b = LOAD_IN(rightData[rightIdx]);
+#endif
+    dstData[idx] = STORE_OUT(applyOp(pc.op, a, b));
 }
+#endif

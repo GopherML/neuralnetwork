@@ -70,18 +70,20 @@ func Test_Int32DTypeAndTransfers(t *testing.T) {
 
 	// Verify float-only ops reject Int32 tensors.
 	var (
-		i32Mat = requireTensorWithDType(t, dev, Int32, 2, 2)
-		f32Mat = requireTensor(t, dev, 2, 2)
-		f32Dst = requireTensor(t, dev, 2, 2)
+		i32Mat  = requireTensorWithDType(t, dev, Int32, 2, 2)
+		f32Mat  = requireTensor(t, dev, 2, 2)
+		f32Dst  = requireTensor(t, dev, 2, 2)
+		bf16Mat = requireTensorWithDType(t, dev, BFloat16, 2, 2)
 	)
 	requireError(t, i32Mat.UploadInt32([]int32{1, 2, 3, 4}), nil)
 	requireError(t, f32Mat.Upload([]float32{1, 2, 3, 4}), nil)
+	requireError(t, bf16Mat.UploadBits([]uint16{0x3f80, 0x4000, 0x4040, 0x4080}), nil)
 	var rejectCases = []struct {
 		name string
 		run  func(s *Scope) error
 	}{
-		{name: "Cast src int32", run: func(s *Scope) error { return s.Cast(i32Mat, f32Dst) }},
-		{name: "Cast dst int32", run: func(s *Scope) error { return s.Cast(f32Mat, i32Mat) }},
+		{name: "Cast src int32 to bf16", run: func(s *Scope) error { return s.Cast(i32Mat, bf16Mat) }},
+		{name: "Cast dst int32 from bf16", run: func(s *Scope) error { return s.Cast(bf16Mat, i32Mat) }},
 		{name: "MatMul right int32", run: func(s *Scope) error { return s.MatMul(f32Mat, i32Mat, f32Dst) }},
 		{name: "Add int32", run: func(s *Scope) error { return s.Add(i32Mat, i32Mat, f32Dst) }},
 	}

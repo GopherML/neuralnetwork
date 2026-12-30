@@ -1,6 +1,6 @@
 #version 450
 
-#if defined(CAST_F32_TO_F16) || defined(CAST_F16_TO_F32) || defined(CAST_F32_TO_BF16) || defined(CAST_BF16_TO_F32) || defined(CAST_F16_TO_BF16) || defined(CAST_BF16_TO_F16)
+#if defined(CAST_F32_TO_F16) || defined(CAST_F16_TO_F32) || defined(CAST_F32_TO_BF16) || defined(CAST_BF16_TO_F32) || defined(CAST_F16_TO_BF16) || defined(CAST_BF16_TO_F16) || defined(CAST_F16_TO_I32) || defined(CAST_I32_TO_F16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
@@ -9,7 +9,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #if defined(CAST_F32_TO_F16) || defined(CAST_F32_TO_BF16) || defined(CAST_F32_TO_I32)
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { float src[]; };
-#elif defined(CAST_I32_TO_F32)
+#elif defined(CAST_I32_TO_F32) || defined(CAST_I32_TO_F16)
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { int src[]; };
 #else
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint16_t src[]; };
@@ -17,7 +17,7 @@ layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint16_t src[]; };
 
 #if defined(CAST_F16_TO_F32) || defined(CAST_BF16_TO_F32) || defined(CAST_I32_TO_F32)
 layout(std430, set = 0, binding = 1) writeonly buffer DstBuf { float dst[]; };
-#elif defined(CAST_F32_TO_I32)
+#elif defined(CAST_F32_TO_I32) || defined(CAST_F16_TO_I32)
 layout(std430, set = 0, binding = 1) writeonly buffer DstBuf { int dst[]; };
 #else
 layout(std430, set = 0, binding = 1) writeonly buffer DstBuf { uint16_t dst[]; };
@@ -69,6 +69,10 @@ void main() {
     dst[idx] = float(src[idx]);
 #elif defined(CAST_F32_TO_I32)
     dst[idx] = int(src[idx]);
+#elif defined(CAST_I32_TO_F16)
+    dst[idx] = uint16_t(nn_f32_to_f16_bits(float(src[idx])));
+#elif defined(CAST_F16_TO_I32)
+    dst[idx] = int(unpackHalf2x16(uint(src[idx])).x);
 #else
 #error "cast.comp requires a CAST_* macro"
 #endif
