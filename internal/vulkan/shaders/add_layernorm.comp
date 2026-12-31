@@ -1,0 +1,452 @@
+#version 450
+
+#if defined(MODE_VEC4)
+// Vectorized fused residual Add + last-axis LayerNorm over [rows, width] for
+// width % 4 == 0. Supports homogeneous F32, homogeneous F16, and F16 IO with
+// FP32 weight/bias (DETR FP16 mode via -DUSE_F16 -DWB_F32).
+// Uses 4x vectorized loads/stores, single-read register caching for width <= 512,
+// optional residualOut write (writeResidualOut == 0 skips the store entirely),
+// and 1-warp (32-thread) disjoint shared-memory reduction.
+// Pure Tier-A Vulkan 1.2: zero 16-bit capability required.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef USE_F16
+layout(std430, set = 0, binding = 0) readonly buffer ResidualBuf {
+    uvec2 resIn[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    uvec2 xIn[];
+};
+layout(std430, set = 0, binding = 4) buffer ResidualOutBuf {
+    uvec2 resOut[];
+};
+layout(std430, set = 0, binding = 5) writeonly buffer NormOutBuf {
+    uvec2 normOut[];
+};
+vec4 loadIO4(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+uvec2 packIO4(vec4 v) {
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+#else
+layout(std430, set = 0, binding = 0) readonly buffer ResidualBuf {
+    vec4 resIn[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    vec4 xIn[];
+};
+layout(std430, set = 0, binding = 4) buffer ResidualOutBuf {
+    vec4 resOut[];
+};
+layout(std430, set = 0, binding = 5) writeonly buffer NormOutBuf {
+    vec4 normOut[];
+};
+vec4 loadIO4(vec4 v) {
+    return v;
+}
+vec4 packIO4(vec4 v) {
+    return v;
+}
+#endif
+
+#if defined(USE_F16) && !defined(WB_F32)
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    uvec2 weightData[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    uvec2 biasData[];
+};
+vec4 loadWB4(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+#else
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    vec4 weightData[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    vec4 biasData[];
+};
+vec4 loadWB4(vec4 v) {
+    return v;
+}
+#endif
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint width; // element count (multiple of 4)
+    float epsilon;
+    uint hasBias;
+    uint writeResidualOut;
+    uint gridX;
+} pc;
+
+shared float sSum[32];
+shared float sVar[32];
+shared float sX0;
+
+float reduceSum32(uint tid, float val) {
+    sSum[tid] = val;
+    barrier();
+    float a0 = ((sSum[0]  + sSum[1])  + (sSum[2]  + sSum[3]))  + ((sSum[4]  + sSum[5])  + (sSum[6]  + sSum[7]));
+    float a1 = ((sSum[8]  + sSum[9])  + (sSum[10] + sSum[11])) + ((sSum[12] + sSum[13]) + (sSum[14] + sSum[15]));
+    float a2 = ((sSum[16] + sSum[17]) + (sSum[18] + sSum[19])) + ((sSum[20] + sSum[21]) + (sSum[22] + sSum[23]));
+    float a3 = ((sSum[24] + sSum[25]) + (sSum[26] + sSum[27])) + ((sSum[28] + sSum[29]) + (sSum[30] + sSum[31]));
+    return (a0 + a1) + (a2 + a3);
+}
+
+float reduceVar32(uint tid, float val) {
+    sVar[tid] = val;
+    barrier();
+    float a0 = ((sVar[0]  + sVar[1])  + (sVar[2]  + sVar[3]))  + ((sVar[4]  + sVar[5])  + (sVar[6]  + sVar[7]));
+    float a1 = ((sVar[8]  + sVar[9])  + (sVar[10] + sVar[11])) + ((sVar[12] + sVar[13]) + (sVar[14] + sVar[15]));
+    float a2 = ((sVar[16] + sVar[17]) + (sVar[18] + sVar[19])) + ((sVar[20] + sVar[21]) + (sVar[22] + sVar[23]));
+    float a3 = ((sVar[24] + sVar[25]) + (sVar[26] + sVar[27])) + ((sVar[28] + sVar[29]) + (sVar[30] + sVar[31]));
+    return (a0 + a1) + (a2 + a3);
+}
+
+vec4 addAndRound(uint idx) {
+    vec4 s = loadIO4(resIn[idx]) + loadIO4(xIn[idx]);
+#ifdef USE_F16
+    uvec2 p = packIO4(s);
+    if (pc.writeResidualOut != 0u) {
+        resOut[idx] = p;
+    }
+    return loadIO4(p);
+#else
+    if (pc.writeResidualOut != 0u) {
+        resOut[idx] = s;
+    }
+    return s;
+#endif
+}
+
+float firstSumElem(uint start) {
+    vec4 s = loadIO4(resIn[start]) + loadIO4(xIn[start]);
+#ifdef USE_F16
+    return loadIO4(packIO4(s)).x;
+#else
+    return s.x;
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint widthVec = pc.width >> 2u;
+    uint start = row * widthVec;
+    if (tid == 0u) {
+        sX0 = firstSumElem(start);
+    }
+    barrier();
+    float x0 = sX0;
+    float invW = 1.0 / float(pc.width);
+
+    if (widthVec <= 128u) {
+        vec4 r0 = vec4(0.0);
+        vec4 r1 = vec4(0.0);
+        vec4 r2 = vec4(0.0);
+        vec4 r3 = vec4(0.0);
+        bool has0 = (tid < widthVec);
+        bool has1 = (tid + 32u < widthVec);
+        bool has2 = (tid + 64u < widthVec);
+        bool has3 = (tid + 96u < widthVec);
+        float localSum = 0.0;
+        if (has0) {
+            r0 = addAndRound(start + tid) - vec4(x0);
+            localSum += (r0.x + r0.y) + (r0.z + r0.w);
+        }
+        if (has1) {
+            r1 = addAndRound(start + tid + 32u) - vec4(x0);
+            localSum += (r1.x + r1.y) + (r1.z + r1.w);
+        }
+        if (has2) {
+            r2 = addAndRound(start + tid + 64u) - vec4(x0);
+            localSum += (r2.x + r2.y) + (r2.z + r2.w);
+        }
+        if (has3) {
+            r3 = addAndRound(start + tid + 96u) - vec4(x0);
+            localSum += (r3.x + r3.y) + (r3.z + r3.w);
+        }
+        float shiftedMean = reduceSum32(tid, localSum) * invW;
+
+        float localVar = 0.0;
+        if (has0) {
+            r0 -= vec4(shiftedMean);
+            localVar += dot(r0, r0);
+        }
+        if (has1) {
+            r1 -= vec4(shiftedMean);
+            localVar += dot(r1, r1);
+        }
+        if (has2) {
+            r2 -= vec4(shiftedMean);
+            localVar += dot(r2, r2);
+        }
+        if (has3) {
+            r3 -= vec4(shiftedMean);
+            localVar += dot(r3, r3);
+        }
+        float invStd = inversesqrt(reduceVar32(tid, localVar) * invW + pc.epsilon);
+
+        if (has0) {
+            vec4 y0 = (r0 * invStd) * loadWB4(weightData[tid]);
+            if (pc.hasBias != 0u) {
+                y0 += loadWB4(biasData[tid]);
+            }
+            normOut[start + tid] = packIO4(y0);
+        }
+        if (has1) {
+            uint i1 = tid + 32u;
+            vec4 y1 = (r1 * invStd) * loadWB4(weightData[i1]);
+            if (pc.hasBias != 0u) {
+                y1 += loadWB4(biasData[i1]);
+            }
+            normOut[start + i1] = packIO4(y1);
+        }
+        if (has2) {
+            uint i2 = tid + 64u;
+            vec4 y2 = (r2 * invStd) * loadWB4(weightData[i2]);
+            if (pc.hasBias != 0u) {
+                y2 += loadWB4(biasData[i2]);
+            }
+            normOut[start + i2] = packIO4(y2);
+        }
+        if (has3) {
+            uint i3 = tid + 96u;
+            vec4 y3 = (r3 * invStd) * loadWB4(weightData[i3]);
+            if (pc.hasBias != 0u) {
+                y3 += loadWB4(biasData[i3]);
+            }
+            normOut[start + i3] = packIO4(y3);
+        }
+        return;
+    }
+
+    float localSum = 0.0;
+    for (uint i = tid; i < widthVec; i += 32u) {
+        vec4 v = addAndRound(start + i) - vec4(x0);
+        localSum += (v.x + v.y) + (v.z + v.w);
+    }
+    float shiftedMean = reduceSum32(tid, localSum) * invW;
+
+    float localVar = 0.0;
+    for (uint i = tid; i < widthVec; i += 32u) {
+        vec4 s;
+        if (pc.writeResidualOut != 0u) {
+            s = loadIO4(resOut[start + i]);
+        } else {
+            vec4 tmp = loadIO4(resIn[start + i]) + loadIO4(xIn[start + i]);
+#ifdef USE_F16
+            s = loadIO4(packIO4(tmp));
+#else
+            s = tmp;
+#endif
+        }
+        vec4 d = (s - vec4(x0)) - vec4(shiftedMean);
+        localVar += dot(d, d);
+    }
+    float invStd = inversesqrt(reduceVar32(tid, localVar) * invW + pc.epsilon);
+
+    for (uint i = tid; i < widthVec; i += 32u) {
+        vec4 s;
+        if (pc.writeResidualOut != 0u) {
+            s = loadIO4(resOut[start + i]);
+        } else {
+            vec4 tmp = loadIO4(resIn[start + i]) + loadIO4(xIn[start + i]);
+#ifdef USE_F16
+            s = loadIO4(packIO4(tmp));
+#else
+            s = tmp;
+#endif
+        }
+        vec4 d = (s - vec4(x0)) - vec4(shiftedMean);
+        vec4 y = (d * invStd) * loadWB4(weightData[i]);
+        if (pc.hasBias != 0u) {
+            y += loadWB4(biasData[i]);
+        }
+        normOut[start + i] = packIO4(y);
+    }
+}
+#else
+
+#if defined(USE_F16) || defined(MIXED_WB)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+#ifdef USE_F16
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// General fused residual Add + last-axis LayerNorm over [rows, width] with
+// two-pass shifted mean/variance in FP32, optional residualOut write, optional
+// bias, and independent weight/bias dtypes (FP32/FP16/BF16).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ResidualBuf {
+    IO_T resIn[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    IO_T xIn[];
+};
+
+#if defined(USE_F16) || defined(MIXED_WB)
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    uint16_t weightRaw[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    uint16_t biasRaw[];
+};
+
+float loadWeight(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(weightRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(weightRaw[idx]) << 16u);
+    }
+    uint lo = uint(weightRaw[2u * idx]);
+    uint hi = uint(weightRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+
+float loadBias(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(biasRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(biasRaw[idx]) << 16u);
+    }
+    uint lo = uint(biasRaw[2u * idx]);
+    uint hi = uint(biasRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+#else
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    float weightData[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    float biasData[];
+};
+
+float loadWeight(uint idx, uint dtype) {
+    return weightData[idx];
+}
+
+float loadBias(uint idx, uint dtype) {
+    return biasData[idx];
+}
+#endif
+
+layout(std430, set = 0, binding = 4) buffer ResidualOutBuf {
+    IO_T resOut[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer NormOutBuf {
+    IO_T normOut[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint rows;
+    uint width;
+    float epsilon;
+    uint weightDType;
+    uint biasDType;
+    uint hasBias;
+    uint writeResidualOut;
+} pc;
+
+shared float sdata[256];
+shared float sX0;
+
+float computeSumElem(uint idx) {
+    float s = LOAD_IO(resIn[idx]) + LOAD_IO(xIn[idx]);
+#ifdef USE_F16
+    uint p = packHalf2x16(vec2(s, 0.0));
+    return unpackHalf2x16(p).x;
+#else
+    return s;
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint start = row * pc.width;
+    if (tid == 0u) {
+        sX0 = computeSumElem(start);
+    }
+    barrier();
+    float x0 = sX0;
+
+    float localSum = 0.0;
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float sumVal = LOAD_IO(resIn[start + i]) + LOAD_IO(xIn[start + i]);
+#ifdef USE_F16
+        uint packed = packHalf2x16(vec2(sumVal, 0.0));
+        if (pc.writeResidualOut != 0u) {
+            resOut[start + i] = uint16_t(packed);
+        }
+        float s = unpackHalf2x16(packed).x;
+#else
+        if (pc.writeResidualOut != 0u) {
+            resOut[start + i] = sumVal;
+        }
+        float s = sumVal;
+#endif
+        localSum += s - x0;
+    }
+    sdata[tid] = localSum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float shiftedMean = sdata[0] / float(pc.width);
+    barrier();
+
+    float localVar = 0.0;
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float s = (pc.writeResidualOut != 0u) ? LOAD_IO(resOut[start + i]) : computeSumElem(start + i);
+        float d = (s - x0) - shiftedMean;
+        localVar += d * d;
+    }
+    sdata[tid] = localVar;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sdata[tid] += sdata[tid + stride];
+        }
+        barrier();
+    }
+    float invStd = 1.0 / sqrt(sdata[0] / float(pc.width) + pc.epsilon);
+
+    for (uint i = tid; i < pc.width; i += 256u) {
+        float s = (pc.writeResidualOut != 0u) ? LOAD_IO(resOut[start + i]) : computeSumElem(start + i);
+        float norm = ((s - x0) - shiftedMean) * invStd;
+        float outVal = norm * loadWeight(i, pc.weightDType);
+        if (pc.hasBias != 0u) {
+            outVal += loadBias(i, pc.biasDType);
+        }
+        normOut[start + i] = STORE_IO(outVal);
+    }
+}
+#endif

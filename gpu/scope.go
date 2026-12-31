@@ -2507,6 +2507,113 @@ func (s *Scope) matMul(left, right, destination *Tensor, rightTransposed bool) (
 	return nil
 }
 
+// MatMulBiasAct records destination[M,N] = act(left[M,K] × right[K,N] + bias[N])
+// in a single fused dispatch. bias is optional (may be nil); when non-nil it must
+// be a rank-one tensor of shape [N] matching destination.DType(). Supports
+// Float32 and Float16 activations and Float32, Float16, or BFloat16 weights
+// (non-quantized).
+func (s *Scope) MatMulBiasAct(left, right, bias, destination *Tensor, activation MatMulActivation) (err error) {
+	return s.matMulBiasAct(left, right, bias, destination, false, activation)
+}
+
+// MatMulRightTransposeBiasAct records destination[M,N] = act(left[M,K] × right[N,K]ᵀ + bias[N])
+// in a single fused dispatch without transposing right. bias is optional (may be nil);
+// when non-nil it must be a rank-one tensor of shape [N] matching destination.DType().
+func (s *Scope) MatMulRightTransposeBiasAct(left, right, bias, destination *Tensor, activation MatMulActivation) (err error) {
+	return s.matMulBiasAct(left, right, bias, destination, true, activation)
+}
+
+func (s *Scope) matMulBiasAct(left, right, bias, destination *Tensor, rightTransposed bool, activation MatMulActivation) (err error) {
+	if !activation.valid() {
+		var state *scopeState
+		if state, err = s.beginEncoding(); err != nil {
+			return err
+		}
+		defer state.mutex.Unlock()
+		return state.reject("matmulBiasAct", fmt.Errorf("%w: invalid matmul activation %d", ErrInvalid, activation))
+	}
+	if bias == nil && activation == MatMulActivationNone {
+		return s.matMul(left, right, destination, rightTransposed)
+	}
+
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	for _, operand := range [3]*Tensor{left, right, destination} {
+		if operand == nil || operand.state == nil || len(operand.state.shape) != 2 {
+			return state.reject("matmulBiasAct", fmt.Errorf("%w: operands must be rank-two tensors", ErrInvalid))
+		}
+		if operand.state.storage.count > math.MaxUint32 {
+			return state.reject("matmulBiasAct", fmt.Errorf("%w: tensor element count exceeds the matmul index range", ErrInvalid))
+		}
+	}
+	var (
+		leftStorage  = left.state.storage
+		rightStorage = right.state.storage
+		dstStorage   = destination.state.storage
+	)
+	if leftStorage.dtype != Float32 && leftStorage.dtype != Float16 {
+		return state.reject("matmulBiasAct", fmt.Errorf("%w: matmul requires float32 or float16 left operand, got %s", ErrInvalid, leftStorage.dtype))
+	}
+	if leftStorage.dtype == Float16 {
+		if rightStorage.dtype != Float16 || (dstStorage.dtype != Float16 && dstStorage.dtype != Float32) {
+			return state.reject("matmulBiasAct", fmt.Errorf("%w: float16 matmul requires float16 right and float16 or float32 destination, got right=%s dst=%s", ErrInvalid, rightStorage.dtype, dstStorage.dtype))
+		}
+	} else {
+		if rightStorage.dtype != Float32 && rightStorage.dtype != Float16 && rightStorage.dtype != BFloat16 {
+			return state.reject("matmulBiasAct", fmt.Errorf("%w: MatMulBiasAct right operand has unsupported dtype %s", ErrInvalid, rightStorage.dtype))
+		}
+		if dstStorage.dtype != Float32 {
+			return state.reject("matmulBiasAct", fmt.Errorf("%w: matmul requires float32 destination, got %s", ErrInvalid, dstStorage.dtype))
+		}
+	}
+
+	var (
+		m      = left.state.shape[0]
+		k      = left.state.shape[1]
+		rightK = right.state.shape[0]
+		n      = right.state.shape[1]
+	)
+	if rightTransposed {
+		rightK, n = n, rightK
+	}
+	if k != rightK || destination.state.shape[0] != m || destination.state.shape[1] != n {
+		return state.reject("matmulBiasAct", fmt.Errorf("%w: incompatible left %v, right %v and destination %v shapes (right transposed: %t)",
+			ErrInvalid, left.state.shape, right.state.shape, destination.state.shape, rightTransposed))
+	}
+
+	var biasBuf allocation
+	if bias != nil {
+		if bias.state == nil || !hasShape(bias, n) {
+			return state.reject("matmulBiasAct", fmt.Errorf("%w: bias must be rank-one [%d]", ErrInvalid, n))
+		}
+		if bias.state.storage.dtype != dstStorage.dtype {
+			return state.reject("matmulBiasAct", fmt.Errorf("%w: bias dtype %s must match destination dtype %s", ErrInvalid, bias.state.storage.dtype, dstStorage.dtype))
+		}
+		if err = state.acquire(destination, left, right, bias); err != nil {
+			return state.reject("matmulBiasAct", err)
+		}
+		biasBuf = bias.state.storage.buffer
+	} else {
+		if err = state.acquire(destination, left, right); err != nil {
+			return state.reject("matmulBiasAct", err)
+		}
+	}
+
+	if err = state.commands.encodeMatMulBiasAct(
+		leftStorage.buffer, rightStorage.buffer, biasBuf, dstStorage.buffer,
+		uint32(m), uint32(n), uint32(k), rightTransposed,
+		leftStorage.dtype, rightStorage.dtype, dstStorage.dtype, activation,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode matmulBiasAct: %w", err)
+	}
+	return nil
+}
+
 const maxTensorRank = 6
 const maxBatchDims = 4
 
@@ -3222,6 +3329,96 @@ func (s *Scope) AddRMSNorm(residualOut, normOut, residual, x, weight *Tensor, ep
 	); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode AddRMSNorm: %w", err)
+	}
+	return nil
+}
+
+// AddLayerNorm records fused residual addition and last-axis LayerNormalization
+// in a single dispatch:
+//
+//	sum     = residual + x
+//	normOut = (sum - mean(sum)) / sqrt(var(sum) + epsilon) * weight + bias
+//
+// If residualOut is non-nil, sum is written to residualOut (which may alias
+// residual for an in-place residual update, matching AddRMSNorm). If
+// residualOut is nil, the intermediate sum is not materialized to global memory
+// (ideal for single-consumer post-norm layers). Bias is optional (may be nil).
+// Weight and optional bias may independently use Float32, Float16, or BFloat16.
+func (s *Scope) AddLayerNorm(residualOut, normOut, residual, x, weight, bias *Tensor, epsilon float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if normOut == nil || normOut.state == nil ||
+		residual == nil || residual.state == nil ||
+		x == nil || x.state == nil ||
+		weight == nil || weight.state == nil {
+		return state.reject("AddLayerNorm", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	if residualOut != nil && residualOut.state == nil {
+		return state.reject("AddLayerNorm", fmt.Errorf("%w: invalid residualOut operand", ErrInvalid))
+	}
+	var shape = residual.state.shape
+	if residual.state.storage.count > math.MaxUint32 ||
+		!hasShape(x, shape...) || !hasShape(normOut, shape...) ||
+		(residualOut != nil && !hasShape(residualOut, shape...)) {
+		return state.reject("AddLayerNorm", fmt.Errorf("%w: invalid operand shape or index range", ErrInvalid))
+	}
+	var width = shape[len(shape)-1]
+	if !hasShape(weight, width) || !(epsilon > 0 && epsilon <= math.MaxFloat32) {
+		return state.reject("AddLayerNorm", fmt.Errorf("%w: expected a matching last-axis weight and finite positive epsilon", ErrInvalid))
+	}
+	if bias != nil && !hasShape(bias, width) {
+		return state.reject("AddLayerNorm", fmt.Errorf("%w: expected a matching last-axis bias", ErrInvalid))
+	}
+	var ioDType = residual.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) ||
+		x.state.storage.dtype != ioDType ||
+		normOut.state.storage.dtype != ioDType ||
+		(residualOut != nil && residualOut.state.storage.dtype != ioDType) {
+		return state.reject("AddLayerNorm", fmt.Errorf("%w: AddLayerNorm requires matching float32 or float16 activations", ErrInvalid))
+	}
+	var weightDType = weight.state.storage.dtype
+	if weightDType != Float32 && weightDType != Float16 && weightDType != BFloat16 {
+		return state.reject("AddLayerNorm", fmt.Errorf("%w: AddLayerNorm weight has unsupported dtype %s", ErrInvalid, weightDType))
+	}
+	var (
+		biasDType  DType
+		biasBuffer allocation
+	)
+	if bias != nil {
+		biasDType = bias.state.storage.dtype
+		if biasDType != Float32 && biasDType != Float16 && biasDType != BFloat16 {
+			return state.reject("AddLayerNorm", fmt.Errorf("%w: AddLayerNorm bias has unsupported dtype %s", ErrInvalid, biasDType))
+		}
+		biasBuffer = bias.state.storage.buffer
+	}
+	if err = state.acquireAddLayerNorm(residualOut, normOut, residual, x, weight, bias); err != nil {
+		return state.reject("AddLayerNorm", err)
+	}
+	var resOutBuffer allocation
+	if residualOut != nil {
+		resOutBuffer = residualOut.state.storage.buffer
+	}
+	var rows = uint32(residual.state.storage.count / uint64(width))
+	if err = state.commands.encodeAddLayerNorm(
+		resOutBuffer,
+		normOut.state.storage.buffer,
+		residual.state.storage.buffer,
+		x.state.storage.buffer,
+		weight.state.storage.buffer,
+		biasBuffer,
+		rows,
+		uint32(width),
+		epsilon,
+		ioDType,
+		weightDType,
+		biasDType,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode AddLayerNorm: %w", err)
 	}
 	return nil
 }
@@ -4433,6 +4630,75 @@ func (s *scopeState) acquireAddRMSNorm(residualOut, normOut, residual, x, weight
 	}
 	for _, srcStorage := range [3]*tensorStorage{resStorage, xStorage, weightStorage} {
 		if s.leases[srcStorage] == 0 {
+			srcStorage.readers++
+			s.leases[srcStorage] = readAccess
+		}
+	}
+	return nil
+}
+
+func (s *scopeState) acquireAddLayerNorm(residualOut, normOut, residual, x, weight, bias *Tensor) (err error) {
+	s.device.mutex.Lock()
+	defer s.device.mutex.Unlock()
+
+	var (
+		normOutStorage = normOut.state.storage
+		resStorage     = residual.state.storage
+		xStorage       = x.state.storage
+		weightStorage  = weight.state.storage
+		resOutStorage  *tensorStorage
+		biasStorage    *tensorStorage
+	)
+	if residualOut != nil {
+		resOutStorage = residualOut.state.storage
+	}
+	if bias != nil {
+		biasStorage = bias.state.storage
+	}
+	if resOutStorage != nil && resOutStorage == normOutStorage {
+		return fmt.Errorf("%w: destinations alias each other", ErrInvalid)
+	}
+	if normOutStorage == resStorage || normOutStorage == xStorage || normOutStorage == weightStorage ||
+		(biasStorage != nil && normOutStorage == biasStorage) ||
+		(resOutStorage != nil && (resOutStorage == xStorage || resOutStorage == weightStorage || (biasStorage != nil && resOutStorage == biasStorage))) {
+		return fmt.Errorf("%w: destination aliases a source", ErrInvalid)
+	}
+	if residualOut != nil {
+		if err = s.validateAccess(residualOut.state, writeAccess); err != nil {
+			return err
+		}
+	}
+	if err = s.validateAccess(normOut.state, writeAccess); err != nil {
+		return err
+	}
+	if err = s.validateAccess(residual.state, readAccess); err != nil {
+		return err
+	}
+	if err = s.validateAccess(x.state, readAccess); err != nil {
+		return err
+	}
+	if err = s.validateAccess(weight.state, readAccess); err != nil {
+		return err
+	}
+	if bias != nil {
+		if err = s.validateAccess(bias.state, readAccess); err != nil {
+			return err
+		}
+	}
+	if resOutStorage != nil {
+		if s.leases[resOutStorage] == readAccess {
+			resOutStorage.readers--
+		}
+		resOutStorage.writer = s
+		s.leases[resOutStorage] = writeAccess
+	}
+	if s.leases[normOutStorage] == readAccess {
+		normOutStorage.readers--
+	}
+	normOutStorage.writer = s
+	s.leases[normOutStorage] = writeAccess
+	for _, srcStorage := range [4]*tensorStorage{resStorage, xStorage, weightStorage, biasStorage} {
+		if srcStorage != nil && s.leases[srcStorage] == 0 {
 			srcStorage.readers++
 			s.leases[srcStorage] = readAccess
 		}

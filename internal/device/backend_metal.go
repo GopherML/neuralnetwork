@@ -1786,6 +1786,124 @@ func (m *metalBackend) encodeTensorAddRMSNorm(scope, residualOut, normOut, resid
 	return nil
 }
 
+func (m *metalBackend) encodeTensorAddLayerNorm(scope, residualOut, normOut, residual, x, weight, bias any, rows, width uint32, epsilon float32, weightDType, biasDType uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle   C.NNMetalScope
+		resOutHandle  C.NNMetalBuffer
+		normOutHandle C.NNMetalBuffer
+		resHandle     C.NNMetalBuffer
+		xHandle       C.NNMetalBuffer
+		weightHandle  C.NNMetalBuffer
+		biasHandle    C.NNMetalBuffer
+		f16Flag       C.uint32_t
+		status        C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if residualOut != nil {
+		if resOutHandle, err = m.bufferHandle(residualOut); err != nil {
+			return err
+		}
+	}
+	if normOutHandle, err = m.bufferHandle(normOut); err != nil {
+		return err
+	}
+	if resHandle, err = m.bufferHandle(residual); err != nil {
+		return err
+	}
+	if xHandle, err = m.bufferHandle(x); err != nil {
+		return err
+	}
+	if weightHandle, err = m.bufferHandle(weight); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_add_layernorm(
+		scopeHandle,
+		resOutHandle,
+		normOutHandle,
+		resHandle,
+		xHandle,
+		weightHandle,
+		biasHandle,
+		C.uint32_t(rows),
+		C.uint32_t(width),
+		C.float(epsilon),
+		C.uint32_t(weightDType),
+		C.uint32_t(biasDType),
+		f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor AddLayerNorm")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeMatMulBiasAct(scope, left, right, bias, result any, rows, cols, inner uint32, rightTransposed bool, actDType, rightDType, dstDType, actType uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		leftHandle   C.NNMetalBuffer
+		rightHandle  C.NNMetalBuffer
+		biasHandle   C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		rtFlag       C.uint32_t
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if leftHandle, err = m.bufferHandle(left); err != nil {
+		return err
+	}
+	if rightHandle, err = m.bufferHandle(right); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if rightTransposed {
+		rtFlag = 1
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_matmul_bias_act(
+		scopeHandle,
+		leftHandle,
+		rightHandle,
+		biasHandle,
+		resultHandle,
+		C.uint32_t(rows),
+		C.uint32_t(cols),
+		C.uint32_t(inner),
+		rtFlag,
+		C.uint32_t(actDType),
+		C.uint32_t(rightDType),
+		C.uint32_t(dstDType),
+		C.uint32_t(actType),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal MatMulBiasAct")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorArgMax(scope, input, result any, rows, cols uint32, isFloat16 bool) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope

@@ -1,0 +1,467 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+#ifndef MAX_D
+#define MAX_D 64
+#endif
+
+// Tier-A Vulkan 1.2 FlashAttention-2 FP32 SDPA:
+//   softmax(Q * K^T * scale + mask) * V
+// Requires SubgroupSize == 32, subgroupShuffle, headDim % 4 == 0, valueDim % 4 == 0.
+//
+// Architecture (ported from Tier-B v0.44.0 sdpa_coopmat_f16):
+//   - 4 warps (128 threads, BR=64, BC=32) for MAX_D <= 64; 2 warps (64 threads, BR=32, BC=32) for MAX_D == 128.
+//   - 128-bit vec4 global loads/stores (Q4, K4, V4, Out4).
+//   - Bank-conflict-free vec4 shared tiles (D4_STRIDE = 9 / 17 / 33 -> odd vec4 stride).
+//   - Each warp (32 lanes = 4 laneY x 8 laneX) owns 16 query rows (4 striped rows/lane)
+//     x 32 keys (4 striped keys/lane) -> 4x4 QK micro-tile with vec4 dot() (8 FMAs / LDS.128).
+//   - Zero-barrier subgroupShuffleXor online softmax (xor 1, 2, 4) + hardware exp2(x * LOG2E).
+//   - Zero sP and zero sRed shared memory: PV broadcasts P directly from registers via subgroupShuffle!
+//   - Shared memory:
+//       MAX_D ==  32: (64*9  + 32*9 ) * 16 = 13,824 B (13.5 KiB -> 4 WGs/SM on Turing)
+//       MAX_D ==  64: (64*17 + 32*17) * 16 = 26,112 B (25.5 KiB -> 2 WGs/SM on Turing)
+//       MAX_D == 128: (32*33 + 32*33) * 16 = 33,792 B (33.0 KiB -> 1 WG/SM on Turing)
+#if MAX_D <= 32
+const uint NUM_WARPS = 4u;
+const uint BR = 64u;
+const uint BC = 32u;
+const uint D4_MAX = 8u;
+const uint D4_STRIDE = 9u;
+const uint LOAD_ROW_STEP = 16u; // 128 / 8
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#elif MAX_D <= 64
+const uint NUM_WARPS = 4u;
+const uint BR = 64u;
+const uint BC = 32u;
+const uint D4_MAX = 16u;
+const uint D4_STRIDE = 17u;
+const uint LOAD_ROW_STEP = 8u; // 128 / 16
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#else
+const uint NUM_WARPS = 2u;
+const uint BR = 32u;
+const uint BC = 32u;
+const uint D4_MAX = 32u;
+const uint D4_STRIDE = 33u;
+const uint LOAD_ROW_STEP = 2u; // 64 / 32
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+const float LOG2E = 1.4426950408889634;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf {
+    vec4 qData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer KBuf {
+    vec4 kData[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer VBuf {
+    vec4 vData[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer MaskBuf {
+    float maskData[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {
+    vec4 outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint batch;
+    uint heads;
+    uint seqQ;
+    uint seqK;
+    uint headDim;
+    uint valueDim;
+    float scale;
+    uint hasMask;
+    uint maskStrides[4];
+} pc;
+
+shared vec4 sQ[BR][D4_STRIDE];
+shared vec4 sKV[BC][D4_STRIDE];
+
+void main() {
+    uint bh = gl_WorkGroupID.y;
+    if (bh >= pc.batch * pc.heads) {
+        return;
+    }
+
+    uint b = bh / pc.heads;
+    uint h = bh - b * pc.heads;
+    uint qTileBase = gl_WorkGroupID.x * BR;
+
+    uint tid = gl_LocalInvocationIndex;
+    uint warpId = gl_SubgroupID;
+    uint laneId = gl_SubgroupInvocationID;
+    uint warpRow = warpId * 16u;
+
+    uint laneY = laneId >> 3u;     // 0..3
+    uint laneX = laneId & 7u;      // 0..7
+    uint baseLane = laneY << 3u;   // 0, 8, 16, 24
+
+    // Striped query rows and key cols -> zero SMEM bank conflicts on LDS.128!
+    uint r0 = warpRow + laneY;
+    uint r1 = r0 + 4u;
+    uint r2 = r0 + 8u;
+    uint r3 = r0 + 12u;
+
+    uint qRow0 = qTileBase + r0;
+    uint qRow1 = qTileBase + r1;
+    uint qRow2 = qTileBase + r2;
+    uint qRow3 = qTileBase + r3;
+    bool qV0 = (qRow0 < pc.seqQ);
+    bool qV1 = (qRow1 < pc.seqQ);
+    bool qV2 = (qRow2 < pc.seqQ);
+    bool qV3 = (qRow3 < pc.seqQ);
+
+    uint k0 = laneX;
+    uint k1 = laneX + 8u;
+    uint k2 = laneX + 16u;
+    uint k3 = laneX + 24u;
+
+    uint d4 = pc.headDim >> 2u;
+    uint v4 = pc.valueDim >> 2u;
+
+    uint qHeadBase4 = bh * pc.seqQ * d4;
+    uint kHeadBase4 = bh * pc.seqK * d4;
+    uint vHeadBase4 = bh * pc.seqK * v4;
+    uint outHeadBase4 = bh * pc.seqQ * v4;
+
+    uint mRow0 = 0u, mRow1 = 0u, mRow2 = 0u, mRow3 = 0u;
+    if (pc.hasMask != 0u) {
+        uint bhMask = b * pc.maskStrides[0] + h * pc.maskStrides[1];
+        if (qV0) mRow0 = bhMask + qRow0 * pc.maskStrides[2];
+        if (qV1) mRow1 = bhMask + qRow1 * pc.maskStrides[2];
+        if (qV2) mRow2 = bhMask + qRow2 * pc.maskStrides[2];
+        if (qV3) mRow3 = bhMask + qRow3 * pc.maskStrides[2];
+    }
+
+    // Cooperative 128-bit load of resident Q[BR, d4].
+    uint loadC4 = tid & (D4_MAX - 1u);
+    uint loadRBase = tid / D4_MAX;
+    bool cInD = (loadC4 < d4);
+    bool cInV = (loadC4 < v4);
+
+    for (uint r = loadRBase; r < BR; r += LOAD_ROW_STEP) {
+        uint qr = qTileBase + r;
+        sQ[r][loadC4] = (qr < pc.seqQ && cInD) ? qData[qHeadBase4 + qr * d4 + loadC4] : vec4(0.0);
+    }
+    barrier();
+
+    float negInf = uintBitsToFloat(0xff800000u);
+    float scaleLog2 = pc.scale * LOG2E;
+
+    float rowMax0 = negInf, rowSum0 = 0.0;
+    float rowMax1 = negInf, rowSum1 = 0.0;
+    float rowMax2 = negInf, rowSum2 = 0.0;
+    float rowMax3 = negInf, rowSum3 = 0.0;
+
+    vec4 o0a = vec4(0.0), o1a = vec4(0.0), o2a = vec4(0.0), o3a = vec4(0.0);
+#if MAX_D > 32
+    vec4 o0b = vec4(0.0), o1b = vec4(0.0), o2b = vec4(0.0), o3b = vec4(0.0);
+#endif
+#if MAX_D > 64
+    vec4 o0c = vec4(0.0), o1c = vec4(0.0), o2c = vec4(0.0), o3c = vec4(0.0);
+    vec4 o0d = vec4(0.0), o1d = vec4(0.0), o2d = vec4(0.0), o3d = vec4(0.0);
+#endif
+
+    for (uint kBase = 0u; kBase < pc.seqK; kBase += BC) {
+        uint tileK = min(BC, pc.seqK - kBase);
+
+        // 1. Load K[BC, d4] into sKV via 128-bit LDG.E.128.
+        if (tileK == BC && cInD) {
+            uint kOff = kHeadBase4 + (kBase + loadRBase) * d4 + loadC4;
+            uint kStep = LOAD_ROW_STEP * d4;
+            for (uint r = loadRBase; r < BC; r += LOAD_ROW_STEP) {
+                sKV[r][loadC4] = kData[kOff];
+                kOff += kStep;
+            }
+        } else {
+            for (uint r = loadRBase; r < BC; r += LOAD_ROW_STEP) {
+                sKV[r][loadC4] = (r < tileK && cInD)
+                    ? kData[kHeadBase4 + (kBase + r) * d4 + loadC4]
+                    : vec4(0.0);
+            }
+        }
+        barrier();
+
+        // 2. QK^T 4x4 micro-tile with 128-bit LDS.128 vec4 dots.
+        float s00 = 0.0, s01 = 0.0, s02 = 0.0, s03 = 0.0;
+        float s10 = 0.0, s11 = 0.0, s12 = 0.0, s13 = 0.0;
+        float s20 = 0.0, s21 = 0.0, s22 = 0.0, s23 = 0.0;
+        float s30 = 0.0, s31 = 0.0, s32 = 0.0, s33 = 0.0;
+
+        for (uint d = 0u; d < d4; ++d) {
+            vec4 q0 = sQ[r0][d];
+            vec4 q1 = sQ[r1][d];
+            vec4 q2 = sQ[r2][d];
+            vec4 q3 = sQ[r3][d];
+            vec4 kv0 = sKV[k0][d];
+            vec4 kv1 = sKV[k1][d];
+            vec4 kv2 = sKV[k2][d];
+            vec4 kv3 = sKV[k3][d];
+            s00 += dot(q0, kv0); s01 += dot(q0, kv1); s02 += dot(q0, kv2); s03 += dot(q0, kv3);
+            s10 += dot(q1, kv0); s11 += dot(q1, kv1); s12 += dot(q1, kv2); s13 += dot(q1, kv3);
+            s20 += dot(q2, kv0); s21 += dot(q2, kv1); s22 += dot(q2, kv2); s23 += dot(q2, kv3);
+            s30 += dot(q3, kv0); s31 += dot(q3, kv1); s32 += dot(q3, kv2); s33 += dot(q3, kv3);
+        }
+
+        // 3. Scale + optional mask + zero-barrier subgroupShuffleXor online softmax.
+        bool inK0 = (k0 < tileK);
+        bool inK1 = (k1 < tileK);
+        bool inK2 = (k2 < tileK);
+        bool inK3 = (k3 < tileK);
+
+        float sc00 = (qV0 && inK0) ? (s00 * scaleLog2) : negInf;
+        float sc01 = (qV0 && inK1) ? (s01 * scaleLog2) : negInf;
+        float sc02 = (qV0 && inK2) ? (s02 * scaleLog2) : negInf;
+        float sc03 = (qV0 && inK3) ? (s03 * scaleLog2) : negInf;
+
+        float sc10 = (qV1 && inK0) ? (s10 * scaleLog2) : negInf;
+        float sc11 = (qV1 && inK1) ? (s11 * scaleLog2) : negInf;
+        float sc12 = (qV1 && inK2) ? (s12 * scaleLog2) : negInf;
+        float sc13 = (qV1 && inK3) ? (s13 * scaleLog2) : negInf;
+
+        float sc20 = (qV2 && inK0) ? (s20 * scaleLog2) : negInf;
+        float sc21 = (qV2 && inK1) ? (s21 * scaleLog2) : negInf;
+        float sc22 = (qV2 && inK2) ? (s22 * scaleLog2) : negInf;
+        float sc23 = (qV2 && inK3) ? (s23 * scaleLog2) : negInf;
+
+        float sc30 = (qV3 && inK0) ? (s30 * scaleLog2) : negInf;
+        float sc31 = (qV3 && inK1) ? (s31 * scaleLog2) : negInf;
+        float sc32 = (qV3 && inK2) ? (s32 * scaleLog2) : negInf;
+        float sc33 = (qV3 && inK3) ? (s33 * scaleLog2) : negInf;
+
+        if (pc.hasMask != 0u) {
+            uint ms3 = pc.maskStrides[3];
+            uint mk0 = (kBase + k0) * ms3;
+            uint mk1 = (kBase + k1) * ms3;
+            uint mk2 = (kBase + k2) * ms3;
+            uint mk3 = (kBase + k3) * ms3;
+            if (qV0) {
+                if (inK0) sc00 += maskData[mRow0 + mk0] * LOG2E;
+                if (inK1) sc01 += maskData[mRow0 + mk1] * LOG2E;
+                if (inK2) sc02 += maskData[mRow0 + mk2] * LOG2E;
+                if (inK3) sc03 += maskData[mRow0 + mk3] * LOG2E;
+            }
+            if (qV1) {
+                if (inK0) sc10 += maskData[mRow1 + mk0] * LOG2E;
+                if (inK1) sc11 += maskData[mRow1 + mk1] * LOG2E;
+                if (inK2) sc12 += maskData[mRow1 + mk2] * LOG2E;
+                if (inK3) sc13 += maskData[mRow1 + mk3] * LOG2E;
+            }
+            if (qV2) {
+                if (inK0) sc20 += maskData[mRow2 + mk0] * LOG2E;
+                if (inK1) sc21 += maskData[mRow2 + mk1] * LOG2E;
+                if (inK2) sc22 += maskData[mRow2 + mk2] * LOG2E;
+                if (inK3) sc23 += maskData[mRow2 + mk3] * LOG2E;
+            }
+            if (qV3) {
+                if (inK0) sc30 += maskData[mRow3 + mk0] * LOG2E;
+                if (inK1) sc31 += maskData[mRow3 + mk1] * LOG2E;
+                if (inK2) sc32 += maskData[mRow3 + mk2] * LOG2E;
+                if (inK3) sc33 += maskData[mRow3 + mk3] * LOG2E;
+            }
+        }
+
+        // Row 0 online softmax
+        float m0 = max(max(sc00, sc01), max(sc02, sc03));
+        m0 = max(m0, subgroupShuffleXor(m0, 1u));
+        m0 = max(m0, subgroupShuffleXor(m0, 2u));
+        m0 = max(m0, subgroupShuffleXor(m0, 4u));
+        float newMax0 = max(m0, rowMax0);
+        float alpha0 = (rowSum0 == 0.0) ? 0.0 : ((newMax0 == rowMax0) ? 1.0 : exp2(rowMax0 - newMax0));
+        float p00 = (qV0 && newMax0 > negInf && sc00 > negInf) ? exp2(sc00 - newMax0) : 0.0;
+        float p01 = (qV0 && newMax0 > negInf && sc01 > negInf) ? exp2(sc01 - newMax0) : 0.0;
+        float p02 = (qV0 && newMax0 > negInf && sc02 > negInf) ? exp2(sc02 - newMax0) : 0.0;
+        float p03 = (qV0 && newMax0 > negInf && sc03 > negInf) ? exp2(sc03 - newMax0) : 0.0;
+        float sum0 = (p00 + p01) + (p02 + p03);
+        sum0 += subgroupShuffleXor(sum0, 1u);
+        sum0 += subgroupShuffleXor(sum0, 2u);
+        sum0 += subgroupShuffleXor(sum0, 4u);
+        rowMax0 = newMax0;
+        rowSum0 = rowSum0 * alpha0 + sum0;
+
+        // Row 1 online softmax
+        float m1 = max(max(sc10, sc11), max(sc12, sc13));
+        m1 = max(m1, subgroupShuffleXor(m1, 1u));
+        m1 = max(m1, subgroupShuffleXor(m1, 2u));
+        m1 = max(m1, subgroupShuffleXor(m1, 4u));
+        float newMax1 = max(m1, rowMax1);
+        float alpha1 = (rowSum1 == 0.0) ? 0.0 : ((newMax1 == rowMax1) ? 1.0 : exp2(rowMax1 - newMax1));
+        float p10 = (qV1 && newMax1 > negInf && sc10 > negInf) ? exp2(sc10 - newMax1) : 0.0;
+        float p11 = (qV1 && newMax1 > negInf && sc11 > negInf) ? exp2(sc11 - newMax1) : 0.0;
+        float p12 = (qV1 && newMax1 > negInf && sc12 > negInf) ? exp2(sc12 - newMax1) : 0.0;
+        float p13 = (qV1 && newMax1 > negInf && sc13 > negInf) ? exp2(sc13 - newMax1) : 0.0;
+        float sum1 = (p10 + p11) + (p12 + p13);
+        sum1 += subgroupShuffleXor(sum1, 1u);
+        sum1 += subgroupShuffleXor(sum1, 2u);
+        sum1 += subgroupShuffleXor(sum1, 4u);
+        rowMax1 = newMax1;
+        rowSum1 = rowSum1 * alpha1 + sum1;
+
+        // Row 2 online softmax
+        float m2 = max(max(sc20, sc21), max(sc22, sc23));
+        m2 = max(m2, subgroupShuffleXor(m2, 1u));
+        m2 = max(m2, subgroupShuffleXor(m2, 2u));
+        m2 = max(m2, subgroupShuffleXor(m2, 4u));
+        float newMax2 = max(m2, rowMax2);
+        float alpha2 = (rowSum2 == 0.0) ? 0.0 : ((newMax2 == rowMax2) ? 1.0 : exp2(rowMax2 - newMax2));
+        float p20 = (qV2 && newMax2 > negInf && sc20 > negInf) ? exp2(sc20 - newMax2) : 0.0;
+        float p21 = (qV2 && newMax2 > negInf && sc21 > negInf) ? exp2(sc21 - newMax2) : 0.0;
+        float p22 = (qV2 && newMax2 > negInf && sc22 > negInf) ? exp2(sc22 - newMax2) : 0.0;
+        float p23 = (qV2 && newMax2 > negInf && sc23 > negInf) ? exp2(sc23 - newMax2) : 0.0;
+        float sum2 = (p20 + p21) + (p22 + p23);
+        sum2 += subgroupShuffleXor(sum2, 1u);
+        sum2 += subgroupShuffleXor(sum2, 2u);
+        sum2 += subgroupShuffleXor(sum2, 4u);
+        rowMax2 = newMax2;
+        rowSum2 = rowSum2 * alpha2 + sum2;
+
+        // Row 3 online softmax
+        float m3 = max(max(sc30, sc31), max(sc32, sc33));
+        m3 = max(m3, subgroupShuffleXor(m3, 1u));
+        m3 = max(m3, subgroupShuffleXor(m3, 2u));
+        m3 = max(m3, subgroupShuffleXor(m3, 4u));
+        float newMax3 = max(m3, rowMax3);
+        float alpha3 = (rowSum3 == 0.0) ? 0.0 : ((newMax3 == rowMax3) ? 1.0 : exp2(rowMax3 - newMax3));
+        float p30 = (qV3 && newMax3 > negInf && sc30 > negInf) ? exp2(sc30 - newMax3) : 0.0;
+        float p31 = (qV3 && newMax3 > negInf && sc31 > negInf) ? exp2(sc31 - newMax3) : 0.0;
+        float p32 = (qV3 && newMax3 > negInf && sc32 > negInf) ? exp2(sc32 - newMax3) : 0.0;
+        float p33 = (qV3 && newMax3 > negInf && sc33 > negInf) ? exp2(sc33 - newMax3) : 0.0;
+        float sum3 = (p30 + p31) + (p32 + p33);
+        sum3 += subgroupShuffleXor(sum3, 1u);
+        sum3 += subgroupShuffleXor(sum3, 2u);
+        sum3 += subgroupShuffleXor(sum3, 4u);
+        rowMax3 = newMax3;
+        rowSum3 = rowSum3 * alpha3 + sum3;
+
+        // Rescale O accumulators (branch-free / cheap when alpha == 1).
+        o0a *= alpha0; o1a *= alpha1; o2a *= alpha2; o3a *= alpha3;
+#if MAX_D > 32
+        o0b *= alpha0; o1b *= alpha1; o2b *= alpha2; o3b *= alpha3;
+#endif
+#if MAX_D > 64
+        o0c *= alpha0; o1c *= alpha1; o2c *= alpha2; o3c *= alpha3;
+        o0d *= alpha0; o1d *= alpha1; o2d *= alpha2; o3d *= alpha3;
+#endif
+
+        // Wait for all warps to finish reading K from sKV before overwriting sKV with V.
+        barrier();
+
+        // 4. Load V[BC, v4] into sKV via 128-bit LDG.E.128.
+        if (tileK == BC && cInV) {
+            uint vOff = vHeadBase4 + (kBase + loadRBase) * v4 + loadC4;
+            uint vStep = LOAD_ROW_STEP * v4;
+            for (uint r = loadRBase; r < BC; r += LOAD_ROW_STEP) {
+                sKV[r][loadC4] = vData[vOff];
+                vOff += vStep;
+            }
+        } else {
+            for (uint r = loadRBase; r < BC; r += LOAD_ROW_STEP) {
+                sKV[r][loadC4] = (r < tileK && cInV)
+                    ? vData[vHeadBase4 + (kBase + r) * v4 + loadC4]
+                    : vec4(0.0);
+            }
+        }
+        barrier();
+
+        // 5. PV accumulation: broadcast P from registers via subgroupShuffle, load V via LDS.128.
+#define PV_ACCUM_STEP(K_ROW, P0_VAL, P1_VAL, P2_VAL, P3_VAL, SRC_LANE) { \
+    float w0 = subgroupShuffle((P0_VAL), (SRC_LANE)); \
+    float w1 = subgroupShuffle((P1_VAL), (SRC_LANE)); \
+    float w2 = subgroupShuffle((P2_VAL), (SRC_LANE)); \
+    float w3 = subgroupShuffle((P3_VAL), (SRC_LANE)); \
+    vec4 va = sKV[(K_ROW)][laneX]; \
+    o0a = fma(vec4(w0), va, o0a); \
+    o1a = fma(vec4(w1), va, o1a); \
+    o2a = fma(vec4(w2), va, o2a); \
+    o3a = fma(vec4(w3), va, o3a); \
+    PV_ACCUM_HI(K_ROW, w0, w1, w2, w3); \
+}
+
+#if MAX_D <= 32
+#define PV_ACCUM_HI(K_ROW, W0, W1, W2, W3)
+#elif MAX_D <= 64
+#define PV_ACCUM_HI(K_ROW, W0, W1, W2, W3) { \
+    vec4 vb = sKV[(K_ROW)][laneX + 8u]; \
+    o0b = fma(vec4(W0), vb, o0b); \
+    o1b = fma(vec4(W1), vb, o1b); \
+    o2b = fma(vec4(W2), vb, o2b); \
+    o3b = fma(vec4(W3), vb, o3b); \
+}
+#else
+#define PV_ACCUM_HI(K_ROW, W0, W1, W2, W3) { \
+    vec4 vb = sKV[(K_ROW)][laneX + 8u]; \
+    o0b = fma(vec4(W0), vb, o0b); \
+    o1b = fma(vec4(W1), vb, o1b); \
+    o2b = fma(vec4(W2), vb, o2b); \
+    o3b = fma(vec4(W3), vb, o3b); \
+    vec4 vc = sKV[(K_ROW)][laneX + 16u]; \
+    o0c = fma(vec4(W0), vc, o0c); \
+    o1c = fma(vec4(W1), vc, o1c); \
+    o2c = fma(vec4(W2), vc, o2c); \
+    o3c = fma(vec4(W3), vc, o3c); \
+    vec4 vd = sKV[(K_ROW)][laneX + 24u]; \
+    o0d = fma(vec4(W0), vd, o0d); \
+    o1d = fma(vec4(W1), vd, o1d); \
+    o2d = fma(vec4(W2), vd, o2d); \
+    o3d = fma(vec4(W3), vd, o3d); \
+}
+#endif
+
+        for (uint srcX = 0u; srcX < 8u; ++srcX) {
+            uint srcLane = baseLane + srcX;
+            PV_ACCUM_STEP(srcX,        p00, p10, p20, p30, srcLane);
+            PV_ACCUM_STEP(srcX + 8u,   p01, p11, p21, p31, srcLane);
+            PV_ACCUM_STEP(srcX + 16u,  p02, p12, p22, p32, srcLane);
+            PV_ACCUM_STEP(srcX + 24u,  p03, p13, p23, p33, srcLane);
+        }
+
+        // Wait for all warps to finish reading V from sKV before next kBase loads K.
+        barrier();
+    }
+
+    // 6. Final normalization O /= rowSum and 128-bit STG.E.128 output store.
+#define STORE_O_ROW(Q_VALID, Q_ROW, ROW_SUM, OA, OB, OC, OD) { \
+    if (Q_VALID) { \
+        float invSum = ((ROW_SUM) > 0.0) ? (1.0 / (ROW_SUM)) : 0.0; \
+        uint outRow4 = outHeadBase4 + (Q_ROW) * v4; \
+        if (laneX < v4) outData[outRow4 + laneX] = (OA) * invSum; \
+        STORE_O_HI(outRow4, invSum, OB, OC, OD); \
+    } \
+}
+
+#if MAX_D <= 32
+#define STORE_O_HI(OUT_ROW4, INV_SUM, OB, OC, OD)
+    STORE_O_ROW(qV0, qRow0, rowSum0, o0a, o0a, o0a, o0a);
+    STORE_O_ROW(qV1, qRow1, rowSum1, o1a, o1a, o1a, o1a);
+    STORE_O_ROW(qV2, qRow2, rowSum2, o2a, o2a, o2a, o2a);
+    STORE_O_ROW(qV3, qRow3, rowSum3, o3a, o3a, o3a, o3a);
+#elif MAX_D <= 64
+#define STORE_O_HI(OUT_ROW4, INV_SUM, OB, OC, OD) { \
+    if (laneX + 8u < v4) outData[(OUT_ROW4) + laneX + 8u] = (OB) * (INV_SUM); \
+}
+    STORE_O_ROW(qV0, qRow0, rowSum0, o0a, o0b, o0a, o0a);
+    STORE_O_ROW(qV1, qRow1, rowSum1, o1a, o1b, o1a, o1a);
+    STORE_O_ROW(qV2, qRow2, rowSum2, o2a, o2b, o2a, o2a);
+    STORE_O_ROW(qV3, qRow3, rowSum3, o3a, o3b, o3a, o3a);
+#else
+#define STORE_O_HI(OUT_ROW4, INV_SUM, OB, OC, OD) { \
+    if (laneX + 8u  < v4) outData[(OUT_ROW4) + laneX + 8u]  = (OB) * (INV_SUM); \
+    if (laneX + 16u < v4) outData[(OUT_ROW4) + laneX + 16u] = (OC) * (INV_SUM); \
+    if (laneX + 24u < v4) outData[(OUT_ROW4) + laneX + 24u] = (OD) * (INV_SUM); \
+}
+    STORE_O_ROW(qV0, qRow0, rowSum0, o0a, o0b, o0c, o0d);
+    STORE_O_ROW(qV1, qRow1, rowSum1, o1a, o1b, o1c, o1d);
+    STORE_O_ROW(qV2, qRow2, rowSum2, o2a, o2b, o2c, o2d);
+    STORE_O_ROW(qV3, qRow3, rowSum3, o3a, o3b, o3c, o3d);
+#endif
+}

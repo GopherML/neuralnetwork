@@ -149,6 +149,7 @@ func Open(opts ...Option) (*Runtime, error) {
 		MaxStorageBufferRange:           uint32(cInfo.maxStorageBufferRange),
 		MinStorageBufferOffsetAlignment: uint64(cInfo.minStorageBufferOffsetAlignment),
 		SubgroupSize:                    uint32(cInfo.subgroupSize),
+		HasSubgroupShuffle:              cInfo.hasSubgroupShuffle != 0,
 		HasFloat16:                      cInfo.hasFloat16 != 0,
 		Has16BitStorage:                 cInfo.has16BitStorage != 0,
 		HasCooperativeMatrix:            cInfo.hasCooperativeMatrix != 0,
@@ -1108,6 +1109,169 @@ func (s *Scope) EncodeMatMulTyped(left, right, dst *Buffer, m, n, k uint32, tran
 	return s.dispatch(op, []*Buffer{left, right, dst}, push[:], groupsX, groupsY, 1)
 }
 
+func selectMatMulEpilogueOp(m, n uint32, transposeB bool, actDType, rightDType, dstDType uint32, hasCoopMatFP16 bool) (Op, uint32, error) {
+	largeTile := UseLargeMatMulTile(m, n, 1)
+	var (
+		op       Op
+		tileSize uint32 = 32
+	)
+	if largeTile {
+		tileSize = 64
+	}
+	switch {
+	case actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32:
+		if largeTile {
+			if transposeB {
+				op = OpMatMulNTEp
+			} else {
+				op = OpMatMulEp
+			}
+		} else if transposeB {
+			op = OpMatMulNTEp32
+		} else {
+			op = OpMatMulEp32
+		}
+	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat16:
+		if hasCoopMatFP16 {
+			tileSize = 64
+			if transposeB {
+				op = OpMatMulNTEpCoopMatF16
+			} else {
+				op = OpMatMulEpCoopMatF16
+			}
+		} else if largeTile {
+			if transposeB {
+				op = OpMatMulNTEpF16
+			} else {
+				op = OpMatMulEpF16
+			}
+		} else if transposeB {
+			op = OpMatMulNTEp32F16
+		} else {
+			op = OpMatMulEp32F16
+		}
+	case actDType == DTypeFloat16 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
+		if hasCoopMatFP16 {
+			tileSize = 64
+			if transposeB {
+				op = OpMatMulNTEpCoopMatF16F32
+			} else {
+				op = OpMatMulEpCoopMatF16F32
+			}
+		} else if largeTile {
+			if transposeB {
+				op = OpMatMulNTEpF16F32
+			} else {
+				op = OpMatMulEpF16F32
+			}
+		} else if transposeB {
+			op = OpMatMulNTEp32F16F32
+		} else {
+			op = OpMatMulEp32F16F32
+		}
+	case actDType == DTypeFloat32 && rightDType == DTypeFloat16 && dstDType == DTypeFloat32:
+		if hasCoopMatFP16 {
+			tileSize = 64
+			if transposeB {
+				op = OpMatMulNTEpCoopMatF32F16F32
+			} else {
+				op = OpMatMulEpCoopMatF32F16F32
+			}
+		} else if largeTile {
+			if transposeB {
+				op = OpMatMulNTEpF32F16
+			} else {
+				op = OpMatMulEpF32F16
+			}
+		} else if transposeB {
+			op = OpMatMulNTEp32F32F16
+		} else {
+			op = OpMatMulEp32F32F16
+		}
+	case actDType == DTypeFloat32 && rightDType == DTypeBFloat16 && dstDType == DTypeFloat32:
+		if largeTile {
+			if transposeB {
+				op = OpMatMulNTEpF32BF16
+			} else {
+				op = OpMatMulEpF32BF16
+			}
+		} else if transposeB {
+			op = OpMatMulNTEp32F32BF16
+		} else {
+			op = OpMatMulEp32F32BF16
+		}
+	default:
+		return 0, 0, fmt.Errorf("%w: matmul bias/act dtype combination (%d, %d -> %d)", ErrUnsupported, actDType, rightDType, dstDType)
+	}
+	return op, tileSize, nil
+}
+
+// EncodeMatMulBiasActTyped records a fused MatMul + optional 1D row bias + optional activation epilogue.
+func (s *Scope) EncodeMatMulBiasActTyped(left, right, bias, dst *Buffer, m, n, k uint32, transposeB bool, actDType, rightDType, dstDType, actType uint32) error {
+	if left == nil || right == nil || dst == nil {
+		return fmt.Errorf("%w: nil matmul buffer", ErrInvalid)
+	}
+	if m == 0 || n == 0 || k == 0 {
+		return nil
+	}
+	if bias == nil && actType == 0 {
+		return s.EncodeMatMulTyped(left, right, dst, m, n, k, transposeB, actDType, rightDType, dstDType)
+	}
+	hasBias := uint32(0)
+	biasBuf := dst
+	if bias != nil {
+		hasBias = 1
+		biasBuf = bias
+	}
+
+	var push [20]byte
+	binary.LittleEndian.PutUint32(push[0:4], m)
+	binary.LittleEndian.PutUint32(push[4:8], n)
+	binary.LittleEndian.PutUint32(push[8:12], k)
+	binary.LittleEndian.PutUint32(push[12:16], hasBias)
+	binary.LittleEndian.PutUint32(push[16:20], actType)
+
+	// Vectorized 64x128 FP32 MatMulBiasAct fast-path.
+	if actDType == DTypeFloat32 && rightDType == DTypeFloat32 && dstDType == DTypeFloat32 &&
+		m >= 256 && n >= 256 && k%4 == 0 && n%4 == 0 &&
+		left.offset%16 == 0 && right.offset%16 == 0 && dst.offset%16 == 0 && (bias == nil || bias.offset%16 == 0) {
+		op := OpMatMulEpVec4
+		if transposeB {
+			op = OpMatMulNTEpVec4
+		}
+		groupsX := (n + 127) / 128
+		groupsY := (m + 63) / 64
+		return s.dispatch(op, []*Buffer{left, right, dst, biasBuf}, push[:], groupsX, groupsY, 1)
+	}
+
+	op, tileSize, err := selectMatMulEpilogueOp(m, n, transposeB, actDType, rightDType, dstDType, s.runtime.hasCoopMatFP16)
+	if err != nil {
+		return err
+	}
+	// Upgrade aligned Tier-B CoopMat shapes to 128-bit vectorized + software-pipelined v4 epilogue.
+	if s.runtime.hasCoopMatFP16 && k%8 == 0 && n%8 == 0 &&
+		left.offset%16 == 0 && right.offset%16 == 0 && dst.offset%16 == 0 && (bias == nil || bias.offset%16 == 0) {
+		switch op {
+		case OpMatMulEpCoopMatF16:
+			op = OpMatMulEpCoopMatV4F16
+		case OpMatMulNTEpCoopMatF16:
+			op = OpMatMulNTEpCoopMatV4F16
+		case OpMatMulEpCoopMatF16F32:
+			op = OpMatMulEpCoopMatV4F16F32
+		case OpMatMulNTEpCoopMatF16F32:
+			op = OpMatMulNTEpCoopMatV4F16F32
+		case OpMatMulEpCoopMatF32F16F32:
+			op = OpMatMulEpCoopMatV4F32F16F32
+		case OpMatMulNTEpCoopMatF32F16F32:
+			op = OpMatMulNTEpCoopMatV4F32F16F32
+		}
+	}
+
+	groupsX := (n + tileSize - 1) / tileSize
+	groupsY := (m + tileSize - 1) / tileSize
+	return s.dispatch(op, []*Buffer{left, right, dst, biasBuf}, push[:], groupsX, groupsY, 1)
+}
+
 // EncodeMatMulLeftTranspose records C[M,N] = A[K,M]^T * B[K,N].
 func (s *Scope) EncodeMatMulLeftTranspose(left, right, dst *Buffer, m, n, k uint32, actDType, rightDType, dstDType uint32) error {
 	if left == nil || right == nil || dst == nil {
@@ -1230,6 +1394,29 @@ func (s *Scope) EncodeBatchedMatMul(left, right, dst *Buffer, spec device.Batche
 	op, tileSize, err := selectBatchedMatMulOp(spec, dst.byteSize, s.runtime.hasCoopMatFP16)
 	if err != nil {
 		return err
+	}
+	if s.runtime.hasCoopMatFP16 && spec.K%8 == 0 && spec.N%8 == 0 &&
+		left.offset%16 == 0 && right.offset%16 == 0 && dst.offset%16 == 0 {
+		switch op {
+		case OpBatchedMatMulCoopMatF16:
+			if spec.RightTransposed {
+				op = OpBatchedMatMulNTCoopMatV4F16
+			} else {
+				op = OpBatchedMatMulCoopMatV4F16
+			}
+		case OpBatchedMatMulCoopMatF16F32:
+			if spec.RightTransposed {
+				op = OpBatchedMatMulNTCoopMatV4F16F32
+			} else {
+				op = OpBatchedMatMulCoopMatV4F16F32
+			}
+		case OpBatchedMatMulCoopMatF32F16F32:
+			if spec.RightTransposed {
+				op = OpBatchedMatMulNTCoopMatV4F32F16F32
+			} else {
+				op = OpBatchedMatMulCoopMatV4F32F16F32
+			}
+		}
 	}
 
 	var push [72]byte
@@ -1408,6 +1595,71 @@ func (s *Scope) EncodeLayerNorm(input, weight, bias, dst *Buffer, rows, width ui
 	return s.dispatch(op, []*Buffer{input, weight, biasBuf, dst}, push[:], rows, 1, 1)
 }
 
+// EncodeAddLayerNorm records fused residual addition + last-axis LayerNorm in a single dispatch.
+// If residualOut is nil, the intermediate sum is not written to global memory.
+func (s *Scope) EncodeAddLayerNorm(residualOut, normOut, residual, x, weight, bias *Buffer, rows, width uint32, epsilon float32, ioFloat16 bool, weightDType, biasDType uint32) error {
+	if normOut == nil || residual == nil || x == nil || weight == nil {
+		return fmt.Errorf("%w: nil AddLayerNorm buffer", ErrInvalid)
+	}
+	if rows == 0 || width == 0 {
+		return nil
+	}
+	hasBias := uint32(0)
+	biasBuf := weight
+	if bias != nil {
+		hasBias = 1
+		biasBuf = bias
+	}
+	writeResOut := uint32(0)
+	resOutBuf := normOut
+	if residualOut != nil {
+		writeResOut = 1
+		resOutBuf = residualOut
+	}
+
+	if width%4 == 0 {
+		var vecOp Op
+		switch {
+		case ioFloat16 && weightDType == DTypeFloat16 && (hasBias == 0 || biasDType == DTypeFloat16):
+			vecOp = OpAddLayerNormVec4F16
+		case ioFloat16 && weightDType == DTypeFloat32 && (hasBias == 0 || biasDType == DTypeFloat32):
+			vecOp = OpAddLayerNormVec4F16W32
+		case !ioFloat16 && weightDType == DTypeFloat32 && (hasBias == 0 || biasDType == DTypeFloat32) && (width <= 512 || rows >= 256):
+			vecOp = OpAddLayerNormVec4F32
+		}
+		if vecOp != 0 {
+			gx, gy := grid2D(rows)
+			var push [24]byte
+			binary.LittleEndian.PutUint32(push[0:4], rows)
+			binary.LittleEndian.PutUint32(push[4:8], width)
+			binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(epsilon))
+			binary.LittleEndian.PutUint32(push[12:16], hasBias)
+			binary.LittleEndian.PutUint32(push[16:20], writeResOut)
+			binary.LittleEndian.PutUint32(push[20:24], gx)
+			return s.dispatch(vecOp, []*Buffer{residual, x, weight, biasBuf, resOutBuf, normOut}, push[:], gx, gy, 1)
+		}
+	}
+
+	var op Op
+	if ioFloat16 {
+		op = OpAddLayerNormF16
+	} else if weightDType == DTypeFloat32 && (hasBias == 0 || biasDType == DTypeFloat32) {
+		op = OpAddLayerNormF32
+	} else {
+		op = OpAddLayerNormF32Mixed
+	}
+
+	var push [28]byte
+	binary.LittleEndian.PutUint32(push[0:4], rows)
+	binary.LittleEndian.PutUint32(push[4:8], width)
+	binary.LittleEndian.PutUint32(push[8:12], math.Float32bits(epsilon))
+	binary.LittleEndian.PutUint32(push[12:16], weightDType)
+	binary.LittleEndian.PutUint32(push[16:20], biasDType)
+	binary.LittleEndian.PutUint32(push[20:24], hasBias)
+	binary.LittleEndian.PutUint32(push[24:28], writeResOut)
+	return s.dispatch(op, []*Buffer{residual, x, weight, biasBuf, resOutBuf, normOut}, push[:], rows, 1, 1)
+}
+
 // EncodeLayerNormChannelFirst records channel-first LayerNorm over [batch, channels, spatial].
 func (s *Scope) EncodeLayerNormChannelFirst(input, weight, bias, dst *Buffer, batch, channels, spatial uint32, epsilon float32, ioFloat16 bool, weightDType, biasDType uint32) error {
 	if input == nil || weight == nil || dst == nil {
@@ -1506,6 +1758,23 @@ func (s *Scope) EncodeSDPA(queries, keys, values, mask, dst *Buffer, spec device
 			qTile = 32
 		} else {
 			op = OpSDPAF16
+		}
+	} else if s.runtime.info.SubgroupSize == 32 && s.runtime.info.HasSubgroupShuffle &&
+		spec.HeadDim%4 == 0 && spec.ValueDim%4 == 0 &&
+		queries.offset%16 == 0 && keys.offset%16 == 0 && values.offset%16 == 0 && dst.offset%16 == 0 &&
+		spec.HeadDim <= 128 && spec.ValueDim <= 128 {
+		if spec.HeadDim <= 32 && spec.ValueDim <= 32 {
+			op = OpSDPAFA2D32F32
+			qTile = 64
+		} else if spec.HeadDim <= 64 && spec.ValueDim <= 64 && s.runtime.info.MaxComputeSharedMemorySize >= 28672 {
+			op = OpSDPAFA2D64F32
+			qTile = 64
+		} else if s.runtime.info.MaxComputeSharedMemorySize >= 36864 {
+			op = OpSDPAFA2D128F32
+			qTile = 32
+		} else if smallHead && s.runtime.info.MaxComputeSharedMemorySize >= 28672 {
+			op = OpSDPA32F32
+			qTile = 32
 		}
 	} else if spec.SeqQ > 16 && spec.HeadDim <= 32 && spec.ValueDim <= 32 {
 		// Compact D<=32 BR_32 uses 14,720 bytes (< 16 KiB) shared memory.

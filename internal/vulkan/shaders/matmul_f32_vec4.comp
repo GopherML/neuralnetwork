@@ -18,11 +18,63 @@ layout(std430, set = 0, binding = 2) writeonly buffer CBuf {
     vec4 C4[];
 };
 
+#ifdef FUSED_EPILOGUE
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    vec4 Bias4[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint hasBias;
+    uint actType;
+} pc;
+
+float nn_erfc_pos(float a) {
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return poly * exp(-a * a);
+}
+
+float nn_gelu(float x) {
+    if (isnan(x)) return x;
+    if (x >= 10.0) return x;
+    if (x <= -10.0) return 0.0;
+    float u = x * 0.7071067811865475244;
+    if (x >= 0.0) return x * (1.0 - 0.5 * nn_erfc_pos(u));
+    return 0.5 * x * nn_erfc_pos(-u);
+}
+
+float nn_gelu_tanh(float x) {
+    if (isnan(x)) return x;
+    if (x >= 10.0) return x;
+    if (x <= -10.0) return 0.0;
+    float inner = 0.7978845608028653559 * (x + 0.044715 * x * x * x);
+    float z = 2.0 * inner;
+    float e = exp(-abs(z));
+    float sig = (z < 0.0 ? e : 1.0) / (1.0 + e);
+    return x * sig;
+}
+
+float nn_apply_act(float x, uint act) {
+    if (act == 1u) return nn_gelu(x);
+    if (act == 2u) return isnan(x) ? x : (x > 0.0 ? x : 0.0);
+    if (act == 3u) return nn_gelu_tanh(x);
+    return x;
+}
+
+vec4 nn_apply_act4(vec4 v, uint act) {
+    if (act == 0u) return v;
+    return vec4(nn_apply_act(v.x, act), nn_apply_act(v.y, act), nn_apply_act(v.z, act), nn_apply_act(v.w, act));
+}
+#else
 layout(std430, push_constant) uniform Push {
     uint M;
     uint N;
     uint K;
 } pc;
+#endif
 
 shared float tileA[16][68];
 shared float tileB[16][132];
@@ -188,6 +240,20 @@ void main() {
         uint outRow = baseRow + ly4;
         uint outCol4_0 = baseCol4 + lx;
         uint outCol4_1 = outCol4_0 + 16u;
+#ifdef FUSED_EPILOGUE
+        if (pc.hasBias != 0u) {
+            vec4 b0 = Bias4[outCol4_0];
+            vec4 b1 = Bias4[outCol4_1];
+            acc0a += b0; acc1a += b0; acc2a += b0; acc3a += b0;
+            acc0b += b1; acc1b += b1; acc2b += b1; acc3b += b1;
+        }
+        if (pc.actType != 0u) {
+            acc0a = nn_apply_act4(acc0a, pc.actType); acc0b = nn_apply_act4(acc0b, pc.actType);
+            acc1a = nn_apply_act4(acc1a, pc.actType); acc1b = nn_apply_act4(acc1b, pc.actType);
+            acc2a = nn_apply_act4(acc2a, pc.actType); acc2b = nn_apply_act4(acc2b, pc.actType);
+            acc3a = nn_apply_act4(acc3a, pc.actType); acc3b = nn_apply_act4(acc3b, pc.actType);
+        }
+#endif
         C4[(outRow + 0u) * N4 + outCol4_0] = acc0a;
         C4[(outRow + 0u) * N4 + outCol4_1] = acc0b;
         C4[(outRow + 1u) * N4 + outCol4_0] = acc1a;
@@ -258,6 +324,20 @@ void main() {
     uint outCol4_1 = outCol4_0 + 16u;
     bool c0In = (outCol4_0 < N4);
     bool c1In = (outCol4_1 < N4);
+#ifdef FUSED_EPILOGUE
+    if (pc.hasBias != 0u) {
+        vec4 b0 = c0In ? Bias4[outCol4_0] : vec4(0.0);
+        vec4 b1 = c1In ? Bias4[outCol4_1] : vec4(0.0);
+        acc0a += b0; acc1a += b0; acc2a += b0; acc3a += b0;
+        acc0b += b1; acc1b += b1; acc2b += b1; acc3b += b1;
+    }
+    if (pc.actType != 0u) {
+        acc0a = nn_apply_act4(acc0a, pc.actType); acc0b = nn_apply_act4(acc0b, pc.actType);
+        acc1a = nn_apply_act4(acc1a, pc.actType); acc1b = nn_apply_act4(acc1b, pc.actType);
+        acc2a = nn_apply_act4(acc2a, pc.actType); acc2b = nn_apply_act4(acc2b, pc.actType);
+        acc3a = nn_apply_act4(acc3a, pc.actType); acc3b = nn_apply_act4(acc3b, pc.actType);
+    }
+#endif
     if (outRow + 0u < pc.M) {
         if (c0In) C4[(outRow + 0u) * N4 + outCol4_0] = acc0a;
         if (c1In) C4[(outRow + 0u) * N4 + outCol4_1] = acc0b;

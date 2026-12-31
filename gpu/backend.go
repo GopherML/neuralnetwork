@@ -23,6 +23,7 @@ type commandBuffer interface {
 	encodeCopy(source, destination allocation) (err error)
 	encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) (err error)
 	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType) (err error)
+	encodeMatMulBiasAct(left, right, bias, destination allocation, m, n, k uint32, rightTransposed bool, actDType, rightDType, dstDType DType, activation MatMulActivation) (err error)
 	encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) (err error)
 	encodeSwiGLUSplit(packedGateUp, destination allocation, rows, hiddenDim uint32, dtype DType) (err error)
 	encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error)
@@ -50,6 +51,7 @@ type commandBuffer interface {
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeLayerNormChannelFirst(input, weight, bias, destination allocation, batch, channels, spatial uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeAddRMSNorm(residualOut, normOut, residual, x, weight allocation, rows, width uint32, epsilon float32, ioDType, weightDType DType) (err error)
+	encodeAddLayerNorm(residualOut, normOut, residual, x, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) (err error)
 	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error)
 	encodePool2D(input, destination allocation, spec device.Pool2DSpec) (err error)
@@ -71,6 +73,11 @@ type commandBuffer interface {
 type metalBackend struct {
 	runtime *device.Runtime
 }
+
+var (
+	_ backend       = metalBackend{}
+	_ commandBuffer = metalCommandBuffer{}
+)
 
 func (m metalBackend) info() DeviceInfo {
 	if m.runtime == nil {
@@ -356,6 +363,55 @@ func (m metalCommandBuffer) encodeAddRMSNorm(residualOut, normOut, residual, x, 
 		epsilon,
 		layerNormDTypeTag(weightDType),
 		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeAddLayerNorm(residualOut, normOut, residual, x, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error) {
+	var (
+		resOutBuf *device.Buffer
+		biasBuf   *device.Buffer
+	)
+	if residualOut != nil {
+		resOutBuf = residualOut.(*device.Buffer)
+	}
+	if bias != nil {
+		biasBuf = bias.(*device.Buffer)
+	}
+	return m.EncodeTensorAddLayerNorm(
+		resOutBuf,
+		normOut.(*device.Buffer),
+		residual.(*device.Buffer),
+		x.(*device.Buffer),
+		weight.(*device.Buffer),
+		biasBuf,
+		rows,
+		width,
+		epsilon,
+		layerNormDTypeTag(weightDType),
+		layerNormDTypeTag(biasDType),
+		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeMatMulBiasAct(left, right, bias, destination allocation, rows, cols, inner uint32, rightTransposed bool, actDType, rightDType, dstDType DType, activation MatMulActivation) (err error) {
+	if bias == nil && activation == MatMulActivationNone {
+		return m.encodeMatMul(left, right, destination, rows, cols, inner, rightTransposed, actDType, rightDType, dstDType)
+	}
+	var biasBuf *device.Buffer
+	if bias != nil {
+		biasBuf = bias.(*device.Buffer)
+	}
+	return m.EncodeTensorMatMulBiasAct(
+		left.(*device.Buffer),
+		right.(*device.Buffer),
+		biasBuf,
+		destination.(*device.Buffer),
+		rows, cols, inner,
+		rightTransposed,
+		layerNormDTypeTag(actDType),
+		layerNormDTypeTag(rightDType),
+		layerNormDTypeTag(dstDType),
+		uint32(activation),
 	)
 }
 

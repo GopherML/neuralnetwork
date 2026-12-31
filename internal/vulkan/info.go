@@ -93,6 +93,7 @@ type DeviceInfo struct {
 	MaxStorageBufferRange           uint32
 	MinStorageBufferOffsetAlignment uint64
 	SubgroupSize                    uint32
+	HasSubgroupShuffle              bool
 	HasFloat16                      bool
 	Has16BitStorage                 bool
 	HasCooperativeMatrix            bool
@@ -241,6 +242,30 @@ const (
 	OpMatMul32F32BF16
 	OpMatMulNT32F32BF16
 
+	// MatMulBiasAct fused epilogue (64x64 + 64x128 FP32 vec4 + 32x32)
+	OpMatMulEp
+	OpMatMulNTEp
+	OpMatMulEpVec4
+	OpMatMulNTEpVec4
+	OpMatMulEpF16
+	OpMatMulNTEpF16
+	OpMatMulEpF16F32
+	OpMatMulNTEpF16F32
+	OpMatMulEpF32F16
+	OpMatMulNTEpF32F16
+	OpMatMulEpF32BF16
+	OpMatMulNTEpF32BF16
+	OpMatMulEp32
+	OpMatMulNTEp32
+	OpMatMulEp32F16
+	OpMatMulNTEp32F16
+	OpMatMulEp32F16F32
+	OpMatMulNTEp32F16F32
+	OpMatMulEp32F32F16
+	OpMatMulNTEp32F32F16
+	OpMatMulEp32F32BF16
+	OpMatMulNTEp32F32BF16
+
 	// MatMulLeftTranspose (64x64 large tile + 32x32 compact tile)
 	OpMatMulLTF32
 	OpMatMulLTF32F16
@@ -278,6 +303,14 @@ const (
 	OpLayerNormCFF32Mixed
 	OpLayerNormCFF16
 
+	// Fused AddLayerNorm
+	OpAddLayerNormF32
+	OpAddLayerNormF32Mixed
+	OpAddLayerNormF16
+	OpAddLayerNormVec4F32
+	OpAddLayerNormVec4F16
+	OpAddLayerNormVec4F16W32
+
 	// Softmax
 	OpSoftmaxLastF32
 	OpSoftmaxLastF16
@@ -290,6 +323,9 @@ const (
 	OpSDPA32F32
 	OpSDPA32D32F32
 	OpSDPA32F16
+	OpSDPAFA2D32F32
+	OpSDPAFA2D64F32
+	OpSDPAFA2D128F32
 	OpRMSNormF32
 	OpRMSNormW16
 	OpRotatePairsF32
@@ -429,9 +465,27 @@ const (
 	OpMatMulNTCoopMatV4F16F32
 	OpMatMulCoopMatV4F32F16F32
 	OpMatMulNTCoopMatV4F32F16F32
+	OpMatMulEpCoopMatF16
+	OpMatMulNTEpCoopMatF16
+	OpMatMulEpCoopMatF16F32
+	OpMatMulNTEpCoopMatF16F32
+	OpMatMulEpCoopMatF32F16F32
+	OpMatMulNTEpCoopMatF32F16F32
+	OpMatMulEpCoopMatV4F16
+	OpMatMulNTEpCoopMatV4F16
+	OpMatMulEpCoopMatV4F16F32
+	OpMatMulNTEpCoopMatV4F16F32
+	OpMatMulEpCoopMatV4F32F16F32
+	OpMatMulNTEpCoopMatV4F32F16F32
 	OpBatchedMatMulCoopMatF16
 	OpBatchedMatMulCoopMatF16F32
 	OpBatchedMatMulCoopMatF32F16F32
+	OpBatchedMatMulCoopMatV4F16
+	OpBatchedMatMulNTCoopMatV4F16
+	OpBatchedMatMulCoopMatV4F16F32
+	OpBatchedMatMulNTCoopMatV4F16F32
+	OpBatchedMatMulCoopMatV4F32F16F32
+	OpBatchedMatMulNTCoopMatV4F32F16F32
 	OpConv2DGemmCoopMatF16
 	OpConv2DGemmCoopMatF16OutF32
 	OpConv2DGemmCoopMatF32F16F32
