@@ -124,7 +124,7 @@ func TestVulkanRuntimeV046KernelsDirect(t *testing.T) {
 			Activation:        tc.act,
 		}
 		err = sc.EncodeBatchedMatMulBiasAct(bF32, bF16, tc.bias, bOut1, spec)
-		if tc.float16 && tc.outFloat32 && !rt.DeviceInfo().HasCooperativeMatrix {
+		if tc.float16 && tc.outFloat32 && !rt.hasCoopMatFP16 {
 			if !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("BMMBA F16->F32 without CoopMat: got %v, want ErrUnsupported", err)
 			}
