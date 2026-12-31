@@ -2,6 +2,7 @@
 
 #include "metal_backend.h"
 #include "add_layernorm_metal_source.h"
+#include "v046_fusions_metal_source.h"
 #include "add_rmsnorm_metal_source.h"
 #include "argmax_metal_source.h"
 #include "attention_metal_source.h"
@@ -700,6 +701,27 @@ typedef enum {
 static pthread_once_t nnMetalMatMulEpOnce = PTHREAD_ONCE_INIT;
 static id<MTLComputePipelineState> nnMetalMatMulEpPipelines[NNMetalMatMulEpCount];
 static char nnMetalMatMulEpError[1024];
+typedef enum {
+	NNMetalV046CSResAddF32,
+	NNMetalV046CSResAddF16,
+	NNMetalV046CSAddLNF32,
+	NNMetalV046CSAddLNF16,
+	NNMetalV046SplitQKVF32,
+	NNMetalV046SplitQKVF16,
+	NNMetalV046GS2DWReduceF32,
+	NNMetalV046GS2DWReduceF16,
+	NNMetalV046InvSigAddSigF32,
+	NNMetalV046InvSigAddSigF16,
+	NNMetalV046BMMEpF32F32,
+	NNMetalV046BMMEpF32F16,
+	NNMetalV046BMMEpF32BF16,
+	NNMetalV046BMMEpF16F16,
+	NNMetalV046BMMEpF16F32,
+	NNMetalV046Count,
+} NNMetalV046Pipeline;
+static pthread_once_t nnMetalV046Once = PTHREAD_ONCE_INIT;
+static id<MTLComputePipelineState> nnMetalV046Pipelines[NNMetalV046Count];
+static char nnMetalV046Error[1024];
 typedef enum {
 	NNMetalTensorArgMaxF32,
 	NNMetalTensorArgMaxF16,
@@ -1731,6 +1753,50 @@ static void nn_metal_initialize_tensor_add_rmsnorm(void) {
 				for (NSUInteger j = 0; j < i; j++) {
 					[nnMetalTensorAddRMSNormPipelines[j] release];
 					nnMetalTensorAddRMSNormPipelines[j] = nil;
+				}
+				break;
+			}
+		}
+		[library release];
+	}
+}
+
+static void nn_metal_initialize_v046_fusions(void) {
+	@autoreleasepool {
+		NSError *error = nil;
+		NSString *source = [NSString stringWithFormat:@"%s%s", nnMetalShaderHeader, nnMetalV046FusionsSource];
+		MTLCompileOptions *options = nn_metal_new_compile_options();
+		id<MTLLibrary> library = [nnMetalDevice newLibraryWithSource:source options:options error:&error];
+		[options release];
+		if (library == nil) {
+			nn_metal_set_error_ns([NSString stringWithFormat:@"metal: compile v0.46 fusions library: %@", [error localizedDescription]]);
+			strlcpy(nnMetalV046Error, nnMetalLastError, sizeof(nnMetalV046Error));
+			return;
+		}
+		NSString *names[NNMetalV046Count] = {
+			[NNMetalV046CSResAddF32] = @"nn_v46_cs_res_add_f32",
+			[NNMetalV046CSResAddF16] = @"nn_v46_cs_res_add_f16",
+			[NNMetalV046CSAddLNF32] = @"nn_v46_cs_add_ln_f32",
+			[NNMetalV046CSAddLNF16] = @"nn_v46_cs_add_ln_f16",
+			[NNMetalV046SplitQKVF32] = @"nn_v46_split_qkv_f32",
+			[NNMetalV046SplitQKVF16] = @"nn_v46_split_qkv_f16",
+			[NNMetalV046GS2DWReduceF32] = @"nn_v46_gs2d_wreduce_f32",
+			[NNMetalV046GS2DWReduceF16] = @"nn_v46_gs2d_wreduce_f16",
+			[NNMetalV046InvSigAddSigF32] = @"nn_v46_inv_sig_add_sig_f32",
+			[NNMetalV046InvSigAddSigF16] = @"nn_v46_inv_sig_add_sig_f16",
+			[NNMetalV046BMMEpF32F32] = @"nn_v46_bmm_ep_f32_f32",
+			[NNMetalV046BMMEpF32F16] = @"nn_v46_bmm_ep_f32_f16",
+			[NNMetalV046BMMEpF32BF16] = @"nn_v46_bmm_ep_f32_bf16",
+			[NNMetalV046BMMEpF16F16] = @"nn_v46_bmm_ep_f16_f16",
+			[NNMetalV046BMMEpF16F32] = @"nn_v46_bmm_ep_f16_f32",
+		};
+		for (NSUInteger i = 0; i < NNMetalV046Count; i++) {
+			nnMetalV046Pipelines[i] = nn_metal_new_pipeline(library, names[i]);
+			if (nnMetalV046Pipelines[i] == nil) {
+				strlcpy(nnMetalV046Error, nnMetalLastError, sizeof(nnMetalV046Error));
+				for (NSUInteger j = 0; j < i; j++) {
+					[nnMetalV046Pipelines[j] release];
+					nnMetalV046Pipelines[j] = nil;
 				}
 				break;
 			}
@@ -6518,7 +6584,7 @@ int nn_metal_scope_encode_matmul_bias_act(
 		nn_metal_set_error("metal: encode MatMulBiasAct: invalid handles");
 		return NNMetalStatusError;
 	}
-	if (scopeRecord->committed || rows == 0u || cols == 0u || inner == 0u || actType > 3u ||
+	if (scopeRecord->committed || rows == 0u || cols == 0u || inner == 0u || actType > 4u ||
 		resultRecord == leftRecord || resultRecord == rightRecord || (biasRecord != NULL && resultRecord == biasRecord)) {
 		nn_metal_set_error("metal: encode MatMulBiasAct: invalid state, alias, dimensions or activation");
 		return NNMetalStatusError;
@@ -6563,6 +6629,388 @@ int nn_metal_scope_encode_matmul_bias_act(
 		NSUInteger groupsX = ((NSUInteger)cols + 63u) / 64u;
 		NSUInteger groupsY = ((NSUInteger)rows + 31u) / 32u;
 		[encoder dispatchThreadgroups:MTLSizeMake(groupsX, groupsY, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
+		if (biasRecord != NULL) {
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
+		}
+		nn_metal_scope_retain_buffer(scopeRecord, resultRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_channel_scale_residual_add(
+	NNMetalScope scope,
+	NNMetalBuffer residual,
+	NNMetalBuffer x,
+	NNMetalBuffer scale,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t width,
+	uint32_t scaleDType,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *resRecord = nn_metal_buffer_record(residual);
+	NNMetalBufferRecord *xRecord = nn_metal_buffer_record(x);
+	NNMetalBufferRecord *scaleRecord = nn_metal_buffer_record(scale);
+	NNMetalBufferRecord *dstRecord = nn_metal_buffer_record(result);
+	if (scopeRecord == NULL || resRecord == NULL || xRecord == NULL || scaleRecord == NULL || dstRecord == NULL) {
+		nn_metal_set_error("metal: encode ChannelScaleResidualAdd: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || rows == 0u || width == 0u || scaleDType > 2u || isFloat16 > 1u) {
+		nn_metal_set_error("metal: encode ChannelScaleResidualAdd: invalid state, dimensions or dtype");
+		return NNMetalStatusError;
+	}
+	uint64_t total = (uint64_t)rows * (uint64_t)width;
+	if (total > UINT32_MAX) {
+		nn_metal_set_error("metal: encode ChannelScaleResidualAdd: element count exceeds uint32");
+		return NNMetalStatusError;
+	}
+	pthread_once(&nnMetalV046Once, nn_metal_initialize_v046_fusions);
+	id<MTLComputePipelineState> pipeline = nnMetalV046Pipelines[isFloat16 ? NNMetalV046CSResAddF16 : NNMetalV046CSResAddF32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalV046Error[0] != '\0' ? nnMetalV046Error : "metal: ChannelScaleResidualAdd pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode ChannelScaleResidualAdd");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		uint32_t params[3] = { (uint32_t)total, width, scaleDType };
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:resRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:xRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:scaleRecord->value offset:0 atIndex:2];
+		[encoder setBuffer:dstRecord->value offset:0 atIndex:3];
+		[encoder setBytes:params length:sizeof(params) atIndex:4];
+		NSUInteger tgSize = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		NSUInteger groups = ((NSUInteger)total + tgSize - 1) / tgSize;
+		[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, resRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, xRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, scaleRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, dstRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_channel_scale_add_layernorm(
+	NNMetalScope scope,
+	NNMetalBuffer residualOut,
+	NNMetalBuffer normOut,
+	NNMetalBuffer residual,
+	NNMetalBuffer x,
+	NNMetalBuffer scale,
+	NNMetalBuffer weight,
+	NNMetalBuffer bias,
+	uint32_t rows,
+	uint32_t width,
+	float epsilon,
+	uint32_t scaleDType,
+	uint32_t weightDType,
+	uint32_t biasDType,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *resOutRecord = (residualOut != NULL) ? nn_metal_buffer_record(residualOut) : NULL;
+	NNMetalBufferRecord *normOutRecord = nn_metal_buffer_record(normOut);
+	NNMetalBufferRecord *resRecord = nn_metal_buffer_record(residual);
+	NNMetalBufferRecord *xRecord = nn_metal_buffer_record(x);
+	NNMetalBufferRecord *scaleRecord = nn_metal_buffer_record(scale);
+	NNMetalBufferRecord *weightRecord = nn_metal_buffer_record(weight);
+	NNMetalBufferRecord *biasRecord = (bias != NULL) ? nn_metal_buffer_record(bias) : NULL;
+	if (scopeRecord == NULL || normOutRecord == NULL || resRecord == NULL || xRecord == NULL || scaleRecord == NULL || weightRecord == NULL) {
+		nn_metal_set_error("metal: encode ChannelScaleAddLayerNorm: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || rows == 0u || width == 0u || !(epsilon > 0.0f) ||
+		scaleDType > 2u || weightDType > 2u || biasDType > 2u || isFloat16 > 1u ||
+		normOutRecord == resRecord || normOutRecord == xRecord || normOutRecord == resOutRecord) {
+		nn_metal_set_error("metal: encode ChannelScaleAddLayerNorm: invalid state, alias, dimensions or dtype");
+		return NNMetalStatusError;
+	}
+	pthread_once(&nnMetalV046Once, nn_metal_initialize_v046_fusions);
+	id<MTLComputePipelineState> pipeline = nnMetalV046Pipelines[isFloat16 ? NNMetalV046CSAddLNF16 : NNMetalV046CSAddLNF32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalV046Error[0] != '\0' ? nnMetalV046Error : "metal: ChannelScaleAddLayerNorm pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode ChannelScaleAddLayerNorm");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		uint32_t epsBits = 0;
+		memcpy(&epsBits, &epsilon, sizeof(epsBits));
+		uint32_t hasBias = (biasRecord != NULL) ? 1u : 0u;
+		uint32_t writeResOut = (resOutRecord != NULL) ? 1u : 0u;
+		uint32_t params[7] = { width, epsBits, scaleDType, weightDType, biasDType, hasBias, writeResOut };
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:resRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:xRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:scaleRecord->value offset:0 atIndex:2];
+		[encoder setBuffer:weightRecord->value offset:0 atIndex:3];
+		[encoder setBuffer:(biasRecord != NULL ? biasRecord->value : weightRecord->value) offset:0 atIndex:4];
+		[encoder setBuffer:(resOutRecord != NULL ? resOutRecord->value : normOutRecord->value) offset:0 atIndex:5];
+		[encoder setBuffer:normOutRecord->value offset:0 atIndex:6];
+		[encoder setBytes:params length:sizeof(params) atIndex:7];
+		NSUInteger tgSize = 256;
+		if (width <= 128u) {
+			tgSize = 32;
+		} else if (width <= 256u) {
+			tgSize = 64;
+		} else if (width <= 512u) {
+			tgSize = 128;
+		}
+		tgSize = MIN(tgSize, [pipeline maxTotalThreadsPerThreadgroup]);
+		[encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, resRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, xRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, scaleRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, weightRecord);
+		if (biasRecord != NULL) {
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
+		}
+		if (resOutRecord != NULL) {
+			nn_metal_scope_retain_buffer(scopeRecord, resOutRecord);
+		}
+		nn_metal_scope_retain_buffer(scopeRecord, normOutRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_split_qkv_transpose_4d(
+	NNMetalScope scope,
+	NNMetalBuffer qkv,
+	NNMetalBuffer bias,
+	NNMetalBuffer qOut,
+	NNMetalBuffer kOut,
+	NNMetalBuffer vOut,
+	uint32_t batch,
+	uint32_t seqLen,
+	uint32_t heads,
+	uint32_t headDim,
+	uint32_t biasDType,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *qkvRecord = nn_metal_buffer_record(qkv);
+	NNMetalBufferRecord *biasRecord = (bias != NULL) ? nn_metal_buffer_record(bias) : NULL;
+	NNMetalBufferRecord *qRecord = nn_metal_buffer_record(qOut);
+	NNMetalBufferRecord *kRecord = nn_metal_buffer_record(kOut);
+	NNMetalBufferRecord *vRecord = nn_metal_buffer_record(vOut);
+	if (scopeRecord == NULL || qkvRecord == NULL || qRecord == NULL || kRecord == NULL || vRecord == NULL) {
+		nn_metal_set_error("metal: encode SplitQKVTranspose4D: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || batch == 0u || seqLen == 0u || heads == 0u || headDim == 0u || isFloat16 > 1u || biasDType > 1u) {
+		nn_metal_set_error("metal: encode SplitQKVTranspose4D: invalid state, dimensions or dtype");
+		return NNMetalStatusError;
+	}
+	uint64_t total = (uint64_t)batch * (uint64_t)heads * (uint64_t)seqLen * (uint64_t)headDim;
+	if (total > UINT32_MAX) {
+		nn_metal_set_error("metal: encode SplitQKVTranspose4D: element count exceeds uint32");
+		return NNMetalStatusError;
+	}
+	pthread_once(&nnMetalV046Once, nn_metal_initialize_v046_fusions);
+	id<MTLComputePipelineState> pipeline = nnMetalV046Pipelines[isFloat16 ? NNMetalV046SplitQKVF16 : NNMetalV046SplitQKVF32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalV046Error[0] != '\0' ? nnMetalV046Error : "metal: SplitQKVTranspose4D pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode SplitQKVTranspose4D");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		uint32_t hasBias = (biasRecord != NULL) ? 1u : 0u;
+		uint32_t params[6] = { batch, seqLen, heads, headDim, hasBias, biasDType };
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:qkvRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:(biasRecord != NULL ? biasRecord->value : qkvRecord->value) offset:0 atIndex:1];
+		[encoder setBuffer:qRecord->value offset:0 atIndex:2];
+		[encoder setBuffer:kRecord->value offset:0 atIndex:3];
+		[encoder setBuffer:vRecord->value offset:0 atIndex:4];
+		[encoder setBytes:params length:sizeof(params) atIndex:5];
+		NSUInteger tgSize = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		NSUInteger groups = ((NSUInteger)total + tgSize - 1) / tgSize;
+		[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, qkvRecord);
+		if (biasRecord != NULL) {
+			nn_metal_scope_retain_buffer(scopeRecord, biasRecord);
+		}
+		nn_metal_scope_retain_buffer(scopeRecord, qRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, kRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, vRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_grid_sample_2d_weighted_reduce(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer grid,
+	NNMetalBuffer weights,
+	NNMetalBuffer result,
+	NNMetalGridSample2DWeightedReduceParams params,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *gridRecord = nn_metal_buffer_record(grid);
+	NNMetalBufferRecord *wRecord = nn_metal_buffer_record(weights);
+	NNMetalBufferRecord *dstRecord = nn_metal_buffer_record(result);
+	if (scopeRecord == NULL || inRecord == NULL || gridRecord == NULL || wRecord == NULL || dstRecord == NULL) {
+		nn_metal_set_error("metal: encode GridSample2DWeightedReduce: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || params.batch == 0u || params.channels == 0u || params.inH == 0u || params.inW == 0u ||
+		params.queries == 0u || params.points == 0u || params.mode > 1u || params.paddingMode > 2u || isFloat16 > 1u) {
+		nn_metal_set_error("metal: encode GridSample2DWeightedReduce: invalid state or parameters");
+		return NNMetalStatusError;
+	}
+	pthread_once(&nnMetalV046Once, nn_metal_initialize_v046_fusions);
+	id<MTLComputePipelineState> pipeline = nnMetalV046Pipelines[isFloat16 ? NNMetalV046GS2DWReduceF16 : NNMetalV046GS2DWReduceF32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalV046Error[0] != '\0' ? nnMetalV046Error : "metal: GridSample2DWeightedReduce pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode GridSample2DWeightedReduce");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:inRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:gridRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:wRecord->value offset:0 atIndex:2];
+		[encoder setBuffer:dstRecord->value offset:0 atIndex:3];
+		[encoder setBytes:&params length:sizeof(params) atIndex:4];
+		NSUInteger cBlocks = ((NSUInteger)params.channels + 3) / 4;
+		NSUInteger gx = ((NSUInteger)params.queries + 63) / 64;
+		NSUInteger gy = (cBlocks + 3) / 4;
+		[encoder dispatchThreadgroups:MTLSizeMake(gx, gy, params.batch) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, inRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, gridRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, wRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, dstRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_inverse_sigmoid_add_sigmoid(
+	NNMetalScope scope,
+	NNMetalBuffer refIn,
+	NNMetalBuffer deltaIn,
+	NNMetalBuffer result,
+	uint32_t count,
+	float eps,
+	uint32_t isFloat16
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *refRecord = nn_metal_buffer_record(refIn);
+	NNMetalBufferRecord *deltaRecord = nn_metal_buffer_record(deltaIn);
+	NNMetalBufferRecord *dstRecord = nn_metal_buffer_record(result);
+	if (scopeRecord == NULL || refRecord == NULL || deltaRecord == NULL || dstRecord == NULL) {
+		nn_metal_set_error("metal: encode InverseSigmoidAddSigmoid: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || count == 0u || !(eps > 0.0f && eps < 0.5f) || isFloat16 > 1u) {
+		nn_metal_set_error("metal: encode InverseSigmoidAddSigmoid: invalid state or parameters");
+		return NNMetalStatusError;
+	}
+	pthread_once(&nnMetalV046Once, nn_metal_initialize_v046_fusions);
+	id<MTLComputePipelineState> pipeline = nnMetalV046Pipelines[isFloat16 ? NNMetalV046InvSigAddSigF16 : NNMetalV046InvSigAddSigF32];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalV046Error[0] != '\0' ? nnMetalV046Error : "metal: InverseSigmoidAddSigmoid pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode InverseSigmoidAddSigmoid");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		uint32_t epsBits = 0;
+		memcpy(&epsBits, &eps, sizeof(epsBits));
+		uint32_t params[2] = { count, epsBits };
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:refRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:deltaRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:dstRecord->value offset:0 atIndex:2];
+		[encoder setBytes:params length:sizeof(params) atIndex:3];
+		NSUInteger tgSize = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		NSUInteger groups = ((NSUInteger)count + tgSize - 1) / tgSize;
+		[encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+		nn_metal_scope_retain_buffer(scopeRecord, refRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, deltaRecord);
+		nn_metal_scope_retain_buffer(scopeRecord, dstRecord);
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_batched_matmul_bias_act(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	NNMetalBatchedMatMulEpParams params,
+	uint32_t actDType,
+	uint32_t rightDType,
+	uint32_t dstDType
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *leftRecord = nn_metal_buffer_record(left);
+	NNMetalBufferRecord *rightRecord = nn_metal_buffer_record(right);
+	NNMetalBufferRecord *biasRecord = (bias != NULL) ? nn_metal_buffer_record(bias) : NULL;
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+	if (scopeRecord == NULL || leftRecord == NULL || rightRecord == NULL || resultRecord == NULL) {
+		nn_metal_set_error("metal: encode BatchedMatMulBiasAct: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || params.m == 0u || params.n == 0u || params.k == 0u || params.totalBatches == 0u || params.actType > 4u) {
+		nn_metal_set_error("metal: encode BatchedMatMulBiasAct: invalid state or dimensions");
+		return NNMetalStatusError;
+	}
+	NNMetalV046Pipeline kind = NNMetalV046Count;
+	if (actDType == 0u && rightDType == 0u && dstDType == 0u) {
+		kind = NNMetalV046BMMEpF32F32;
+	} else if (actDType == 0u && rightDType == 1u && dstDType == 0u) {
+		kind = NNMetalV046BMMEpF32F16;
+	} else if (actDType == 0u && rightDType == 2u && dstDType == 0u) {
+		kind = NNMetalV046BMMEpF32BF16;
+	} else if (actDType == 1u && rightDType == 1u && dstDType == 1u) {
+		kind = NNMetalV046BMMEpF16F16;
+	} else if (actDType == 1u && rightDType == 1u && dstDType == 0u) {
+		kind = NNMetalV046BMMEpF16F32;
+	} else {
+		nn_metal_set_error("metal: encode BatchedMatMulBiasAct: unsupported dtype combination");
+		return NNMetalStatusError;
+	}
+	pthread_once(&nnMetalV046Once, nn_metal_initialize_v046_fusions);
+	id<MTLComputePipelineState> pipeline = nnMetalV046Pipelines[kind];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalV046Error[0] != '\0' ? nnMetalV046Error : "metal: BatchedMatMulBiasAct pipeline is unavailable");
+		return NNMetalStatusError;
+	}
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode BatchedMatMulBiasAct");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		params.hasBias = (biasRecord != NULL) ? 1u : 0u;
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:leftRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:rightRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:(biasRecord != NULL ? biasRecord->value : resultRecord->value) offset:0 atIndex:2];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:3];
+		[encoder setBytes:&params length:sizeof(params) atIndex:4];
+		NSUInteger gx = ((NSUInteger)params.n + 15) / 16;
+		NSUInteger gy = ((NSUInteger)params.m + 15) / 16;
+		[encoder dispatchThreadgroups:MTLSizeMake(gx, gy, params.totalBatches) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 		nn_metal_scope_retain_buffer(scopeRecord, leftRecord);
 		nn_metal_scope_retain_buffer(scopeRecord, rightRecord);
 		if (biasRecord != NULL) {

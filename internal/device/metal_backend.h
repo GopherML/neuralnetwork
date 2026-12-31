@@ -740,6 +740,7 @@ typedef struct {
 	float scale;
 	uint32_t hasMask;
 	uint32_t maskStrides[4];
+	uint32_t transposeOut;
 } NNMetalSDPAParams;
 int nn_metal_scope_encode_tensor_sdpa(
 	NNMetalScope scope,
@@ -898,6 +899,104 @@ int nn_metal_scope_encode_tensor_add_layernorm(
 	uint32_t weightDType,
 	uint32_t biasDType,
 	uint32_t isFloat16
+);
+int nn_metal_scope_encode_channel_scale_residual_add(
+	NNMetalScope scope,
+	NNMetalBuffer residual,
+	NNMetalBuffer x,
+	NNMetalBuffer scale,
+	NNMetalBuffer result,
+	uint32_t rows,
+	uint32_t width,
+	uint32_t scaleDType,
+	uint32_t isFloat16
+);
+int nn_metal_scope_encode_channel_scale_add_layernorm(
+	NNMetalScope scope,
+	NNMetalBuffer residualOut,
+	NNMetalBuffer normOut,
+	NNMetalBuffer residual,
+	NNMetalBuffer x,
+	NNMetalBuffer scale,
+	NNMetalBuffer weight,
+	NNMetalBuffer bias,
+	uint32_t rows,
+	uint32_t width,
+	float epsilon,
+	uint32_t scaleDType,
+	uint32_t weightDType,
+	uint32_t biasDType,
+	uint32_t isFloat16
+);
+int nn_metal_scope_encode_split_qkv_transpose_4d(
+	NNMetalScope scope,
+	NNMetalBuffer qkv,
+	NNMetalBuffer bias,
+	NNMetalBuffer qOut,
+	NNMetalBuffer kOut,
+	NNMetalBuffer vOut,
+	uint32_t batch,
+	uint32_t seqLen,
+	uint32_t heads,
+	uint32_t headDim,
+	uint32_t biasDType,
+	uint32_t isFloat16
+);
+typedef struct {
+	uint32_t batch;
+	uint32_t channels;
+	uint32_t inH;
+	uint32_t inW;
+	uint32_t queries;
+	uint32_t points;
+	uint32_t mode;
+	uint32_t paddingMode;
+	uint32_t alignCorners;
+	float gridScale;
+	float gridBias;
+	uint32_t transposeOut;
+} NNMetalGridSample2DWeightedReduceParams;
+int nn_metal_scope_encode_grid_sample_2d_weighted_reduce(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer grid,
+	NNMetalBuffer weights,
+	NNMetalBuffer result,
+	NNMetalGridSample2DWeightedReduceParams params,
+	uint32_t isFloat16
+);
+int nn_metal_scope_encode_inverse_sigmoid_add_sigmoid(
+	NNMetalScope scope,
+	NNMetalBuffer refIn,
+	NNMetalBuffer deltaIn,
+	NNMetalBuffer result,
+	uint32_t count,
+	float eps,
+	uint32_t isFloat16
+);
+typedef struct {
+	uint32_t m;
+	uint32_t n;
+	uint32_t k;
+	uint32_t totalBatches;
+	uint32_t batchRank;
+	uint32_t rightTransposed;
+	uint32_t outBatchStrides[4];
+	uint32_t leftBatchStrides[4];
+	uint32_t rightBatchStrides[4];
+	uint32_t hasBias;
+	uint32_t actType;
+} NNMetalBatchedMatMulEpParams;
+int nn_metal_scope_encode_batched_matmul_bias_act(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	NNMetalBatchedMatMulEpParams params,
+	uint32_t actDType,
+	uint32_t rightDType,
+	uint32_t dstDType
 );
 int nn_metal_scope_commit(NNMetalScope scope);
 int nn_metal_scope_completed(NNMetalScope scope);

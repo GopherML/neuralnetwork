@@ -16,6 +16,8 @@ const (
 	Conv2DActivationReLU
 	// Conv2DActivationSiLU applies fused SiLU (x * sigmoid(x)) after bias addition.
 	Conv2DActivationSiLU
+	// Conv2DActivationGELU applies fused exact erf-based GELU after bias addition.
+	Conv2DActivationGELU
 )
 
 // Conv2DConfig specifies explicit NCHW 2D cross-correlation geometry without

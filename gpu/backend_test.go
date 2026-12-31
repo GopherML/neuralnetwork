@@ -916,6 +916,11 @@ func fakeMatMulAct(x float64, act MatMulActivation) float64 {
 		}
 		inner := math.Sqrt(2.0/math.Pi) * (x + 0.044715*x*x*x)
 		return 0.5 * x * (1.0 + math.Tanh(inner))
+	case MatMulActivationSiLU:
+		if math.IsNaN(x) {
+			return x
+		}
+		return x / (1.0 + math.Exp(-x))
 	default:
 		return x
 	}
@@ -1299,6 +1304,274 @@ func (c *fakeCommandBuffer) encodeBatchedMatMul(_, _, _ allocation, _ device.Bat
 }
 
 func (c *fakeCommandBuffer) encodeSDPA(_, _, _, _, _ allocation, _ device.SDPASpec) (err error) {
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeChannelScaleResidualAdd(residual, x, scale, destination allocation, rows, width uint32, ioDType, scaleDType DType) (err error) {
+	var (
+		rBuf = residual.(*fakeAllocation)
+		xBuf = x.(*fakeAllocation)
+		sBuf = scale.(*fakeAllocation)
+		dBuf = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		loadVal := func(buf *fakeAllocation, idx int, dt DType) float32 {
+			switch dt {
+			case Float16:
+				return Float16ToFloat32(buf.bits16[idx])
+			case BFloat16:
+				return BFloat16ToFloat32(buf.bits16[idx])
+			default:
+				return buf.values[idx]
+			}
+		}
+		rr, ww := int(rows), int(width)
+		for r := range rr {
+			for col := range ww {
+				idx := r*ww + col
+				v := loadVal(rBuf, idx, ioDType) + loadVal(xBuf, idx, ioDType)*loadVal(sBuf, col, scaleDType)
+				if ioDType == Float16 {
+					dBuf.bits16[idx] = Float32ToFloat16(v)
+				} else {
+					dBuf.values[idx] = v
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, scaleDType, weightDType, biasDType DType) (err error) {
+	var (
+		rBuf = residual.(*fakeAllocation)
+		xBuf = x.(*fakeAllocation)
+		sBuf = scale.(*fakeAllocation)
+		wBuf = weight.(*fakeAllocation)
+		nBuf = normOut.(*fakeAllocation)
+		bBuf *fakeAllocation
+		oBuf *fakeAllocation
+	)
+	if bias != nil {
+		bBuf = bias.(*fakeAllocation)
+	}
+	if residualOut != nil {
+		oBuf = residualOut.(*fakeAllocation)
+	}
+	c.commands = append(c.commands, func() {
+		loadVal := func(buf *fakeAllocation, idx int, dt DType) float32 {
+			switch dt {
+			case Float16:
+				return Float16ToFloat32(buf.bits16[idx])
+			case BFloat16:
+				return BFloat16ToFloat32(buf.bits16[idx])
+			default:
+				return buf.values[idx]
+			}
+		}
+		rr, ww := int(rows), int(width)
+		rowVals := make([]float64, ww)
+		for r := range rr {
+			mean := 0.0
+			for col := range ww {
+				idx := r*ww + col
+				sum := float32(float64(loadVal(rBuf, idx, ioDType)) + float64(loadVal(xBuf, idx, ioDType))*float64(loadVal(sBuf, col, scaleDType)))
+				if ioDType == Float16 {
+					bits := Float32ToFloat16(sum)
+					if oBuf != nil {
+						oBuf.bits16[idx] = bits
+					}
+					sum = Float16ToFloat32(bits)
+				} else if oBuf != nil {
+					oBuf.values[idx] = sum
+				}
+				rowVals[col] = float64(sum)
+				mean += float64(sum)
+			}
+			mean /= float64(ww)
+			varSum := 0.0
+			for col := range ww {
+				d := rowVals[col] - mean
+				varSum += d * d
+			}
+			invStd := 1.0 / math.Sqrt(varSum/float64(ww)+float64(epsilon))
+			for col := range ww {
+				idx := r*ww + col
+				val := (rowVals[col] - mean) * invStd * float64(loadVal(wBuf, col, weightDType))
+				if bBuf != nil {
+					val += float64(loadVal(bBuf, col, biasDType))
+				}
+				if ioDType == Float16 {
+					nBuf.bits16[idx] = Float32ToFloat16(float32(val))
+				} else {
+					nBuf.values[idx] = float32(val)
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeSplitQKVTranspose4D(qkv, bias, qDst, kDst, vDst allocation, batch, seqLen, heads, headDim uint32, ioDType, biasDType DType) (err error) {
+	var (
+		inBuf = qkv.(*fakeAllocation)
+		qBuf  = qDst.(*fakeAllocation)
+		kBuf  = kDst.(*fakeAllocation)
+		vBuf  = vDst.(*fakeAllocation)
+		bBuf  *fakeAllocation
+	)
+	if bias != nil {
+		bBuf = bias.(*fakeAllocation)
+	}
+	c.commands = append(c.commands, func() {
+		loadVal := func(buf *fakeAllocation, idx int, dt DType) float32 {
+			if dt == Float16 {
+				return Float16ToFloat32(buf.bits16[idx])
+			}
+			return buf.values[idx]
+		}
+		storeVal := func(buf *fakeAllocation, idx int, val float32) {
+			if ioDType == Float16 {
+				buf.bits16[idx] = Float32ToFloat16(val)
+			} else {
+				buf.values[idx] = val
+			}
+		}
+		B, S, H, D := int(batch), int(seqLen), int(heads), int(headDim)
+		HD := H * D
+		for b := range B {
+			for s := range S {
+				inRow := (b*S + s) * 3 * HD
+				for h := range H {
+					outBase := ((b*H+h)*S + s) * D
+					for d := range D {
+						colQ := h*D + d
+						colK := HD + colQ
+						colV := 2*HD + colQ
+						qv := loadVal(inBuf, inRow+colQ, ioDType)
+						kv := loadVal(inBuf, inRow+colK, ioDType)
+						vv := loadVal(inBuf, inRow+colV, ioDType)
+						if bBuf != nil {
+							qv += loadVal(bBuf, colQ, biasDType)
+							kv += loadVal(bBuf, colK, biasDType)
+							vv += loadVal(bBuf, colV, biasDType)
+						}
+						storeVal(qBuf, outBase+d, qv)
+						storeVal(kBuf, outBase+d, kv)
+						storeVal(vBuf, outBase+d, vv)
+					}
+				}
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeGridSample2DWeightedReduce(_, _, _, _ allocation, _ device.GridSample2DWeightedReduceSpec) (err error) {
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeInverseSigmoidAddSigmoid(ref, delta, destination allocation, count uint32, eps float32, ioDType DType) (err error) {
+	var (
+		rBuf = ref.(*fakeAllocation)
+		dBuf = delta.(*fakeAllocation)
+		oBuf = destination.(*fakeAllocation)
+	)
+	c.commands = append(c.commands, func() {
+		for i := range int(count) {
+			var r, d float64
+			if ioDType == Float16 {
+				r = float64(Float16ToFloat32(rBuf.bits16[i]))
+				d = float64(Float16ToFloat32(dBuf.bits16[i]))
+			} else {
+				r = float64(rBuf.values[i])
+				d = float64(dBuf.values[i])
+			}
+			cl := math.Max(float64(eps), math.Min(1.0-float64(eps), r))
+			z := math.Log(cl/(1.0-cl)) + d
+			sig := 1.0 / (1.0 + math.Exp(-z))
+			if ioDType == Float16 {
+				oBuf.bits16[i] = Float32ToFloat16(float32(sig))
+			} else {
+				oBuf.values[i] = float32(sig)
+			}
+		}
+	})
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeBatchedMatMulBiasAct(left, right, bias, destination allocation, spec device.BatchedMatMulSpec) (err error) {
+	var (
+		lBuf = left.(*fakeAllocation)
+		rBuf = right.(*fakeAllocation)
+		dBuf = destination.(*fakeAllocation)
+		bBuf *fakeAllocation
+	)
+	if bias != nil {
+		bBuf = bias.(*fakeAllocation)
+	}
+	c.commands = append(c.commands, func() {
+		actDT := Float32
+		dstDT := Float32
+		if spec.Float16 {
+			actDT = Float16
+			if !spec.OutFloat32 {
+				dstDT = Float16
+			}
+		}
+		rightDT := Float32
+		switch spec.RightDType {
+		case 1:
+			rightDT = Float16
+		case 2:
+			rightDT = BFloat16
+		}
+		loadVal := func(buf *fakeAllocation, idx int, dt DType) float32 {
+			switch dt {
+			case Float16:
+				return Float16ToFloat32(buf.bits16[idx])
+			case BFloat16:
+				return BFloat16ToFloat32(buf.bits16[idx])
+			default:
+				return buf.values[idx]
+			}
+		}
+		M, N, K := int(spec.M), int(spec.N), int(spec.K)
+		for b := range int(spec.TotalBatches) {
+			lBatch, rBatch, rem := 0, 0, b
+			for d := range int(spec.BatchRank) {
+				st := int(spec.OutBatchStrides[d])
+				coord := rem / st
+				rem -= coord * st
+				lBatch += coord * int(spec.LeftBatchStrides[d])
+				rBatch += coord * int(spec.RightBatchStrides[d])
+			}
+			for i := range M {
+				for j := range N {
+					sum := 0.0
+					for kk := range K {
+						a := float64(loadVal(lBuf, (lBatch*M+i)*K+kk, actDT))
+						var bv float64
+						if spec.RightTransposed {
+							bv = float64(loadVal(rBuf, (rBatch*N+j)*K+kk, rightDT))
+						} else {
+							bv = float64(loadVal(rBuf, (rBatch*K+kk)*N+j, rightDT))
+						}
+						sum += a * bv
+					}
+					if spec.HasBias && bBuf != nil {
+						sum += float64(loadVal(bBuf, j, dstDT))
+					}
+					sum = fakeMatMulAct(sum, MatMulActivation(spec.Activation))
+					outIdx := (b*M+i)*N + j
+					if dstDT == Float16 {
+						dBuf.bits16[outIdx] = Float32ToFloat16(float32(sum))
+					} else {
+						dBuf.values[outIdx] = float32(sum)
+					}
+				}
+			}
+		}
+	})
 	return c.encodeErr
 }
 

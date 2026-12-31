@@ -1904,6 +1904,300 @@ func (m *metalBackend) encodeMatMulBiasAct(scope, left, right, bias, result any,
 	return nil
 }
 
+func (m *metalBackend) encodeTensorChannelScaleResidualAdd(scope, residual, x, scale, result any, rows, width, scaleDType uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle C.NNMetalScope
+		resHandle   C.NNMetalBuffer
+		xHandle     C.NNMetalBuffer
+		scaleHandle C.NNMetalBuffer
+		dstHandle   C.NNMetalBuffer
+		f16Flag     C.uint32_t
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if resHandle, err = m.bufferHandle(residual); err != nil {
+		return err
+	}
+	if xHandle, err = m.bufferHandle(x); err != nil {
+		return err
+	}
+	if scaleHandle, err = m.bufferHandle(scale); err != nil {
+		return err
+	}
+	if dstHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status := C.nn_metal_scope_encode_channel_scale_residual_add(
+		scopeHandle, resHandle, xHandle, scaleHandle, dstHandle,
+		C.uint32_t(rows), C.uint32_t(width), C.uint32_t(scaleDType), f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal ChannelScaleResidualAdd")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorChannelScaleAddLayerNorm(scope, residualOut, normOut, residual, x, scale, weight, bias any, rows, width uint32, epsilon float32, scaleDType, weightDType, biasDType uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle   C.NNMetalScope
+		resOutHandle  C.NNMetalBuffer
+		normOutHandle C.NNMetalBuffer
+		resHandle     C.NNMetalBuffer
+		xHandle       C.NNMetalBuffer
+		scaleHandle   C.NNMetalBuffer
+		weightHandle  C.NNMetalBuffer
+		biasHandle    C.NNMetalBuffer
+		f16Flag       C.uint32_t
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if residualOut != nil {
+		if resOutHandle, err = m.bufferHandle(residualOut); err != nil {
+			return err
+		}
+	}
+	if normOutHandle, err = m.bufferHandle(normOut); err != nil {
+		return err
+	}
+	if resHandle, err = m.bufferHandle(residual); err != nil {
+		return err
+	}
+	if xHandle, err = m.bufferHandle(x); err != nil {
+		return err
+	}
+	if scaleHandle, err = m.bufferHandle(scale); err != nil {
+		return err
+	}
+	if weightHandle, err = m.bufferHandle(weight); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status := C.nn_metal_scope_encode_channel_scale_add_layernorm(
+		scopeHandle, resOutHandle, normOutHandle, resHandle, xHandle, scaleHandle, weightHandle, biasHandle,
+		C.uint32_t(rows), C.uint32_t(width), C.float(epsilon),
+		C.uint32_t(scaleDType), C.uint32_t(weightDType), C.uint32_t(biasDType), f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal ChannelScaleAddLayerNorm")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorSplitQKVTranspose4D(scope, qkv, bias, qOut, kOut, vOut any, batch, seqLen, heads, headDim, biasDType uint32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle C.NNMetalScope
+		qkvHandle   C.NNMetalBuffer
+		biasHandle  C.NNMetalBuffer
+		qHandle     C.NNMetalBuffer
+		kHandle     C.NNMetalBuffer
+		vHandle     C.NNMetalBuffer
+		f16Flag     C.uint32_t
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if qkvHandle, err = m.bufferHandle(qkv); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if qHandle, err = m.bufferHandle(qOut); err != nil {
+		return err
+	}
+	if kHandle, err = m.bufferHandle(kOut); err != nil {
+		return err
+	}
+	if vHandle, err = m.bufferHandle(vOut); err != nil {
+		return err
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status := C.nn_metal_scope_encode_split_qkv_transpose_4d(
+		scopeHandle, qkvHandle, biasHandle, qHandle, kHandle, vHandle,
+		C.uint32_t(batch), C.uint32_t(seqLen), C.uint32_t(heads), C.uint32_t(headDim),
+		C.uint32_t(biasDType), f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal SplitQKVTranspose4D")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorGridSample2DWeightedReduce(scope, input, grid, weights, result any, spec GridSample2DWeightedReduceSpec) (err error) {
+	var (
+		scopeHandle C.NNMetalScope
+		inHandle    C.NNMetalBuffer
+		gridHandle  C.NNMetalBuffer
+		wHandle     C.NNMetalBuffer
+		dstHandle   C.NNMetalBuffer
+		params      C.NNMetalGridSample2DWeightedReduceParams
+		f16Flag     C.uint32_t
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if gridHandle, err = m.bufferHandle(grid); err != nil {
+		return err
+	}
+	if wHandle, err = m.bufferHandle(weights); err != nil {
+		return err
+	}
+	if dstHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.batch = C.uint32_t(spec.Batch)
+	params.channels = C.uint32_t(spec.Channels)
+	params.inH = C.uint32_t(spec.InH)
+	params.inW = C.uint32_t(spec.InW)
+	params.queries = C.uint32_t(spec.Queries)
+	params.points = C.uint32_t(spec.Points)
+	params.mode = C.uint32_t(spec.Mode)
+	params.paddingMode = C.uint32_t(spec.PaddingMode)
+	if spec.AlignCorners {
+		params.alignCorners = 1
+	}
+	params.gridScale = C.float(spec.GridScale)
+	params.gridBias = C.float(spec.GridBias)
+	if spec.TransposeOut {
+		params.transposeOut = 1
+	}
+	if spec.Float16 {
+		f16Flag = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status := C.nn_metal_scope_encode_grid_sample_2d_weighted_reduce(
+		scopeHandle, inHandle, gridHandle, wHandle, dstHandle, params, f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal GridSample2DWeightedReduce")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorInverseSigmoidAddSigmoid(scope, refIn, deltaIn, result any, count uint32, eps float32, isFloat16 bool) (err error) {
+	var (
+		scopeHandle C.NNMetalScope
+		refHandle   C.NNMetalBuffer
+		deltaHandle C.NNMetalBuffer
+		dstHandle   C.NNMetalBuffer
+		f16Flag     C.uint32_t
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if refHandle, err = m.bufferHandle(refIn); err != nil {
+		return err
+	}
+	if deltaHandle, err = m.bufferHandle(deltaIn); err != nil {
+		return err
+	}
+	if dstHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	if isFloat16 {
+		f16Flag = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status := C.nn_metal_scope_encode_inverse_sigmoid_add_sigmoid(
+		scopeHandle, refHandle, deltaHandle, dstHandle,
+		C.uint32_t(count), C.float(eps), f16Flag,
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal InverseSigmoidAddSigmoid")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorBatchedMatMulBiasAct(scope, left, right, bias, result any, spec BatchedMatMulSpec) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		leftHandle   C.NNMetalBuffer
+		rightHandle  C.NNMetalBuffer
+		biasHandle   C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		params       C.NNMetalBatchedMatMulEpParams
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if leftHandle, err = m.bufferHandle(left); err != nil {
+		return err
+	}
+	if rightHandle, err = m.bufferHandle(right); err != nil {
+		return err
+	}
+	if bias != nil {
+		if biasHandle, err = m.bufferHandle(bias); err != nil {
+			return err
+		}
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+	params.m = C.uint32_t(spec.M)
+	params.n = C.uint32_t(spec.N)
+	params.k = C.uint32_t(spec.K)
+	params.totalBatches = C.uint32_t(spec.TotalBatches)
+	params.batchRank = C.uint32_t(spec.BatchRank)
+	if spec.RightTransposed {
+		params.rightTransposed = 1
+	}
+	for i := range 4 {
+		params.outBatchStrides[i] = C.uint32_t(spec.OutBatchStrides[i])
+		params.leftBatchStrides[i] = C.uint32_t(spec.LeftBatchStrides[i])
+		params.rightBatchStrides[i] = C.uint32_t(spec.RightBatchStrides[i])
+	}
+	if spec.HasBias {
+		params.hasBias = 1
+	}
+	params.actType = C.uint32_t(spec.Activation)
+	actDType := uint32(0)
+	dstDType := uint32(0)
+	if spec.Float16 {
+		actDType = 1
+		if !spec.OutFloat32 {
+			dstDType = 1
+		}
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status := C.nn_metal_scope_encode_batched_matmul_bias_act(
+		scopeHandle, leftHandle, rightHandle, biasHandle, resultHandle, params,
+		C.uint32_t(actDType), C.uint32_t(spec.RightDType), C.uint32_t(dstDType),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal BatchedMatMulBiasAct")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorArgMax(scope, input, result any, rows, cols uint32, isFloat16 bool) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -2493,6 +2787,9 @@ func (m *metalBackend) encodeTensorSDPA(scope, queries, keys, values, mask, resu
 		for i := range 4 {
 			params.maskStrides[i] = C.uint32_t(spec.MaskStrides[i])
 		}
+	}
+	if spec.TransposeOut {
+		params.transposeOut = 1
 	}
 	if spec.Float16 {
 		f16Flag = 1

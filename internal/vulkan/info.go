@@ -493,6 +493,29 @@ const (
 	OpSDPACoopMatD64F16
 	OpSDPACoopMatF16
 
+	// v0.46.0 W1-W4 Fused Transformer & Deformable Attention Kernels
+	OpCSAddLayerNormF32
+	OpCSAddLayerNormF32Mixed
+	OpCSAddLayerNormF16
+	OpCSAddLayerNormVec4F32
+	OpCSAddLayerNormVec4F16
+	OpCSAddLayerNormVec4F16W32
+	OpCSResAddF32
+	OpCSResAddF32Mixed
+	OpCSResAddF16
+	OpCSResAddVec4F32
+	OpCSResAddVec4F16
+	OpCSResAddVec4F16S32
+	OpSplitQKVF32
+	OpSplitQKVF16
+	OpSplitQKVVec4F32
+	OpSplitQKVVec4F16
+	OpSplitQKVVec4F16B32
+	OpGridSample2DWReduceF32
+	OpGridSample2DWReduceF16
+	OpInvSigmoidAddSigmoidF32
+	OpInvSigmoidAddSigmoidF16
+
 	opCount
 )
 

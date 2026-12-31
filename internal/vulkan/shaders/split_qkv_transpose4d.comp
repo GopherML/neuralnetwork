@@ -1,0 +1,206 @@
+#version 450
+
+// Fused SplitQKV + optional 1D bias + 4D Transpose:
+//   Input:  qkv [B, S, 3*H*D]
+//   Bias:   optional [3*H*D]
+//   Output: Q, K, V each [B, H, S, D]
+// MODE_VEC4 operates on 4-element vectors along D (D % 4 == 0, needs16Bit: false).
+#if defined(MODE_VEC4)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef USE_F16
+layout(std430, set = 0, binding = 0) readonly buffer QKVBuf {
+    uvec2 qkvIn[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer QBuf {
+    uvec2 qOut[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer KBuf {
+    uvec2 kOut[];
+};
+layout(std430, set = 0, binding = 4) writeonly buffer VBuf {
+    uvec2 vOut[];
+};
+vec4 loadIO4(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+uvec2 packIO4(vec4 v) {
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+#else
+layout(std430, set = 0, binding = 0) readonly buffer QKVBuf {
+    vec4 qkvIn[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer QBuf {
+    vec4 qOut[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer KBuf {
+    vec4 kOut[];
+};
+layout(std430, set = 0, binding = 4) writeonly buffer VBuf {
+    vec4 vOut[];
+};
+vec4 loadIO4(vec4 v) {
+    return v;
+}
+vec4 packIO4(vec4 v) {
+    return v;
+}
+#endif
+
+#if defined(USE_F16) && !defined(BIAS_F32)
+layout(std430, set = 0, binding = 1) readonly buffer BiasBuf {
+    uvec2 biasData[];
+};
+vec4 loadBias4(uint idx) {
+    uvec2 p = biasData[idx];
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+#else
+layout(std430, set = 0, binding = 1) readonly buffer BiasBuf {
+    vec4 biasData[];
+};
+vec4 loadBias4(uint idx) {
+    return biasData[idx];
+}
+#endif
+
+layout(std430, push_constant) uniform Push {
+    uint batch;
+    uint seqLen;
+    uint heads;
+    uint d4;
+    uint hasBias;
+    uint gridX;
+} pc;
+
+void main() {
+    uint totalVec = pc.batch * pc.heads * pc.seqLen * pc.d4;
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint idx = wg * 256u + gl_LocalInvocationID.x;
+    if (idx >= totalVec) {
+        return;
+    }
+
+    uint d = idx % pc.d4;
+    uint tmp = idx / pc.d4;
+    uint s = tmp % pc.seqLen;
+    tmp /= pc.seqLen;
+    uint h = tmp % pc.heads;
+    uint b = tmp / pc.heads;
+
+    uint hd4 = pc.heads * pc.d4;
+    uint inRowBase = (b * pc.seqLen + s) * (3u * hd4);
+    uint colQ = h * pc.d4 + d;
+    uint colK = hd4 + colQ;
+    uint colV = 2u * hd4 + colQ;
+
+    vec4 qv = loadIO4(qkvIn[inRowBase + colQ]);
+    vec4 kv = loadIO4(qkvIn[inRowBase + colK]);
+    vec4 vv = loadIO4(qkvIn[inRowBase + colV]);
+    if (pc.hasBias != 0u) {
+        qv += loadBias4(colQ);
+        kv += loadBias4(colK);
+        vv += loadBias4(colV);
+    }
+    qOut[idx] = packIO4(qv);
+    kOut[idx] = packIO4(kv);
+    vOut[idx] = packIO4(vv);
+}
+#else
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QKVBuf {
+    IO_T qkvIn[];
+};
+
+#ifdef USE_F16
+layout(std430, set = 0, binding = 1) readonly buffer BiasBuf {
+    uint16_t biasRaw[];
+};
+float loadBias(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(biasRaw[idx])).x;
+    }
+    uint lo = uint(biasRaw[2u * idx]);
+    uint hi = uint(biasRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+#else
+layout(std430, set = 0, binding = 1) readonly buffer BiasBuf {
+    float biasData[];
+};
+float loadBias(uint idx, uint dtype) {
+    return biasData[idx];
+}
+#endif
+
+layout(std430, set = 0, binding = 2) writeonly buffer QBuf {
+    IO_T qOut[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer KBuf {
+    IO_T kOut[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer VBuf {
+    IO_T vOut[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint batch;
+    uint seqLen;
+    uint heads;
+    uint headDim;
+    uint hasBias;
+    uint biasDType;
+    uint gridX;
+} pc;
+
+void main() {
+    uint total = pc.batch * pc.heads * pc.seqLen * pc.headDim;
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint idx = wg * 256u + gl_LocalInvocationID.x;
+    if (idx >= total) {
+        return;
+    }
+
+    uint d = idx % pc.headDim;
+    uint tmp = idx / pc.headDim;
+    uint s = tmp % pc.seqLen;
+    tmp /= pc.seqLen;
+    uint h = tmp % pc.heads;
+    uint b = tmp / pc.heads;
+
+    uint hd = pc.heads * pc.headDim;
+    uint inRowBase = (b * pc.seqLen + s) * (3u * hd);
+    uint colQ = h * pc.headDim + d;
+    uint colK = hd + colQ;
+    uint colV = 2u * hd + colQ;
+
+    float qv = LOAD_IO(qkvIn[inRowBase + colQ]);
+    float kv = LOAD_IO(qkvIn[inRowBase + colK]);
+    float vv = LOAD_IO(qkvIn[inRowBase + colV]);
+    if (pc.hasBias != 0u) {
+        qv += loadBias(colQ, pc.biasDType);
+        kv += loadBias(colK, pc.biasDType);
+        vv += loadBias(colV, pc.biasDType);
+    }
+    qOut[idx] = STORE_IO(qv);
+    kOut[idx] = STORE_IO(kv);
+    vOut[idx] = STORE_IO(vv);
+}
+#endif

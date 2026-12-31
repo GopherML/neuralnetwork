@@ -52,6 +52,12 @@ type commandBuffer interface {
 	encodeLayerNormChannelFirst(input, weight, bias, destination allocation, batch, channels, spatial uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
 	encodeAddRMSNorm(residualOut, normOut, residual, x, weight allocation, rows, width uint32, epsilon float32, ioDType, weightDType DType) (err error)
 	encodeAddLayerNorm(residualOut, normOut, residual, x, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, weightDType, biasDType DType) (err error)
+	encodeChannelScaleResidualAdd(residual, x, scale, destination allocation, rows, width uint32, ioDType, scaleDType DType) (err error)
+	encodeChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, scaleDType, weightDType, biasDType DType) (err error)
+	encodeSplitQKVTranspose4D(qkv, bias, qDst, kDst, vDst allocation, batch, seqLen, heads, headDim uint32, ioDType, biasDType DType) (err error)
+	encodeGridSample2DWeightedReduce(input, grid, weights, destination allocation, spec device.GridSample2DWeightedReduceSpec) (err error)
+	encodeInverseSigmoidAddSigmoid(ref, delta, destination allocation, count uint32, eps float32, ioDType DType) (err error)
+	encodeBatchedMatMulBiasAct(left, right, bias, destination allocation, spec device.BatchedMatMulSpec) (err error)
 	encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) (err error)
 	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error)
 	encodePool2D(input, destination allocation, spec device.Pool2DSpec) (err error)
@@ -412,6 +418,106 @@ func (m metalCommandBuffer) encodeMatMulBiasAct(left, right, bias, destination a
 		layerNormDTypeTag(rightDType),
 		layerNormDTypeTag(dstDType),
 		uint32(activation),
+	)
+}
+
+func (m metalCommandBuffer) encodeChannelScaleResidualAdd(residual, x, scale, destination allocation, rows, width uint32, ioDType, scaleDType DType) (err error) {
+	return m.EncodeTensorChannelScaleResidualAdd(
+		residual.(*device.Buffer),
+		x.(*device.Buffer),
+		scale.(*device.Buffer),
+		destination.(*device.Buffer),
+		rows,
+		width,
+		layerNormDTypeTag(scaleDType),
+		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, scaleDType, weightDType, biasDType DType) (err error) {
+	var (
+		resOutBuf *device.Buffer
+		biasBuf   *device.Buffer
+	)
+	if residualOut != nil {
+		resOutBuf = residualOut.(*device.Buffer)
+	}
+	if bias != nil {
+		biasBuf = bias.(*device.Buffer)
+	}
+	return m.EncodeTensorChannelScaleAddLayerNorm(
+		resOutBuf,
+		normOut.(*device.Buffer),
+		residual.(*device.Buffer),
+		x.(*device.Buffer),
+		scale.(*device.Buffer),
+		weight.(*device.Buffer),
+		biasBuf,
+		rows,
+		width,
+		epsilon,
+		layerNormDTypeTag(scaleDType),
+		layerNormDTypeTag(weightDType),
+		layerNormDTypeTag(biasDType),
+		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeSplitQKVTranspose4D(qkv, bias, qDst, kDst, vDst allocation, batch, seqLen, heads, headDim uint32, ioDType, biasDType DType) (err error) {
+	var biasBuf *device.Buffer
+	if bias != nil {
+		biasBuf = bias.(*device.Buffer)
+	}
+	return m.EncodeTensorSplitQKVTranspose4D(
+		qkv.(*device.Buffer),
+		biasBuf,
+		qDst.(*device.Buffer),
+		kDst.(*device.Buffer),
+		vDst.(*device.Buffer),
+		batch,
+		seqLen,
+		heads,
+		headDim,
+		layerNormDTypeTag(biasDType),
+		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeGridSample2DWeightedReduce(input, grid, weights, destination allocation, spec device.GridSample2DWeightedReduceSpec) (err error) {
+	return m.EncodeTensorGridSample2DWeightedReduce(
+		input.(*device.Buffer),
+		grid.(*device.Buffer),
+		weights.(*device.Buffer),
+		destination.(*device.Buffer),
+		spec,
+	)
+}
+
+func (m metalCommandBuffer) encodeInverseSigmoidAddSigmoid(ref, delta, destination allocation, count uint32, eps float32, ioDType DType) (err error) {
+	return m.EncodeTensorInverseSigmoidAddSigmoid(
+		ref.(*device.Buffer),
+		delta.(*device.Buffer),
+		destination.(*device.Buffer),
+		count,
+		eps,
+		ioDType == Float16,
+	)
+}
+
+func (m metalCommandBuffer) encodeBatchedMatMulBiasAct(left, right, bias, destination allocation, spec device.BatchedMatMulSpec) (err error) {
+	if !spec.HasBias && spec.Activation == 0 {
+		return m.encodeBatchedMatMul(left, right, destination, spec)
+	}
+	var biasBuf *device.Buffer
+	if bias != nil {
+		biasBuf = bias.(*device.Buffer)
+	}
+	return m.EncodeTensorBatchedMatMulBiasAct(
+		left.(*device.Buffer),
+		right.(*device.Buffer),
+		biasBuf,
+		destination.(*device.Buffer),
+		spec,
 	)
 }
 

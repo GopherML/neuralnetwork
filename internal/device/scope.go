@@ -1744,7 +1744,7 @@ func (s *Scope) EncodeTensorMatMulBiasAct(left, right, bias, result *Buffer, m, 
 		}
 		biasHandle = bias.handle
 	}
-	if result == left || result == right || m == 0 || n == 0 || k == 0 || actType > 3 {
+	if result == left || result == right || m == 0 || n == 0 || k == 0 || actType > 4 {
 		return errors.New("device: invalid MatMulBiasAct alias, dimensions or activation")
 	}
 	if err = s.runtime.backend.encodeMatMulBiasAct(
@@ -1758,6 +1758,216 @@ func (s *Scope) EncodeTensorMatMulBiasAct(left, right, bias, result *Buffer, m, 
 		actDType, rightDType, dstDType, actType,
 	); err != nil {
 		err = fmt.Errorf("device: encode MatMulBiasAct: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorChannelScaleResidualAdd appends dst = residual + x * scale[D].
+func (s *Scope) EncodeTensorChannelScaleResidualAdd(residual, x, scale, result *Buffer, rows, width, scaleDType uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+	if err = s.validateBuffer(residual, "ChannelScaleResidualAdd residual"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(x, "ChannelScaleResidualAdd x"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(scale, "ChannelScaleResidualAdd scale"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "ChannelScaleResidualAdd result"); err != nil {
+		return err
+	}
+	if rows == 0 || width == 0 || scaleDType > 2 {
+		return errors.New("device: invalid ChannelScaleResidualAdd dimensions or dtype")
+	}
+	if err = s.runtime.backend.encodeTensorChannelScaleResidualAdd(
+		s.handle, residual.handle, x.handle, scale.handle, result.handle,
+		rows, width, scaleDType, isFloat16,
+	); err != nil {
+		err = fmt.Errorf("device: encode ChannelScaleResidualAdd: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorChannelScaleAddLayerNorm appends fused LayerScale + residual Add + LayerNorm.
+func (s *Scope) EncodeTensorChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias *Buffer, rows, width uint32, epsilon float32, scaleDType, weightDType, biasDType uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+	var resOutHandle any
+	if residualOut != nil {
+		if err = s.validateBuffer(residualOut, "ChannelScaleAddLayerNorm residualOut"); err != nil {
+			return err
+		}
+		resOutHandle = residualOut.handle
+	}
+	if err = s.validateBuffer(normOut, "ChannelScaleAddLayerNorm normOut"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(residual, "ChannelScaleAddLayerNorm residual"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(x, "ChannelScaleAddLayerNorm x"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(scale, "ChannelScaleAddLayerNorm scale"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(weight, "ChannelScaleAddLayerNorm weight"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "ChannelScaleAddLayerNorm bias"); err != nil {
+			return err
+		}
+		biasHandle = bias.handle
+	}
+	if normOut == residual || normOut == x || normOut == residualOut ||
+		rows == 0 || width == 0 || !(epsilon > 0 && epsilon <= math.MaxFloat32) ||
+		scaleDType > 2 || weightDType > 2 || (bias != nil && biasDType > 2) {
+		return errors.New("device: invalid ChannelScaleAddLayerNorm alias, dimensions, epsilon or dtype")
+	}
+	if err = s.runtime.backend.encodeTensorChannelScaleAddLayerNorm(
+		s.handle, resOutHandle, normOut.handle, residual.handle, x.handle, scale.handle, weight.handle, biasHandle,
+		rows, width, epsilon, scaleDType, weightDType, biasDType, isFloat16,
+	); err != nil {
+		err = fmt.Errorf("device: encode ChannelScaleAddLayerNorm: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorSplitQKVTranspose4D appends fused QKV unpack + optional bias + 4D transpose.
+func (s *Scope) EncodeTensorSplitQKVTranspose4D(qkv, bias, qOut, kOut, vOut *Buffer, batch, seqLen, heads, headDim, biasDType uint32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+	if err = s.validateBuffer(qkv, "SplitQKVTranspose4D qkv"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "SplitQKVTranspose4D bias"); err != nil {
+			return err
+		}
+		biasHandle = bias.handle
+	}
+	if err = s.validateBuffer(qOut, "SplitQKVTranspose4D qOut"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(kOut, "SplitQKVTranspose4D kOut"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(vOut, "SplitQKVTranspose4D vOut"); err != nil {
+		return err
+	}
+	if batch == 0 || seqLen == 0 || heads == 0 || headDim == 0 || biasDType > 1 {
+		return errors.New("device: invalid SplitQKVTranspose4D dimensions or bias dtype")
+	}
+	if err = s.runtime.backend.encodeTensorSplitQKVTranspose4D(
+		s.handle, qkv.handle, biasHandle, qOut.handle, kOut.handle, vOut.handle,
+		batch, seqLen, heads, headDim, biasDType, isFloat16,
+	); err != nil {
+		err = fmt.Errorf("device: encode SplitQKVTranspose4D: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorGridSample2DWeightedReduce appends fused deformable cross-attention sampling & reduction.
+func (s *Scope) EncodeTensorGridSample2DWeightedReduce(input, grid, weights, result *Buffer, spec GridSample2DWeightedReduceSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+	if err = s.validateBuffer(input, "GridSample2DWeightedReduce input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(grid, "GridSample2DWeightedReduce grid"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(weights, "GridSample2DWeightedReduce weights"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "GridSample2DWeightedReduce result"); err != nil {
+		return err
+	}
+	if spec.Batch == 0 || spec.Channels == 0 || spec.InH == 0 || spec.InW == 0 || spec.Queries == 0 || spec.Points == 0 {
+		return errors.New("device: invalid GridSample2DWeightedReduce dimensions")
+	}
+	if err = s.runtime.backend.encodeTensorGridSample2DWeightedReduce(
+		s.handle, input.handle, grid.handle, weights.handle, result.handle, spec,
+	); err != nil {
+		err = fmt.Errorf("device: encode GridSample2DWeightedReduce: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorInverseSigmoidAddSigmoid appends fused DETR iterative box refinement.
+func (s *Scope) EncodeTensorInverseSigmoidAddSigmoid(refIn, deltaIn, result *Buffer, count uint32, eps float32, isFloat16 bool) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+	if err = s.validateBuffer(refIn, "InverseSigmoidAddSigmoid ref"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(deltaIn, "InverseSigmoidAddSigmoid delta"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "InverseSigmoidAddSigmoid result"); err != nil {
+		return err
+	}
+	if count == 0 || !(eps > 0 && eps < 0.5) || math.IsNaN(float64(eps)) || math.IsInf(float64(eps), 0) {
+		return errors.New("device: invalid InverseSigmoidAddSigmoid count or eps")
+	}
+	if err = s.runtime.backend.encodeTensorInverseSigmoidAddSigmoid(
+		s.handle, refIn.handle, deltaIn.handle, result.handle, count, eps, isFloat16,
+	); err != nil {
+		err = fmt.Errorf("device: encode InverseSigmoidAddSigmoid: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorBatchedMatMulBiasAct appends broadcast-batched MatMul + optional 1D bias + activation.
+func (s *Scope) EncodeTensorBatchedMatMulBiasAct(left, right, bias, result *Buffer, spec BatchedMatMulSpec) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+	if err = s.validateBuffer(left, "BatchedMatMulBiasAct left"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(right, "BatchedMatMulBiasAct right"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "BatchedMatMulBiasAct result"); err != nil {
+		return err
+	}
+	var biasHandle any
+	if bias != nil {
+		if err = s.validateBuffer(bias, "BatchedMatMulBiasAct bias"); err != nil {
+			return err
+		}
+		biasHandle = bias.handle
+	}
+	if result == left || result == right || (bias != nil && result == bias) || spec.M == 0 || spec.N == 0 || spec.K == 0 || spec.TotalBatches == 0 || spec.Activation > 4 {
+		return errors.New("device: invalid BatchedMatMulBiasAct alias, dimensions or activation")
+	}
+	if err = s.runtime.backend.encodeTensorBatchedMatMulBiasAct(
+		s.handle, left.handle, right.handle, biasHandle, result.handle, spec,
+	); err != nil {
+		err = fmt.Errorf("device: encode BatchedMatMulBiasAct: %w", err)
 		s.fail(err)
 	}
 	return err

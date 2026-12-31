@@ -36,9 +36,15 @@ layout(std430, set = 0, binding = 1) readonly buffer BBuf {
 layout(std430, set = 0, binding = 2) writeonly buffer CBuf {
     vec4 C4[];
 };
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    vec4 Bias4[];
+};
 #else
 layout(std430, set = 0, binding = 2) writeonly buffer CBuf {
     uvec4 C8[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    uvec4 Bias8[];
 };
 #endif
 
@@ -52,7 +58,55 @@ layout(std430, push_constant) uniform Push {
     uint outBatchStrides[4];
     uint leftBatchStrides[4];
     uint rightBatchStrides[4];
+    uint hasBias;
+    uint actType;
 } pc;
+
+float nn_erfc_pos(float a) {
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return poly * exp(-a * a);
+}
+
+float nn_gelu(float x) {
+    if (isnan(x)) return x;
+    if (x >= 10.0) return x;
+    if (x <= -10.0) return 0.0;
+    float u = x * 0.7071067811865475244;
+    if (x >= 0.0) return x * (1.0 - 0.5 * nn_erfc_pos(u));
+    return 0.5 * x * nn_erfc_pos(-u);
+}
+
+float nn_gelu_tanh(float x) {
+    if (isnan(x)) return x;
+    if (x >= 10.0) return x;
+    if (x <= -10.0) return 0.0;
+    float inner = 0.7978845608028653559 * (x + 0.044715 * x * x * x);
+    float z = 2.0 * inner;
+    float e = exp(-abs(z));
+    float sig = (z < 0.0 ? e : 1.0) / (1.0 + e);
+    return x * sig;
+}
+
+float nn_silu(float x) {
+    if (isnan(x)) return x;
+    float e = exp(-abs(x));
+    float sig = (x < 0.0 ? e : 1.0) / (1.0 + e);
+    return x * sig;
+}
+
+float nn_apply_act(float x, uint act) {
+    if (act == 1u) return nn_gelu(x);
+    if (act == 2u) return isnan(x) ? x : (x > 0.0 ? x : 0.0);
+    if (act == 3u) return nn_gelu_tanh(x);
+    if (act == 4u) return nn_silu(x);
+    return x;
+}
+
+vec4 nn_apply_act4(vec4 v, uint act) {
+    if (act == 0u) return v;
+    return vec4(nn_apply_act(v.x, act), nn_apply_act(v.y, act), nn_apply_act(v.z, act), nn_apply_act(v.w, act));
+}
 
 const uint BM = 64u;
 const uint BN = 64u;
@@ -113,12 +167,19 @@ void storeAccTile(
         uint gc4 = (tileColBase >> 2u) + c4;
         if (gr < pc.M && gc4 < n4) {
             uint off = cBase + r * COOP_N + (c4 << 2u);
-            C4[outBase4 + gr * n4 + gc4] = vec4(
+            vec4 v = vec4(
                 tileC[off + 0u],
                 tileC[off + 1u],
                 tileC[off + 2u],
                 tileC[off + 3u]
             );
+            if (pc.hasBias != 0u) {
+                v += Bias4[gc4];
+            }
+            if (pc.actType != 0u) {
+                v = nn_apply_act4(v, pc.actType);
+            }
+            C4[outBase4 + gr * n4 + gc4] = v;
         }
     }
 #else
@@ -132,11 +193,22 @@ void storeAccTile(
         uint gc8 = (tileColBase >> 3u) + c8;
         if (gr < pc.M && gc8 < n8) {
             uint off = cBase + r * COOP_N + (c8 << 3u);
+            vec4 lo = vec4(tileC[off + 0u], tileC[off + 1u], tileC[off + 2u], tileC[off + 3u]);
+            vec4 hi = vec4(tileC[off + 4u], tileC[off + 5u], tileC[off + 6u], tileC[off + 7u]);
+            if (pc.hasBias != 0u) {
+                uvec4 b8 = Bias8[gc8];
+                lo += vec4(unpackHalf2x16(b8.x), unpackHalf2x16(b8.y));
+                hi += vec4(unpackHalf2x16(b8.z), unpackHalf2x16(b8.w));
+            }
+            if (pc.actType != 0u) {
+                lo = nn_apply_act4(lo, pc.actType);
+                hi = nn_apply_act4(hi, pc.actType);
+            }
             C8[outBase8 + gr * n8 + gc8] = uvec4(
-                packHalf2x16(vec2(tileC[off + 0u], tileC[off + 1u])),
-                packHalf2x16(vec2(tileC[off + 2u], tileC[off + 3u])),
-                packHalf2x16(vec2(tileC[off + 4u], tileC[off + 5u])),
-                packHalf2x16(vec2(tileC[off + 6u], tileC[off + 7u]))
+                packHalf2x16(lo.xy),
+                packHalf2x16(lo.zw),
+                packHalf2x16(hi.xy),
+                packHalf2x16(hi.zw)
             );
         }
     }

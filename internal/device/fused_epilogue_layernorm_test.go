@@ -229,7 +229,7 @@ func Test_ScopeEncodeTensorMatMulBiasAct_ValidationAndExecution(t *testing.T) {
 		{"dst==bias", func(s *Scope) error { return s.EncodeTensorMatMulBiasAct(a, b, dst, dst, 4, 4, 4, false, 0, 0, 0, 1) }},
 		{"dst==left", func(s *Scope) error { return s.EncodeTensorMatMulBiasAct(a, b, bias, a, 4, 4, 4, false, 0, 0, 0, 1) }},
 		{"zero m", func(s *Scope) error { return s.EncodeTensorMatMulBiasAct(a, b, bias, dst, 0, 4, 4, false, 0, 0, 0, 1) }},
-		{"bad actType", func(s *Scope) error { return s.EncodeTensorMatMulBiasAct(a, b, bias, dst, 4, 4, 4, false, 0, 0, 0, 4) }},
+		{"bad actType", func(s *Scope) error { return s.EncodeTensorMatMulBiasAct(a, b, bias, dst, 4, 4, 4, false, 0, 0, 0, 5) }},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {

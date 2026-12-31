@@ -51,6 +51,10 @@ layout(std430, set = 0, binding = 2) writeonly buffer CBuf {
     C_T C[];
 };
 
+layout(std430, set = 0, binding = 3) readonly buffer BiasBuf {
+    C_T Bias[];
+};
+
 layout(std430, push_constant) uniform Push {
     uint M;
     uint N;
@@ -61,7 +65,58 @@ layout(std430, push_constant) uniform Push {
     uint outBatchStrides[4];
     uint leftBatchStrides[4];
     uint rightBatchStrides[4];
+    uint hasBias;
+    uint actType;
 } pc;
+
+float nn_load_bias(uint col) {
+#ifdef C_F16
+    return unpackHalf2x16(uint(Bias[col])).x;
+#else
+    return Bias[col];
+#endif
+}
+
+float nn_erfc_pos(float a) {
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return poly * exp(-a * a);
+}
+
+float nn_gelu(float x) {
+    if (isnan(x)) return x;
+    if (x >= 10.0) return x;
+    if (x <= -10.0) return 0.0;
+    float u = x * 0.7071067811865475244;
+    if (x >= 0.0) return x * (1.0 - 0.5 * nn_erfc_pos(u));
+    return 0.5 * x * nn_erfc_pos(-u);
+}
+
+float nn_gelu_tanh(float x) {
+    if (isnan(x)) return x;
+    if (x >= 10.0) return x;
+    if (x <= -10.0) return 0.0;
+    float inner = 0.7978845608028653559 * (x + 0.044715 * x * x * x);
+    float z = 2.0 * inner;
+    float e = exp(-abs(z));
+    float sig = (z < 0.0 ? e : 1.0) / (1.0 + e);
+    return x * sig;
+}
+
+float nn_silu(float x) {
+    if (isnan(x)) return x;
+    float e = exp(-abs(x));
+    float sig = (x < 0.0 ? e : 1.0) / (1.0 + e);
+    return x * sig;
+}
+
+float nn_apply_act(float x, uint act) {
+    if (act == 1u) return nn_gelu(x);
+    if (act == 2u) return isnan(x) ? x : (x > 0.0 ? x : 0.0);
+    if (act == 3u) return nn_gelu_tanh(x);
+    if (act == 4u) return nn_silu(x);
+    return x;
+}
 
 #ifdef TILE_32
 
@@ -171,6 +226,25 @@ void main() {
         barrier();
     }
 
+    if (pc.hasBias != 0u) {
+        if (c0In) {
+            float b0 = nn_load_bias(col0);
+            acc00 += b0;
+            acc10 += b0;
+        }
+        if (c1In) {
+            float b1 = nn_load_bias(col1);
+            acc01 += b1;
+            acc11 += b1;
+        }
+    }
+    if (pc.actType != 0u) {
+        acc00 = nn_apply_act(acc00, pc.actType);
+        acc01 = nn_apply_act(acc01, pc.actType);
+        acc10 = nn_apply_act(acc10, pc.actType);
+        acc11 = nn_apply_act(acc11, pc.actType);
+    }
+
 #ifdef C_F16
     if (r0In) {
         uint p0 = packHalf2x16(vec2(acc00, acc01));
@@ -233,9 +307,22 @@ shared float tileB[16][65];
 #ifdef C_F16
 #define STORE_BATCH_ROW(R_IN, ROW, V0, V1, V2, V3) { \
     if (R_IN) { \
+        float sv0 = (V0), sv1 = (V1), sv2 = (V2), sv3 = (V3); \
+        if (pc.hasBias != 0u) { \
+            if (c0In) sv0 += nn_load_bias(col0); \
+            if (c1In) sv1 += nn_load_bias(col1); \
+            if (c2In) sv2 += nn_load_bias(col2); \
+            if (c3In) sv3 += nn_load_bias(col3); \
+        } \
+        if (pc.actType != 0u) { \
+            sv0 = nn_apply_act(sv0, pc.actType); \
+            sv1 = nn_apply_act(sv1, pc.actType); \
+            sv2 = nn_apply_act(sv2, pc.actType); \
+            sv3 = nn_apply_act(sv3, pc.actType); \
+        } \
         uint cBase = outBase + (ROW) * pc.N; \
-        uint p01 = packHalf2x16(vec2((V0), (V1))); \
-        uint p23 = packHalf2x16(vec2((V2), (V3))); \
+        uint p01 = packHalf2x16(vec2(sv0, sv1)); \
+        uint p23 = packHalf2x16(vec2(sv2, sv3)); \
         if (c0In) C[cBase + col0] = uint16_t(p01 & 0xffffu); \
         if (c1In) C[cBase + col1] = uint16_t(p01 >> 16u); \
         if (c2In) C[cBase + col2] = uint16_t(p23 & 0xffffu); \
@@ -245,11 +332,24 @@ shared float tileB[16][65];
 #else
 #define STORE_BATCH_ROW(R_IN, ROW, V0, V1, V2, V3) { \
     if (R_IN) { \
+        float sv0 = (V0), sv1 = (V1), sv2 = (V2), sv3 = (V3); \
+        if (pc.hasBias != 0u) { \
+            if (c0In) sv0 += nn_load_bias(col0); \
+            if (c1In) sv1 += nn_load_bias(col1); \
+            if (c2In) sv2 += nn_load_bias(col2); \
+            if (c3In) sv3 += nn_load_bias(col3); \
+        } \
+        if (pc.actType != 0u) { \
+            sv0 = nn_apply_act(sv0, pc.actType); \
+            sv1 = nn_apply_act(sv1, pc.actType); \
+            sv2 = nn_apply_act(sv2, pc.actType); \
+            sv3 = nn_apply_act(sv3, pc.actType); \
+        } \
         uint cBase = outBase + (ROW) * pc.N; \
-        if (c0In) C[cBase + col0] = (V0); \
-        if (c1In) C[cBase + col1] = (V1); \
-        if (c2In) C[cBase + col2] = (V2); \
-        if (c3In) C[cBase + col3] = (V3); \
+        if (c0In) C[cBase + col0] = sv0; \
+        if (c1In) C[cBase + col1] = sv1; \
+        if (c2In) C[cBase + col2] = sv2; \
+        if (c3In) C[cBase + col3] = sv3; \
     } \
 }
 #endif

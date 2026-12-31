@@ -101,6 +101,12 @@ func TestVulkanStubReturnsUnavailable(t *testing.T) {
 		sc.EncodeReduceMinMax(&buf, &buf, 1, 1, 1, false, false),
 		sc.EncodeArgMax(&buf, &buf, 1, 1, false),
 		sc.EncodeSwiGLUSplit(&buf, &buf, 1, 1, false),
+		sc.EncodeBatchedMatMulBiasAct(&buf, &buf, &buf, &buf, device.BatchedMatMulSpec{}),
+		sc.EncodeChannelScaleResidualAdd(&buf, &buf, &buf, &buf, 1, 1, false, 0),
+		sc.EncodeChannelScaleAddLayerNorm(&buf, &buf, &buf, &buf, &buf, &buf, &buf, 1, 1, 1e-5, false, 0, 0, 0),
+		sc.EncodeSplitQKVTranspose4D(&buf, &buf, &buf, &buf, &buf, 1, 1, 1, 1, false, 0),
+		sc.EncodeGridSample2DWeightedReduce(&buf, &buf, &buf, &buf, device.GridSample2DWeightedReduceSpec{}),
+		sc.EncodeInverseSigmoidAddSigmoid(&buf, &buf, &buf, 1, 1e-4, false),
 		sc.Commit(),
 		sc.Wait(),
 	} {

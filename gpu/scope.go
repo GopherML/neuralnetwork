@@ -2915,6 +2915,124 @@ func (s *Scope) BatchedMatMulRightTranspose(left, right, destination *Tensor) (e
 	return s.batchedMatMul("batched matmul right transpose", left, right, destination, true)
 }
 
+// BatchedMatMulBiasAct records
+// destination[...,M,N] = act(left[...,M,K] × right[...,K,N] + bias[N])
+// in a single fused dispatch. bias is optional (nil or rank-1 [N] matching destination DType).
+func (s *Scope) BatchedMatMulBiasAct(left, right, bias, destination *Tensor, activation MatMulActivation) (err error) {
+	return s.batchedMatMulBiasAct("BatchedMatMulBiasAct", left, right, bias, destination, false, activation)
+}
+
+// BatchedMatMulRightTransposeBiasAct records
+// destination[...,M,N] = act(left[...,M,K] × right[...,N,K]ᵀ + bias[N])
+// in a single fused dispatch. bias is optional (nil or rank-1 [N] matching destination DType).
+func (s *Scope) BatchedMatMulRightTransposeBiasAct(left, right, bias, destination *Tensor, activation MatMulActivation) (err error) {
+	return s.batchedMatMulBiasAct("BatchedMatMulRightTransposeBiasAct", left, right, bias, destination, true, activation)
+}
+
+func (s *Scope) batchedMatMulBiasAct(name string, left, right, bias, destination *Tensor, rightTransposed bool, activation MatMulActivation) (err error) {
+	if !activation.valid() {
+		var state *scopeState
+		if state, err = s.beginEncoding(); err != nil {
+			return err
+		}
+		defer state.mutex.Unlock()
+		return state.reject(name, fmt.Errorf("%w: invalid matmul activation %d", ErrInvalid, activation))
+	}
+	if bias == nil && activation == MatMulActivationNone {
+		return s.batchedMatMul(name, left, right, destination, rightTransposed)
+	}
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	for _, operand := range [3]*Tensor{left, right, destination} {
+		if operand == nil || operand.state == nil {
+			return state.reject(name, fmt.Errorf("%w: missing operand", ErrInvalid))
+		}
+		var rank = len(operand.state.shape)
+		if rank < 2 || rank > maxTensorRank {
+			return state.reject(name, fmt.Errorf("%w: operands must have rank 2..%d, got %d", ErrInvalid, maxTensorRank, rank))
+		}
+		if operand.state.storage.count > math.MaxUint32 {
+			return state.reject(name, fmt.Errorf("%w: tensor element count exceeds uint32", ErrInvalid))
+		}
+	}
+	var (
+		leftStorage  = left.state.storage
+		rightStorage = right.state.storage
+		dstStorage   = destination.state.storage
+	)
+	if leftStorage.dtype != Float32 && leftStorage.dtype != Float16 {
+		return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 left operand, got %s", ErrInvalid, name, leftStorage.dtype))
+	}
+	if leftStorage.dtype == Float16 {
+		if rightStorage.dtype != Float16 || (dstStorage.dtype != Float16 && dstStorage.dtype != Float32) {
+			return state.reject(name, fmt.Errorf("%w: float16 %s requires float16 right and float16 or float32 destination, got right=%s dst=%s", ErrInvalid, name, rightStorage.dtype, dstStorage.dtype))
+		}
+	} else {
+		if rightStorage.dtype != Float32 && rightStorage.dtype != Float16 && rightStorage.dtype != BFloat16 {
+			return state.reject(name, fmt.Errorf("%w: %s right operand has unsupported dtype %s", ErrInvalid, name, rightStorage.dtype))
+		}
+		if dstStorage.dtype != Float32 {
+			return state.reject(name, fmt.Errorf("%w: %s requires float32 destination, got %s", ErrInvalid, name, dstStorage.dtype))
+		}
+	}
+	var (
+		leftShape  = left.state.shape
+		rightShape = right.state.shape
+		dstShape   = destination.state.shape
+		leftRank   = len(leftShape)
+		rightRank  = len(rightShape)
+		m          = leftShape[leftRank-2]
+		k          = leftShape[leftRank-1]
+		rightK     = rightShape[rightRank-2]
+		n          = rightShape[rightRank-1]
+	)
+	if rightTransposed {
+		rightK, n = n, rightK
+	}
+	if k != rightK {
+		return state.reject(name, fmt.Errorf("%w: incompatible inner dimensions %d and %d", ErrInvalid, k, rightK))
+	}
+	var (
+		expectedBatch [maxBatchDims]int64
+		batchRank     int
+		spec          device.BatchedMatMulSpec
+	)
+	if expectedBatch, batchRank, spec, err = buildBatchedMatMulSpec(leftShape[:leftRank-2], rightShape[:rightRank-2], m, n, k, rightTransposed, rightStorage.dtype); err != nil {
+		return state.reject(name, err)
+	}
+	spec.Float16 = leftStorage.dtype == Float16
+	spec.OutFloat32 = leftStorage.dtype == Float16 && dstStorage.dtype == Float32
+	spec.Activation = uint32(activation)
+	if len(dstShape) != batchRank+2 || !slices.Equal(dstShape[:batchRank], expectedBatch[:batchRank]) ||
+		dstShape[batchRank] != m || dstShape[batchRank+1] != n {
+		return state.reject(name, fmt.Errorf("%w: incompatible destination shape %v for left %v and right %v", ErrInvalid, dstShape, leftShape, rightShape))
+	}
+	var biasBuf allocation
+	if bias != nil {
+		if bias.state == nil || !hasShape(bias, n) || bias.state.storage.dtype != dstStorage.dtype {
+			return state.reject(name, fmt.Errorf("%w: bias must have shape [%d] and dtype %s", ErrInvalid, n, dstStorage.dtype))
+		}
+		spec.HasBias = true
+		biasBuf = bias.state.storage.buffer
+		if err = state.acquire(destination, left, right, bias); err != nil {
+			return state.reject(name, err)
+		}
+	} else {
+		if err = state.acquire(destination, left, right); err != nil {
+			return state.reject(name, err)
+		}
+	}
+	if err = state.commands.encodeBatchedMatMulBiasAct(leftStorage.buffer, rightStorage.buffer, biasBuf, dstStorage.buffer, spec); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode %s: %w", name, err)
+	}
+	return nil
+}
+
 func (s *Scope) batchedMatMul(name string, left, right, destination *Tensor, rightTransposed bool) (err error) {
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
@@ -3004,19 +3122,41 @@ func (s *Scope) batchedMatMul(name string, left, right, destination *Tensor, rig
 // mask is optional (nil for unmasked attention); when non-nil, it must have
 // the same DType and rank 1..4 shape broadcastable to [B, H, Sq, Sk].
 func (s *Scope) ScaledDotProductAttention(queries, keys, values, mask, destination *Tensor, scale float32) (err error) {
+	return s.scaledDotProductAttention(queries, keys, values, mask, destination, scale, false)
+}
+
+// ScaledDotProductAttentionTransposeOut records fused online-softmax scaled
+// dot-product attention writing directly in head-interleaved [B, Sq, H, Dv]
+// (or flattened [B, Sq, H*Dv], or [Sq, H*Dv] when B==1) layout from the
+// attention epilogue, eliminating a trailing Transpose([0, 2, 1, 3]) dispatch.
+func (s *Scope) ScaledDotProductAttentionTransposeOut(queries, keys, values, mask, destination *Tensor, scale float32) (err error) {
+	return s.scaledDotProductAttention(queries, keys, values, mask, destination, scale, true)
+}
+
+func (s *Scope) scaledDotProductAttention(queries, keys, values, mask, destination *Tensor, scale float32, transposeOut bool) (err error) {
+	opName := "ScaledDotProductAttention"
+	if transposeOut {
+		opName = "ScaledDotProductAttentionTransposeOut"
+	}
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
 		return err
 	}
 	defer state.mutex.Unlock()
 
-	for _, operand := range [4]*Tensor{queries, keys, values, destination} {
+	for _, operand := range [3]*Tensor{queries, keys, values} {
 		if operand == nil || operand.state == nil || len(operand.state.shape) != 4 {
-			return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: queries, keys, values, and destination must be rank-4 tensors", ErrInvalid))
+			return state.reject(opName, fmt.Errorf("%w: queries, keys, and values must be rank-4 tensors", ErrInvalid))
 		}
 		if operand.state.storage.count > math.MaxUint32 {
-			return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: tensor element count exceeds uint32", ErrInvalid))
+			return state.reject(opName, fmt.Errorf("%w: tensor element count exceeds uint32", ErrInvalid))
 		}
+	}
+	if destination == nil || destination.state == nil {
+		return state.reject(opName, fmt.Errorf("%w: destination must be non-nil", ErrInvalid))
+	}
+	if destination.state.storage.count > math.MaxUint32 {
+		return state.reject(opName, fmt.Errorf("%w: tensor element count exceeds uint32", ErrInvalid))
 	}
 	var (
 		qStorage   = queries.state.storage
@@ -3027,7 +3167,7 @@ func (s *Scope) ScaledDotProductAttention(queries, keys, values, mask, destinati
 	)
 	if (ioDType != Float32 && ioDType != Float16) ||
 		kStorage.dtype != ioDType || vStorage.dtype != ioDType || dstStorage.dtype != ioDType {
-		return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: requires matching float32 or float16 tensors", ErrInvalid))
+		return state.reject(opName, fmt.Errorf("%w: requires matching float32 or float16 tensors", ErrInvalid))
 	}
 	var (
 		qShape   = queries.state.shape
@@ -3041,36 +3181,50 @@ func (s *Scope) ScaledDotProductAttention(queries, keys, values, mask, destinati
 		seqK     = kShape[2]
 		valDim   = vShape[3]
 	)
+	dstShapeOK := false
+	if transposeOut {
+		if len(dstShape) == 4 {
+			dstShapeOK = dstShape[0] == batch && dstShape[1] == seqQ && dstShape[2] == heads && dstShape[3] == valDim
+		} else if len(dstShape) == 3 {
+			dstShapeOK = dstShape[0] == batch && dstShape[1] == seqQ && dstShape[2] == heads*valDim
+		} else if len(dstShape) == 2 && batch == 1 {
+			dstShapeOK = dstShape[0] == seqQ && dstShape[1] == heads*valDim
+		}
+	} else {
+		dstShapeOK = len(dstShape) == 4 &&
+			dstShape[0] == batch && dstShape[1] == heads && dstShape[2] == seqQ && dstShape[3] == valDim
+	}
 	if kShape[0] != batch || kShape[1] != heads || kShape[3] != headDim ||
 		vShape[0] != batch || vShape[1] != heads || vShape[2] != seqK ||
-		dstShape[0] != batch || dstShape[1] != heads || dstShape[2] != seqQ || dstShape[3] != valDim {
-		return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: incompatible Q/K/V/destination shapes", ErrInvalid))
+		!dstShapeOK {
+		return state.reject(opName, fmt.Errorf("%w: incompatible Q/K/V/destination shapes", ErrInvalid))
 	}
 	if headDim <= 0 || headDim > 256 || valDim <= 0 || valDim > 256 ||
 		batch <= 0 || heads <= 0 || seqQ <= 0 || seqK <= 0 ||
 		math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
-		return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: invalid dimensions or scale", ErrInvalid))
+		return state.reject(opName, fmt.Errorf("%w: invalid dimensions or scale", ErrInvalid))
 	}
 
 	var spec = device.SDPASpec{
-		Batch:    uint32(batch),
-		Heads:    uint32(heads),
-		SeqQ:     uint32(seqQ),
-		SeqK:     uint32(seqK),
-		HeadDim:  uint32(headDim),
-		ValueDim: uint32(valDim),
-		Scale:    scale,
-		Float16:  ioDType == Float16,
+		Batch:        uint32(batch),
+		Heads:        uint32(heads),
+		SeqQ:         uint32(seqQ),
+		SeqK:         uint32(seqK),
+		HeadDim:      uint32(headDim),
+		ValueDim:     uint32(valDim),
+		Scale:        scale,
+		Float16:      ioDType == Float16,
+		TransposeOut: transposeOut,
 	}
 
 	var maskBuffer allocation
 	if mask != nil {
 		if mask.state == nil || mask.state.storage.dtype != ioDType {
-			return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: mask must match %s dtype", ErrInvalid, ioDType))
+			return state.reject(opName, fmt.Errorf("%w: mask must match %s dtype", ErrInvalid, ioDType))
 		}
 		mShape := mask.state.shape
 		if len(mShape) == 0 || len(mShape) > 4 {
-			return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: mask rank must be 1..4, got %d", ErrInvalid, len(mShape)))
+			return state.reject(opName, fmt.Errorf("%w: mask rank must be 1..4, got %d", ErrInvalid, len(mShape)))
 		}
 		targetDims := [4]int64{batch, heads, seqQ, seqK}
 		padded := [4]int64{1, 1, 1, 1}
@@ -3082,7 +3236,7 @@ func (s *Scope) ScaledDotProductAttention(queries, keys, values, mask, destinati
 		stride := uint32(1)
 		for d := 3; d >= 0; d-- {
 			if padded[d] != 1 && padded[d] != targetDims[d] {
-				return state.reject("ScaledDotProductAttention", fmt.Errorf("%w: mask shape %v not broadcastable to %v", ErrInvalid, mShape, targetDims))
+				return state.reject(opName, fmt.Errorf("%w: mask shape %v not broadcastable to %v", ErrInvalid, mShape, targetDims))
 			}
 			if padded[d] == 1 {
 				strides[d] = 0
@@ -3094,12 +3248,12 @@ func (s *Scope) ScaledDotProductAttention(queries, keys, values, mask, destinati
 		spec.HasMask = true
 		spec.MaskStrides = strides
 		if err = state.acquire(destination, queries, keys, values, mask); err != nil {
-			return state.reject("ScaledDotProductAttention", err)
+			return state.reject(opName, err)
 		}
 		maskBuffer = mask.state.storage.buffer
 	} else {
 		if err = state.acquire(destination, queries, keys, values); err != nil {
-			return state.reject("ScaledDotProductAttention", err)
+			return state.reject(opName, err)
 		}
 	}
 
@@ -3112,7 +3266,7 @@ func (s *Scope) ScaledDotProductAttention(queries, keys, values, mask, destinati
 		spec,
 	); err != nil {
 		state.status = scopePoisoned
-		return fmt.Errorf("gpu: encode ScaledDotProductAttention: %w", err)
+		return fmt.Errorf("gpu: encode %s: %w", opName, err)
 	}
 	return nil
 }
@@ -3419,6 +3573,347 @@ func (s *Scope) AddLayerNorm(residualOut, normOut, residual, x, weight, bias *Te
 	); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode AddLayerNorm: %w", err)
+	}
+	return nil
+}
+
+// ChannelScaleResidualAdd records destination = residual + x * scale[D] in one
+// dispatch for DINOv2 LayerScale blocks. destination may alias residual or x.
+func (s *Scope) ChannelScaleResidualAdd(residual, x, scale, destination *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if residual == nil || residual.state == nil || x == nil || x.state == nil ||
+		scale == nil || scale.state == nil || destination == nil || destination.state == nil {
+		return state.reject("ChannelScaleResidualAdd", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	shape := residual.state.shape
+	if len(shape) == 0 || residual.state.storage.count > math.MaxUint32 ||
+		!hasShape(x, shape...) || !hasShape(destination, shape...) {
+		return state.reject("ChannelScaleResidualAdd", fmt.Errorf("%w: invalid operand shape or index range", ErrInvalid))
+	}
+	width := shape[len(shape)-1]
+	if !hasShape(scale, width) {
+		return state.reject("ChannelScaleResidualAdd", fmt.Errorf("%w: scale must have shape [%d]", ErrInvalid, width))
+	}
+	ioDType := residual.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) || x.state.storage.dtype != ioDType || destination.state.storage.dtype != ioDType {
+		return state.reject("ChannelScaleResidualAdd", fmt.Errorf("%w: requires matching float32 or float16 activations", ErrInvalid))
+	}
+	scaleDType := scale.state.storage.dtype
+	if scaleDType != Float32 && scaleDType != Float16 && scaleDType != BFloat16 {
+		return state.reject("ChannelScaleResidualAdd", fmt.Errorf("%w: unsupported scale dtype %s", ErrInvalid, scaleDType))
+	}
+	if err = state.acquireInPlaceSources(destination, []*Tensor{residual, x}, scale); err != nil {
+		return state.reject("ChannelScaleResidualAdd", err)
+	}
+	rows := uint32(residual.state.storage.count / uint64(width))
+	if err = state.commands.encodeChannelScaleResidualAdd(
+		residual.state.storage.buffer,
+		x.state.storage.buffer,
+		scale.state.storage.buffer,
+		destination.state.storage.buffer,
+		rows, uint32(width), ioDType, scaleDType,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode ChannelScaleResidualAdd: %w", err)
+	}
+	return nil
+}
+
+// ChannelScaleAddLayerNorm records fused DINOv2 LayerScale residual addition
+// and last-axis LayerNormalization in a single dispatch:
+//
+//	res     = residual + x * scale[D]
+//	normOut = LayerNorm(res, weight, bias, epsilon)
+//
+// residualOut may be nil (skips storing res) or alias residual. bias may be nil.
+func (s *Scope) ChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias *Tensor, epsilon float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if normOut == nil || normOut.state == nil || residual == nil || residual.state == nil ||
+		x == nil || x.state == nil || scale == nil || scale.state == nil ||
+		weight == nil || weight.state == nil {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	if residualOut != nil && residualOut.state == nil {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: invalid residualOut operand", ErrInvalid))
+	}
+	shape := residual.state.shape
+	if len(shape) == 0 || residual.state.storage.count > math.MaxUint32 ||
+		!hasShape(x, shape...) || !hasShape(normOut, shape...) ||
+		(residualOut != nil && !hasShape(residualOut, shape...)) {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: invalid operand shape or index range", ErrInvalid))
+	}
+	width := shape[len(shape)-1]
+	if !hasShape(scale, width) || !hasShape(weight, width) || !(epsilon > 0 && epsilon <= math.MaxFloat32) {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: expected matching last-axis scale/weight and finite positive epsilon", ErrInvalid))
+	}
+	if bias != nil && !hasShape(bias, width) {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: expected matching last-axis bias", ErrInvalid))
+	}
+	ioDType := residual.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) ||
+		x.state.storage.dtype != ioDType ||
+		normOut.state.storage.dtype != ioDType ||
+		(residualOut != nil && residualOut.state.storage.dtype != ioDType) {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: requires matching float32 or float16 activations", ErrInvalid))
+	}
+	scaleDType := scale.state.storage.dtype
+	if scaleDType != Float32 && scaleDType != Float16 && scaleDType != BFloat16 {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: unsupported scale dtype %s", ErrInvalid, scaleDType))
+	}
+	weightDType := weight.state.storage.dtype
+	if weightDType != Float32 && weightDType != Float16 && weightDType != BFloat16 {
+		return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: unsupported weight dtype %s", ErrInvalid, weightDType))
+	}
+	var (
+		biasDType  DType
+		biasBuffer allocation
+	)
+	if bias != nil {
+		biasDType = bias.state.storage.dtype
+		if biasDType != Float32 && biasDType != Float16 && biasDType != BFloat16 {
+			return state.reject("ChannelScaleAddLayerNorm", fmt.Errorf("%w: unsupported bias dtype %s", ErrInvalid, biasDType))
+		}
+		biasBuffer = bias.state.storage.buffer
+	}
+	if err = state.acquireChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias); err != nil {
+		return state.reject("ChannelScaleAddLayerNorm", err)
+	}
+	var resOutBuffer allocation
+	if residualOut != nil {
+		resOutBuffer = residualOut.state.storage.buffer
+	}
+	rows := uint32(residual.state.storage.count / uint64(width))
+	if err = state.commands.encodeChannelScaleAddLayerNorm(
+		resOutBuffer,
+		normOut.state.storage.buffer,
+		residual.state.storage.buffer,
+		x.state.storage.buffer,
+		scale.state.storage.buffer,
+		weight.state.storage.buffer,
+		biasBuffer,
+		rows, uint32(width), epsilon,
+		ioDType, scaleDType, weightDType, biasDType,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode ChannelScaleAddLayerNorm: %w", err)
+	}
+	return nil
+}
+
+// SplitQKVTranspose4D unpacks packed QKV [B, S, 3*H*D] (or [S, 3*H*D] with B=1)
+// with optional 1D bias [3*H*D] into Q, K, V [B, H, S, D] in one dispatch.
+func (s *Scope) SplitQKVTranspose4D(qkv, bias, qDst, kDst, vDst *Tensor, numHeads int) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if qkv == nil || qkv.state == nil || qDst == nil || qDst.state == nil ||
+		kDst == nil || kDst.state == nil || vDst == nil || vDst.state == nil {
+		return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	if numHeads <= 0 {
+		return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: numHeads must be positive", ErrInvalid))
+	}
+	var (
+		qkvShape = qkv.state.shape
+		batch    int64
+		seqLen   int64
+		lastDim  int64
+	)
+	switch len(qkvShape) {
+	case 2:
+		batch, seqLen, lastDim = 1, qkvShape[0], qkvShape[1]
+	case 3:
+		batch, seqLen, lastDim = qkvShape[0], qkvShape[1], qkvShape[2]
+	default:
+		return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: qkv must be rank 2 or 3, got %d", ErrInvalid, len(qkvShape)))
+	}
+	heads := int64(numHeads)
+	if lastDim%(3*heads) != 0 || lastDim == 0 {
+		return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: qkv last dim %d not divisible by 3*numHeads (%d)", ErrInvalid, lastDim, 3*heads))
+	}
+	headDim := lastDim / (3 * heads)
+	if !hasShape(qDst, batch, heads, seqLen, headDim) ||
+		!hasShape(kDst, batch, heads, seqLen, headDim) ||
+		!hasShape(vDst, batch, heads, seqLen, headDim) {
+		return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: Q/K/V destinations must have shape [%d %d %d %d]", ErrInvalid, batch, heads, seqLen, headDim))
+	}
+	if qkv.state.storage.count > math.MaxUint32 {
+		return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: element count exceeds uint32", ErrInvalid))
+	}
+	ioDType := qkv.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) ||
+		qDst.state.storage.dtype != ioDType || kDst.state.storage.dtype != ioDType || vDst.state.storage.dtype != ioDType {
+		return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: requires matching float32 or float16 tensors", ErrInvalid))
+	}
+	var (
+		biasDType  DType
+		biasBuffer allocation
+	)
+	if bias != nil {
+		if bias.state == nil || !hasShape(bias, lastDim) {
+			return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: bias must have shape [%d]", ErrInvalid, lastDim))
+		}
+		biasDType = bias.state.storage.dtype
+		if (ioDType == Float32 && biasDType != Float32) || (ioDType == Float16 && biasDType != Float16 && biasDType != Float32) {
+			return state.reject("SplitQKVTranspose4D", fmt.Errorf("%w: unsupported bias dtype %s for %s qkv", ErrInvalid, biasDType, ioDType))
+		}
+		biasBuffer = bias.state.storage.buffer
+		if err = state.acquireDestinations([]*Tensor{qDst, kDst, vDst}, qkv, bias); err != nil {
+			return state.reject("SplitQKVTranspose4D", err)
+		}
+	} else {
+		if err = state.acquireDestinations([]*Tensor{qDst, kDst, vDst}, qkv); err != nil {
+			return state.reject("SplitQKVTranspose4D", err)
+		}
+	}
+	if err = state.commands.encodeSplitQKVTranspose4D(
+		qkv.state.storage.buffer, biasBuffer,
+		qDst.state.storage.buffer, kDst.state.storage.buffer, vDst.state.storage.buffer,
+		uint32(batch), uint32(seqLen), uint32(heads), uint32(headDim), ioDType, biasDType,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode SplitQKVTranspose4D: %w", err)
+	}
+	return nil
+}
+
+// GridSample2DWeightedReduce records fused deformable cross-attention:
+// bilinear/nearest GridSample2D(input[N,C,H,W], grid[N,Q,P,2]*gridScale+gridBias)
+// multiplied by weights[N,1,Q,P] (or [N,Q,P]) and summed over P sampling points
+// into destination [N,C,Q] (when !transposeOut) or [Q,N*C] / [1,Q,N*C] (when transposeOut).
+func (s *Scope) GridSample2DWeightedReduce(
+	input, grid, weights, destination *Tensor,
+	mode GridSampleMode,
+	paddingMode GridSamplePaddingMode,
+	alignCorners bool,
+	gridScale, gridBias float32,
+	transposeOut bool,
+) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || grid == nil || grid.state == nil ||
+		weights == nil || weights.state == nil || destination == nil || destination.state == nil {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	if mode > GridSampleNearest || paddingMode > GridSamplePadReflection ||
+		math.IsNaN(float64(gridScale)) || math.IsInf(float64(gridScale), 0) ||
+		math.IsNaN(float64(gridBias)) || math.IsInf(float64(gridBias), 0) {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: invalid mode, paddingMode, or grid affine", ErrInvalid))
+	}
+	inShape := input.state.shape
+	gShape := grid.state.shape
+	wShape := weights.state.shape
+	dstShape := destination.state.shape
+	if len(inShape) != 4 || len(gShape) != 4 || gShape[3] != 2 {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: expected input [N,C,H,W] and grid [N,Q,P,2]", ErrInvalid))
+	}
+	n, c, inH, inW := inShape[0], inShape[1], inShape[2], inShape[3]
+	q, p := gShape[1], gShape[2]
+	if gShape[0] != n {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: grid batch %d != input batch %d", ErrInvalid, gShape[0], n))
+	}
+	wOK := (len(wShape) == 4 && wShape[0] == n && wShape[1] == 1 && wShape[2] == q && wShape[3] == p) ||
+		(len(wShape) == 3 && wShape[0] == n && wShape[1] == q && wShape[2] == p)
+	if !wOK {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: weights shape %v incompatible with [%d,(1,)%d,%d]", ErrInvalid, wShape, n, q, p))
+	}
+	dstOK := false
+	if transposeOut {
+		dstOK = (len(dstShape) == 2 && dstShape[0] == q && dstShape[1] == n*c) ||
+			(len(dstShape) == 3 && dstShape[0] == 1 && dstShape[1] == q && dstShape[2] == n*c) ||
+			(len(dstShape) == 3 && dstShape[0] == q && dstShape[1] == n && dstShape[2] == c)
+	} else {
+		dstOK = len(dstShape) == 3 && dstShape[0] == n && dstShape[1] == c && dstShape[2] == q
+	}
+	if !dstOK {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: incompatible destination shape %v", ErrInvalid, dstShape))
+	}
+	ioDType := input.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) ||
+		grid.state.storage.dtype != ioDType || weights.state.storage.dtype != ioDType || destination.state.storage.dtype != ioDType {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: requires matching float32 or float16 tensors", ErrInvalid))
+	}
+	if input.state.storage.count > math.MaxUint32 || grid.state.storage.count > math.MaxUint32 ||
+		weights.state.storage.count > math.MaxUint32 || destination.state.storage.count > math.MaxUint32 {
+		return state.reject("GridSample2DWeightedReduce", fmt.Errorf("%w: tensor element count exceeds uint32", ErrInvalid))
+	}
+	if err = state.acquire(destination, input, grid, weights); err != nil {
+		return state.reject("GridSample2DWeightedReduce", err)
+	}
+	spec := device.GridSample2DWeightedReduceSpec{
+		Batch:        uint32(n),
+		Channels:     uint32(c),
+		InH:          uint32(inH),
+		InW:          uint32(inW),
+		Queries:      uint32(q),
+		Points:       uint32(p),
+		Mode:         uint32(mode),
+		PaddingMode:  uint32(paddingMode),
+		AlignCorners: alignCorners,
+		GridScale:    gridScale,
+		GridBias:     gridBias,
+		TransposeOut: transposeOut,
+		Float16:      ioDType == Float16,
+	}
+	if err = state.commands.encodeGridSample2DWeightedReduce(
+		input.state.storage.buffer, grid.state.storage.buffer, weights.state.storage.buffer, destination.state.storage.buffer, spec,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode GridSample2DWeightedReduce: %w", err)
+	}
+	return nil
+}
+
+// InverseSigmoidAddSigmoid records fused DETR iterative box refinement:
+// destination[i] = sigmoid(log(clamp(ref[i], eps, 1-eps) / (1 - clamp(ref[i], eps, 1-eps))) + delta[i]).
+// destination may alias ref or delta.
+func (s *Scope) InverseSigmoidAddSigmoid(ref, delta, destination *Tensor, eps float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if ref == nil || ref.state == nil || delta == nil || delta.state == nil || destination == nil || destination.state == nil {
+		return state.reject("InverseSigmoidAddSigmoid", fmt.Errorf("%w: missing operand", ErrInvalid))
+	}
+	if !(eps > 0 && eps < 0.5) || math.IsNaN(float64(eps)) || math.IsInf(float64(eps), 0) {
+		return state.reject("InverseSigmoidAddSigmoid", fmt.Errorf("%w: eps must be in (0, 0.5), got %g", ErrInvalid, eps))
+	}
+	shape := ref.state.shape
+	if ref.state.storage.count > math.MaxUint32 || !hasShape(delta, shape...) || !hasShape(destination, shape...) {
+		return state.reject("InverseSigmoidAddSigmoid", fmt.Errorf("%w: invalid operand shape or index range", ErrInvalid))
+	}
+	ioDType := ref.state.storage.dtype
+	if (ioDType != Float32 && ioDType != Float16) || delta.state.storage.dtype != ioDType || destination.state.storage.dtype != ioDType {
+		return state.reject("InverseSigmoidAddSigmoid", fmt.Errorf("%w: requires matching float32 or float16 tensors", ErrInvalid))
+	}
+	if err = state.acquireInPlaceSources(destination, []*Tensor{ref, delta}); err != nil {
+		return state.reject("InverseSigmoidAddSigmoid", err)
+	}
+	if err = state.commands.encodeInverseSigmoidAddSigmoid(
+		ref.state.storage.buffer, delta.state.storage.buffer, destination.state.storage.buffer,
+		uint32(ref.state.storage.count), eps, ioDType,
+	); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode InverseSigmoidAddSigmoid: %w", err)
 	}
 	return nil
 }
@@ -3920,7 +4415,7 @@ func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DC
 	spec.Groups = uint32(config.Groups)
 	spec.WeightDType = layerNormDTypeTag(weightDType)
 	spec.BiasDType = layerNormDTypeTag(biasDType)
-	if config.Activation > Conv2DActivationSiLU {
+	if config.Activation > Conv2DActivationGELU {
 		return state.reject("Conv2D", fmt.Errorf("%w: unsupported Conv2D activation %d", ErrInvalid, config.Activation))
 	}
 	spec.HasBias = bias != nil
@@ -4701,6 +5196,120 @@ func (s *scopeState) acquireAddLayerNorm(residualOut, normOut, residual, x, weig
 		if srcStorage != nil && s.leases[srcStorage] == 0 {
 			srcStorage.readers++
 			s.leases[srcStorage] = readAccess
+		}
+	}
+	return nil
+}
+
+func (s *scopeState) acquireChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias *Tensor) (err error) {
+	s.device.mutex.Lock()
+	defer s.device.mutex.Unlock()
+
+	var (
+		normOutStorage = normOut.state.storage
+		resStorage     = residual.state.storage
+		xStorage       = x.state.storage
+		scaleStorage   = scale.state.storage
+		weightStorage  = weight.state.storage
+		resOutStorage  *tensorStorage
+		biasStorage    *tensorStorage
+	)
+	if residualOut != nil {
+		resOutStorage = residualOut.state.storage
+	}
+	if bias != nil {
+		biasStorage = bias.state.storage
+	}
+	if resOutStorage != nil && resOutStorage == normOutStorage {
+		return fmt.Errorf("%w: destinations alias each other", ErrInvalid)
+	}
+	if normOutStorage == resStorage || normOutStorage == xStorage || normOutStorage == scaleStorage ||
+		normOutStorage == weightStorage || (biasStorage != nil && normOutStorage == biasStorage) ||
+		(resOutStorage != nil && (resOutStorage == xStorage || resOutStorage == scaleStorage || resOutStorage == weightStorage || (biasStorage != nil && resOutStorage == biasStorage))) {
+		return fmt.Errorf("%w: destination aliases a source", ErrInvalid)
+	}
+	if residualOut != nil {
+		if err = s.validateAccess(residualOut.state, writeAccess); err != nil {
+			return err
+		}
+	}
+	for _, t := range []*Tensor{normOut} {
+		if err = s.validateAccess(t.state, writeAccess); err != nil {
+			return err
+		}
+	}
+	for _, t := range []*Tensor{residual, x, scale, weight} {
+		if err = s.validateAccess(t.state, readAccess); err != nil {
+			return err
+		}
+	}
+	if bias != nil {
+		if err = s.validateAccess(bias.state, readAccess); err != nil {
+			return err
+		}
+	}
+	if resOutStorage != nil {
+		if s.leases[resOutStorage] == readAccess {
+			resOutStorage.readers--
+		}
+		resOutStorage.writer = s
+		s.leases[resOutStorage] = writeAccess
+	}
+	if s.leases[normOutStorage] == readAccess {
+		normOutStorage.readers--
+	}
+	normOutStorage.writer = s
+	s.leases[normOutStorage] = writeAccess
+	for _, srcStorage := range [5]*tensorStorage{resStorage, xStorage, scaleStorage, weightStorage, biasStorage} {
+		if srcStorage != nil && s.leases[srcStorage] == 0 {
+			srcStorage.readers++
+			s.leases[srcStorage] = readAccess
+		}
+	}
+	return nil
+}
+
+func (s *scopeState) acquireInPlaceSources(destination *Tensor, inPlaceAllowed []*Tensor, readonlySources ...*Tensor) (err error) {
+	s.device.mutex.Lock()
+	defer s.device.mutex.Unlock()
+
+	target := destination.state
+	targetStorage := target.storage
+	for _, ro := range readonlySources {
+		if ro.state.storage == targetStorage {
+			return fmt.Errorf("%w: destination aliases a source", ErrInvalid)
+		}
+	}
+	if err = s.validateAccess(target, writeAccess); err != nil {
+		return err
+	}
+	for _, src := range inPlaceAllowed {
+		if err = s.validateAccess(src.state, readAccess); err != nil {
+			return err
+		}
+	}
+	for _, ro := range readonlySources {
+		if err = s.validateAccess(ro.state, readAccess); err != nil {
+			return err
+		}
+	}
+	if s.leases[targetStorage] == readAccess {
+		targetStorage.readers--
+	}
+	targetStorage.writer = s
+	s.leases[targetStorage] = writeAccess
+	for _, src := range inPlaceAllowed {
+		st := src.state.storage
+		if st != targetStorage && s.leases[st] == 0 {
+			st.readers++
+			s.leases[st] = readAccess
+		}
+	}
+	for _, ro := range readonlySources {
+		st := ro.state.storage
+		if s.leases[st] == 0 {
+			st.readers++
+			s.leases[st] = readAccess
 		}
 	}
 	return nil

@@ -184,6 +184,24 @@ func Test_UnavailableBackendContract(t *testing.T) {
 		{name: "encodeMatMul", fn: func() error {
 			return runtimeBackend.encodeMatMul(nil, nil, nil, nil, matMulDimensions{}, OperationMatMul)
 		}},
+		{name: "encodeTensorBatchedMatMulBiasAct", fn: func() error {
+			return runtimeBackend.encodeTensorBatchedMatMulBiasAct(nil, nil, nil, nil, nil, BatchedMatMulSpec{})
+		}},
+		{name: "encodeTensorChannelScaleResidualAdd", fn: func() error {
+			return runtimeBackend.encodeTensorChannelScaleResidualAdd(nil, nil, nil, nil, nil, 1, 1, 0, false)
+		}},
+		{name: "encodeTensorChannelScaleAddLayerNorm", fn: func() error {
+			return runtimeBackend.encodeTensorChannelScaleAddLayerNorm(nil, nil, nil, nil, nil, nil, nil, nil, 1, 1, 1e-5, 0, 0, 0, false)
+		}},
+		{name: "encodeTensorSplitQKVTranspose4D", fn: func() error {
+			return runtimeBackend.encodeTensorSplitQKVTranspose4D(nil, nil, nil, nil, nil, nil, 1, 1, 1, 1, 0, false)
+		}},
+		{name: "encodeTensorGridSample2DWeightedReduce", fn: func() error {
+			return runtimeBackend.encodeTensorGridSample2DWeightedReduce(nil, nil, nil, nil, nil, GridSample2DWeightedReduceSpec{})
+		}},
+		{name: "encodeTensorInverseSigmoidAddSigmoid", fn: func() error {
+			return runtimeBackend.encodeTensorInverseSigmoidAddSigmoid(nil, nil, nil, nil, 1, 1e-4, false)
+		}},
 		{name: "commit", fn: func() error { return runtimeBackend.commit(nil) }},
 		{name: "wait", fn: func() error { return runtimeBackend.wait(nil) }},
 	}

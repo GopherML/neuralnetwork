@@ -82,6 +82,7 @@ layout(std430, push_constant) uniform Push {
     float scale;
     uint hasMask;
     uint maskStrides[4];
+    uint transposeOut;
 } pc;
 
 shared vec4 sQ[BR][D4_STRIDE];
@@ -433,7 +434,9 @@ void main() {
 #define STORE_O_ROW(Q_VALID, Q_ROW, ROW_SUM, OA, OB, OC, OD) { \
     if (Q_VALID) { \
         float invSum = ((ROW_SUM) > 0.0) ? (1.0 / (ROW_SUM)) : 0.0; \
-        uint outRow4 = outHeadBase4 + (Q_ROW) * v4; \
+        uint outRow4 = (pc.transposeOut != 0u) \
+            ? (((b * pc.seqQ + (Q_ROW)) * pc.heads + h) * v4) \
+            : (outHeadBase4 + (Q_ROW) * v4); \
         if (laneX < v4) outData[outRow4 + laneX] = (OA) * invSum; \
         STORE_O_HI(outRow4, invSum, OB, OC, OD); \
     } \
