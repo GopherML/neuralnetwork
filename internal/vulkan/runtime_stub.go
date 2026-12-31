@@ -172,6 +172,24 @@ func (*Scope) EncodeArgMax(*Buffer, *Buffer, uint32, uint32, bool) error {
 func (*Scope) EncodeSwiGLUSplit(*Buffer, *Buffer, uint32, uint32, bool) error {
 	return ErrBackendUnavailable
 }
-func (*Scope) Commit() error  { return ErrBackendUnavailable }
-func (*Scope) Wait() error    { return ErrBackendUnavailable }
+func (*Scope) Commit() error { return ErrBackendUnavailable }
+func (*Scope) Wait() error   { return ErrBackendUnavailable }
+func (*Scope) EncodeBatchedMatMulBiasAct(_, _, _, _ *Buffer, _ device.BatchedMatMulSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeChannelScaleResidualAdd(_, _, _, _ *Buffer, _, _ uint32, _ bool, _ uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeChannelScaleAddLayerNorm(_, _, _, _, _, _, _ *Buffer, _, _ uint32, _ float32, _ bool, _, _, _ uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeSplitQKVTranspose4D(_, _, _, _, _ *Buffer, _, _, _, _ uint32, _ bool, _ uint32) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeGridSample2DWeightedReduce(_, _, _, _ *Buffer, _ device.GridSample2DWeightedReduceSpec) error {
+	return ErrBackendUnavailable
+}
+func (*Scope) EncodeInverseSigmoidAddSigmoid(_, _, _ *Buffer, _ uint32, _ float32, _ bool) error {
+	return ErrBackendUnavailable
+}
 func (*Scope) Release() error { return nil }

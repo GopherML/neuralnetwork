@@ -13,8 +13,10 @@ const (
 	MatMulActivationReLU
 	// MatMulActivationGELUTanh applies fused tanh-approximate GELU (matching Scope.GELUTanh).
 	MatMulActivationGELUTanh
+	// MatMulActivationSiLU applies fused SiLU (x * sigmoid(x), matching Scope.SiLU).
+	MatMulActivationSiLU
 )
 
 func (a MatMulActivation) valid() bool {
-	return a <= MatMulActivationGELUTanh
+	return a <= MatMulActivationSiLU
 }

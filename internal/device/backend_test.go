@@ -830,6 +830,30 @@ func (b *testBackend) encodeTensorAddLayerNorm(_, _, _, _, _, _, _ any, _, _ uin
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorChannelScaleResidualAdd(_, _, _, _, _ any, _, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorChannelScaleAddLayerNorm(_, _, _, _, _, _, _, _ any, _, _ uint32, _ float32, _, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorSplitQKVTranspose4D(_, _, _, _, _, _ any, _, _, _, _, _ uint32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorGridSample2DWeightedReduce(_, _, _, _, _ any, _ GridSample2DWeightedReduceSpec) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorInverseSigmoidAddSigmoid(_, _, _, _ any, _ uint32, _ float32, _ bool) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorBatchedMatMulBiasAct(_, _, _, _, _ any, _ BatchedMatMulSpec) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeMatMulBiasAct(_, _, _, _, _ any, _, _, _ uint32, _ bool, _, _, _, _ uint32) (err error) {
 	return b.encodeErr
 }

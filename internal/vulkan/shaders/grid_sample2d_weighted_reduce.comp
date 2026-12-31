@@ -1,0 +1,237 @@
+#version 450
+
+#ifdef USE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IO_T uint16_t
+uint nn_f32_to_f16_bits(float x) {
+    uint raw = floatBitsToUint(x);
+    if ((raw & 0x7fffffffu) > 0x7f800000u) {
+        return ((raw >> 16u) & 0x8000u) | 0x7e00u | ((raw >> 13u) & 0x03ffu);
+    }
+    return packHalf2x16(vec2(x, 0.0)) & 0xffffu;
+}
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(nn_f32_to_f16_bits(v))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+// Fused Deformable Cross-Attention GridSample2D + Attention-Weight Multiply + Point ReduceSum:
+//   input:   [N, C, H, W]
+//   grid:    [N, Q, P, 2]  (optional affine: g * gridScale + gridBias)
+//   weights: [N, 1, Q, P] or [N, Q, P]
+//   dst:     [N, C, Q] if transposeOut == 0, else [Q, N*C]
+// Accumulates all P sampling points in FP32 before storing.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InputBuf {
+    IO_T inData[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer GridBuf {
+    IO_T gridData[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer WeightBuf {
+    IO_T weightData[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint batch;
+    uint channels;
+    uint inH;
+    uint inW;
+    uint queries;
+    uint points;
+    uint mode;         // 0 = bilinear, 1 = nearest
+    uint paddingMode;  // 0 = zeros, 1 = border, 2 = reflection
+    uint alignCorners; // 0 = false, 1 = true
+    float gridScale;
+    float gridBias;
+    uint transposeOut; // 0 = [N, C, Q], 1 = [Q, N*C]
+} pc;
+
+bool isFiniteF32(float x) {
+    return !isnan(x) && !isinf(x);
+}
+
+float unnormalizeCoord(float coord, uint size, uint alignCorners) {
+    if (alignCorners != 0u) {
+        return (coord + 1.0) * 0.5 * float(size - 1u);
+    }
+    return ((coord + 1.0) * float(size) - 1.0) * 0.5;
+}
+
+float reflectCoord(float coord, float low, float high) {
+    if (low == high || !isFiniteF32(coord)) {
+        return 0.0;
+    }
+    float span = high - low;
+    float rel = abs(coord - low);
+    float extra = mod(rel, span);
+    float q = floor(rel / span);
+    if (mod(q, 2.0) == 0.0) {
+        return low + extra;
+    }
+    return high - extra;
+}
+
+float applyPadding(float coord, uint size, uint paddingMode, uint alignCorners) {
+    if (!isFiniteF32(coord)) {
+        return coord;
+    }
+    float maxCoord = float(size - 1u);
+    if (paddingMode == 1u) {
+        return clamp(coord, 0.0, maxCoord);
+    }
+    if (paddingMode == 2u) {
+        float low = (alignCorners != 0u) ? 0.0 : -0.5;
+        float high = (alignCorners != 0u) ? maxCoord : (float(size) - 0.5);
+        return clamp(reflectCoord(coord, low, high), 0.0, maxCoord);
+    }
+    return coord;
+}
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    uint c0 = gl_GlobalInvocationID.y * 4u;
+    uint n = gl_GlobalInvocationID.z;
+    if (q >= pc.queries || c0 >= pc.channels || n >= pc.batch) {
+        return;
+    }
+
+    uint inPlane = pc.inH * pc.inW;
+    uint inBatchBase = n * pc.channels * inPlane;
+    uint cCount = min(4u, pc.channels - c0);
+    int inH = int(pc.inH);
+    int inW = int(pc.inW);
+
+    float sum[4];
+    sum[0] = 0.0;
+    sum[1] = 0.0;
+    sum[2] = 0.0;
+    sum[3] = 0.0;
+
+    uint qpBase = (n * pc.queries + q) * pc.points;
+    for (uint p = 0u; p < pc.points; ++p) {
+        uint qp = qpBase + p;
+        float w = LOAD_IO(weightData[qp]);
+        float gx = LOAD_IO(gridData[qp * 2u]) * pc.gridScale + pc.gridBias;
+        float gy = LOAD_IO(gridData[qp * 2u + 1u]) * pc.gridScale + pc.gridBias;
+
+        float ix = unnormalizeCoord(gx, pc.inW, pc.alignCorners);
+        float iy = unnormalizeCoord(gy, pc.inH, pc.alignCorners);
+        if (pc.paddingMode != 0u) {
+            ix = applyPadding(ix, pc.inW, pc.paddingMode, pc.alignCorners);
+            iy = applyPadding(iy, pc.inH, pc.paddingMode, pc.alignCorners);
+        }
+
+        if (pc.mode == 1u) {
+            bool valid = false;
+            int nx = 0;
+            int ny = 0;
+            if (pc.paddingMode == 0u) {
+                if (ix >= -1.0 && ix <= float(pc.inW) && iy >= -1.0 && iy <= float(pc.inH)) {
+                    nx = int(roundEven(ix));
+                    ny = int(roundEven(iy));
+                    valid = (nx >= 0 && nx < inW && ny >= 0 && ny < inH);
+                }
+            } else if (isFiniteF32(ix) && isFiniteF32(iy)) {
+                nx = clamp(int(roundEven(ix)), 0, inW - 1);
+                ny = clamp(int(roundEven(iy)), 0, inH - 1);
+                valid = true;
+            }
+            if (valid) {
+                uint spatialOff = uint(ny) * pc.inW + uint(nx);
+                for (uint i = 0u; i < cCount; ++i) {
+                    float val = LOAD_IO(inData[inBatchBase + (c0 + i) * inPlane + spatialOff]);
+                    sum[i] = fma(val, w, sum[i]);
+                }
+            }
+            continue;
+        }
+
+        if (pc.paddingMode == 0u) {
+            if (!(ix > -1.0 && ix < float(pc.inW) && iy > -1.0 && iy < float(pc.inH))) {
+                continue;
+            }
+            int x0 = int(floor(ix));
+            int y0 = int(floor(iy));
+            int x1 = x0 + 1;
+            int y1 = y0 + 1;
+            float wx1 = ix - float(x0);
+            float wy1 = iy - float(y0);
+            float wx0 = 1.0 - wx1;
+            float wy0 = 1.0 - wy1;
+            float w00 = wy0 * wx0;
+            float w01 = wy0 * wx1;
+            float w10 = wy1 * wx0;
+            float w11 = wy1 * wx1;
+            bool y0Valid = (y0 >= 0 && y0 < inH);
+            bool y1Valid = (y1 >= 0 && y1 < inH);
+            bool x0Valid = (x0 >= 0 && x0 < inW);
+            bool x1Valid = (x1 >= 0 && x1 < inW);
+            uint off00 = (y0Valid && x0Valid) ? (uint(y0) * pc.inW + uint(x0)) : 0u;
+            uint off01 = (y0Valid && x1Valid) ? (uint(y0) * pc.inW + uint(x1)) : 0u;
+            uint off10 = (y1Valid && x0Valid) ? (uint(y1) * pc.inW + uint(x0)) : 0u;
+            uint off11 = (y1Valid && x1Valid) ? (uint(y1) * pc.inW + uint(x1)) : 0u;
+            for (uint i = 0u; i < cCount; ++i) {
+                uint chanBase = inBatchBase + (c0 + i) * inPlane;
+                float acc = 0.0;
+                if (y0Valid && x0Valid) acc += w00 * LOAD_IO(inData[chanBase + off00]);
+                if (y0Valid && x1Valid) acc += w01 * LOAD_IO(inData[chanBase + off01]);
+                if (y1Valid && x0Valid) acc += w10 * LOAD_IO(inData[chanBase + off10]);
+                if (y1Valid && x1Valid) acc += w11 * LOAD_IO(inData[chanBase + off11]);
+                sum[i] = fma(acc, w, sum[i]);
+            }
+            continue;
+        }
+
+        if (!isFiniteF32(ix) || !isFiniteF32(iy)) {
+            continue;
+        }
+        int x0 = clamp(int(floor(ix)), 0, inW - 1);
+        int y0 = clamp(int(floor(iy)), 0, inH - 1);
+        int x1 = min(x0 + 1, inW - 1);
+        int y1 = min(y0 + 1, inH - 1);
+        float wx1 = ix - float(x0);
+        float wy1 = iy - float(y0);
+        float wx0 = 1.0 - wx1;
+        float wy0 = 1.0 - wy1;
+        float w00 = wy0 * wx0;
+        float w01 = wy0 * wx1;
+        float w10 = wy1 * wx0;
+        float w11 = wy1 * wx1;
+        uint off00 = uint(y0) * pc.inW + uint(x0);
+        uint off01 = uint(y0) * pc.inW + uint(x1);
+        uint off10 = uint(y1) * pc.inW + uint(x0);
+        uint off11 = uint(y1) * pc.inW + uint(x1);
+        for (uint i = 0u; i < cCount; ++i) {
+            uint chanBase = inBatchBase + (c0 + i) * inPlane;
+            float acc = w00 * LOAD_IO(inData[chanBase + off00]) +
+                        w01 * LOAD_IO(inData[chanBase + off01]) +
+                        w10 * LOAD_IO(inData[chanBase + off10]) +
+                        w11 * LOAD_IO(inData[chanBase + off11]);
+            sum[i] = fma(acc, w, sum[i]);
+        }
+    }
+
+    if (pc.transposeOut != 0u) {
+        uint outBase = q * (pc.batch * pc.channels) + n * pc.channels + c0;
+        for (uint i = 0u; i < cCount; ++i) {
+            outData[outBase + i] = STORE_IO(sum[i]);
+        }
+    } else {
+        uint outBatchBase = n * pc.channels * pc.queries;
+        for (uint i = 0u; i < cCount; ++i) {
+            outData[outBatchBase + (c0 + i) * pc.queries + q] = STORE_IO(sum[i]);
+        }
+    }
+}

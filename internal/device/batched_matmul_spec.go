@@ -15,4 +15,6 @@ type BatchedMatMulSpec struct {
 	OutBatchStrides   [4]uint32
 	LeftBatchStrides  [4]uint32
 	RightBatchStrides [4]uint32
+	HasBias           bool
+	Activation        uint32
 }

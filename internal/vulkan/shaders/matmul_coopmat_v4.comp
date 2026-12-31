@@ -92,10 +92,18 @@ float nn_gelu_tanh(float x) {
     return x * sig;
 }
 
+float nn_silu(float x) {
+    if (isnan(x)) return x;
+    float e = exp(-abs(x));
+    float sig = (x < 0.0 ? e : 1.0) / (1.0 + e);
+    return x * sig;
+}
+
 float nn_apply_act(float x, uint act) {
     if (act == 1u) return nn_gelu(x);
     if (act == 2u) return isnan(x) ? x : (x > 0.0 ? x : 0.0);
     if (act == 3u) return nn_gelu_tanh(x);
+    if (act == 4u) return nn_silu(x);
     return x;
 }
 

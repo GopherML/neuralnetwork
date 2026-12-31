@@ -72,6 +72,25 @@ vec4 loadWB4(vec4 v) {
 }
 #endif
 
+#ifdef WITH_SCALE
+#if defined(USE_F16) && !defined(WB_F32)
+layout(std430, set = 0, binding = 6) readonly buffer ScaleBuf {
+    uvec2 scaleData[];
+};
+vec4 loadScale4(uint colVec) {
+    uvec2 p = scaleData[colVec];
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+#else
+layout(std430, set = 0, binding = 6) readonly buffer ScaleBuf {
+    vec4 scaleData[];
+};
+vec4 loadScale4(uint colVec) {
+    return scaleData[colVec];
+}
+#endif
+#endif
+
 layout(std430, push_constant) uniform Push {
     uint rows;
     uint width; // element count (multiple of 4)
@@ -105,8 +124,12 @@ float reduceVar32(uint tid, float val) {
     return (a0 + a1) + (a2 + a3);
 }
 
-vec4 addAndRound(uint idx) {
+vec4 addAndRound(uint idx, uint colVec) {
+#ifdef WITH_SCALE
+    vec4 s = fma(loadIO4(xIn[idx]), loadScale4(colVec), loadIO4(resIn[idx]));
+#else
     vec4 s = loadIO4(resIn[idx]) + loadIO4(xIn[idx]);
+#endif
 #ifdef USE_F16
     uvec2 p = packIO4(s);
     if (pc.writeResidualOut != 0u) {
@@ -122,7 +145,11 @@ vec4 addAndRound(uint idx) {
 }
 
 float firstSumElem(uint start) {
+#ifdef WITH_SCALE
+    vec4 s = fma(loadIO4(xIn[start]), loadScale4(0u), loadIO4(resIn[start]));
+#else
     vec4 s = loadIO4(resIn[start]) + loadIO4(xIn[start]);
+#endif
 #ifdef USE_F16
     return loadIO4(packIO4(s)).x;
 #else
@@ -156,19 +183,19 @@ void main() {
         bool has3 = (tid + 96u < widthVec);
         float localSum = 0.0;
         if (has0) {
-            r0 = addAndRound(start + tid) - vec4(x0);
+            r0 = addAndRound(start + tid, tid) - vec4(x0);
             localSum += (r0.x + r0.y) + (r0.z + r0.w);
         }
         if (has1) {
-            r1 = addAndRound(start + tid + 32u) - vec4(x0);
+            r1 = addAndRound(start + tid + 32u, tid + 32u) - vec4(x0);
             localSum += (r1.x + r1.y) + (r1.z + r1.w);
         }
         if (has2) {
-            r2 = addAndRound(start + tid + 64u) - vec4(x0);
+            r2 = addAndRound(start + tid + 64u, tid + 64u) - vec4(x0);
             localSum += (r2.x + r2.y) + (r2.z + r2.w);
         }
         if (has3) {
-            r3 = addAndRound(start + tid + 96u) - vec4(x0);
+            r3 = addAndRound(start + tid + 96u, tid + 96u) - vec4(x0);
             localSum += (r3.x + r3.y) + (r3.z + r3.w);
         }
         float shiftedMean = reduceSum32(tid, localSum) * invW;
@@ -228,7 +255,7 @@ void main() {
 
     float localSum = 0.0;
     for (uint i = tid; i < widthVec; i += 32u) {
-        vec4 v = addAndRound(start + i) - vec4(x0);
+        vec4 v = addAndRound(start + i, i) - vec4(x0);
         localSum += (v.x + v.y) + (v.z + v.w);
     }
     float shiftedMean = reduceSum32(tid, localSum) * invW;
@@ -239,7 +266,11 @@ void main() {
         if (pc.writeResidualOut != 0u) {
             s = loadIO4(resOut[start + i]);
         } else {
+#ifdef WITH_SCALE
+            vec4 tmp = fma(loadIO4(xIn[start + i]), loadScale4(i), loadIO4(resIn[start + i]));
+#else
             vec4 tmp = loadIO4(resIn[start + i]) + loadIO4(xIn[start + i]);
+#endif
 #ifdef USE_F16
             s = loadIO4(packIO4(tmp));
 #else
@@ -256,7 +287,11 @@ void main() {
         if (pc.writeResidualOut != 0u) {
             s = loadIO4(resOut[start + i]);
         } else {
+#ifdef WITH_SCALE
+            vec4 tmp = fma(loadIO4(xIn[start + i]), loadScale4(i), loadIO4(resIn[start + i]));
+#else
             vec4 tmp = loadIO4(resIn[start + i]) + loadIO4(xIn[start + i]);
+#endif
 #ifdef USE_F16
             s = loadIO4(packIO4(tmp));
 #else
@@ -359,6 +394,32 @@ layout(std430, set = 0, binding = 5) writeonly buffer NormOutBuf {
     IO_T normOut[];
 };
 
+#ifdef WITH_SCALE
+#if defined(USE_F16) || defined(MIXED_WB)
+layout(std430, set = 0, binding = 6) readonly buffer ScaleBuf {
+    uint16_t scaleRaw[];
+};
+float loadScale(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(scaleRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(scaleRaw[idx]) << 16u);
+    }
+    uint lo = uint(scaleRaw[2u * idx]);
+    uint hi = uint(scaleRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+#else
+layout(std430, set = 0, binding = 6) readonly buffer ScaleBuf {
+    float scaleData[];
+};
+float loadScale(uint idx, uint dtype) {
+    return scaleData[idx];
+}
+#endif
+#endif
+
 layout(std430, push_constant) uniform Push {
     uint rows;
     uint width;
@@ -367,13 +428,20 @@ layout(std430, push_constant) uniform Push {
     uint biasDType;
     uint hasBias;
     uint writeResidualOut;
+#ifdef WITH_SCALE
+    uint scaleDType;
+#endif
 } pc;
 
 shared float sdata[256];
 shared float sX0;
 
-float computeSumElem(uint idx) {
-    float s = LOAD_IO(resIn[idx]) + LOAD_IO(xIn[idx]);
+float computeSumElem(uint start, uint col) {
+#ifdef WITH_SCALE
+    float s = fma(LOAD_IO(xIn[start + col]), loadScale(col, pc.scaleDType), LOAD_IO(resIn[start + col]));
+#else
+    float s = LOAD_IO(resIn[start + col]) + LOAD_IO(xIn[start + col]);
+#endif
 #ifdef USE_F16
     uint p = packHalf2x16(vec2(s, 0.0));
     return unpackHalf2x16(p).x;
@@ -390,14 +458,18 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint start = row * pc.width;
     if (tid == 0u) {
-        sX0 = computeSumElem(start);
+        sX0 = computeSumElem(start, 0u);
     }
     barrier();
     float x0 = sX0;
 
     float localSum = 0.0;
     for (uint i = tid; i < pc.width; i += 256u) {
+#ifdef WITH_SCALE
+        float sumVal = fma(LOAD_IO(xIn[start + i]), loadScale(i, pc.scaleDType), LOAD_IO(resIn[start + i]));
+#else
         float sumVal = LOAD_IO(resIn[start + i]) + LOAD_IO(xIn[start + i]);
+#endif
 #ifdef USE_F16
         uint packed = packHalf2x16(vec2(sumVal, 0.0));
         if (pc.writeResidualOut != 0u) {
@@ -425,7 +497,7 @@ void main() {
 
     float localVar = 0.0;
     for (uint i = tid; i < pc.width; i += 256u) {
-        float s = (pc.writeResidualOut != 0u) ? LOAD_IO(resOut[start + i]) : computeSumElem(start + i);
+        float s = (pc.writeResidualOut != 0u) ? LOAD_IO(resOut[start + i]) : computeSumElem(start, i);
         float d = (s - x0) - shiftedMean;
         localVar += d * d;
     }
@@ -440,7 +512,7 @@ void main() {
     float invStd = 1.0 / sqrt(sdata[0] / float(pc.width) + pc.epsilon);
 
     for (uint i = tid; i < pc.width; i += 256u) {
-        float s = (pc.writeResidualOut != 0u) ? LOAD_IO(resOut[start + i]) : computeSumElem(start + i);
+        float s = (pc.writeResidualOut != 0u) ? LOAD_IO(resOut[start + i]) : computeSumElem(start, i);
         float norm = ((s - x0) - shiftedMean) * invStd;
         float outVal = norm * loadWeight(i, pc.weightDType);
         if (pc.hasBias != 0u) {

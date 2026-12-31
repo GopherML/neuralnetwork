@@ -1,0 +1,148 @@
+#version 450
+
+// Fused DINOv2 LayerScale residual addition:
+//   dst[r, c] = residual[r, c] + x[r, c] * scale[c]
+// MODE_VEC4 uses 4-wide loads/stores (needs16Bit: false).
+#if defined(MODE_VEC4)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef USE_F16
+layout(std430, set = 0, binding = 0) readonly buffer ResidualBuf {
+    uvec2 resIn[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    uvec2 xIn[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    uvec2 outData[];
+};
+vec4 loadIO4(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+uvec2 packIO4(vec4 v) {
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+#else
+layout(std430, set = 0, binding = 0) readonly buffer ResidualBuf {
+    vec4 resIn[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    vec4 xIn[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    vec4 outData[];
+};
+vec4 loadIO4(vec4 v) {
+    return v;
+}
+vec4 packIO4(vec4 v) {
+    return v;
+}
+#endif
+
+#if defined(USE_F16) && !defined(SCALE_F32)
+layout(std430, set = 0, binding = 2) readonly buffer ScaleBuf {
+    uvec2 scaleData[];
+};
+vec4 loadScale4(uint c) {
+    uvec2 p = scaleData[c];
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+#else
+layout(std430, set = 0, binding = 2) readonly buffer ScaleBuf {
+    vec4 scaleData[];
+};
+vec4 loadScale4(uint c) {
+    return scaleData[c];
+}
+#endif
+
+layout(std430, push_constant) uniform Push {
+    uint countVec;
+    uint widthVec;
+    uint gridX;
+} pc;
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint idx = wg * 256u + gl_LocalInvocationID.x;
+    if (idx >= pc.countVec) {
+        return;
+    }
+    uint col = idx % pc.widthVec;
+    vec4 y = fma(loadIO4(xIn[idx]), loadScale4(col), loadIO4(resIn[idx]));
+    outData[idx] = packIO4(y);
+}
+#else
+
+#if defined(USE_F16) || defined(MIXED_SCALE)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+#ifdef USE_F16
+#define IO_T uint16_t
+#define LOAD_IO(v) unpackHalf2x16(uint(v)).x
+#define STORE_IO(v) uint16_t(packHalf2x16(vec2((v), 0.0)))
+#else
+#define IO_T float
+#define LOAD_IO(v) (v)
+#define STORE_IO(v) (v)
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ResidualBuf {
+    IO_T resIn[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer XBuf {
+    IO_T xIn[];
+};
+
+#if defined(USE_F16) || defined(MIXED_SCALE)
+layout(std430, set = 0, binding = 2) readonly buffer ScaleBuf {
+    uint16_t scaleRaw[];
+};
+float loadScale(uint idx, uint dtype) {
+    if (dtype == 1u) {
+        return unpackHalf2x16(uint(scaleRaw[idx])).x;
+    }
+    if (dtype == 2u) {
+        return uintBitsToFloat(uint(scaleRaw[idx]) << 16u);
+    }
+    uint lo = uint(scaleRaw[2u * idx]);
+    uint hi = uint(scaleRaw[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+}
+#else
+layout(std430, set = 0, binding = 2) readonly buffer ScaleBuf {
+    float scaleData[];
+};
+float loadScale(uint idx, uint dtype) {
+    return scaleData[idx];
+}
+#endif
+
+layout(std430, set = 0, binding = 3) writeonly buffer DstBuf {
+    IO_T outData[];
+};
+
+layout(std430, push_constant) uniform Push {
+    uint count;
+    uint width;
+    uint scaleDType;
+    uint gridX;
+} pc;
+
+void main() {
+    uint wg = gl_WorkGroupID.y * pc.gridX + gl_WorkGroupID.x;
+    uint idx = wg * 256u + gl_LocalInvocationID.x;
+    if (idx >= pc.count) {
+        return;
+    }
+    uint col = idx % pc.width;
+    float y = fma(LOAD_IO(xIn[idx]), loadScale(col, pc.scaleDType), LOAD_IO(resIn[idx]));
+    outData[idx] = STORE_IO(y);
+}
+#endif

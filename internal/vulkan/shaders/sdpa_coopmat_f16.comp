@@ -84,6 +84,7 @@ layout(std430, push_constant) uniform Push {
     float scale;
     uint hasMask;
     uint maskStrides[4];
+    uint transposeOut;
 } pc;
 
 shared float16_t sQ[BR * D_STRIDE];
@@ -96,6 +97,8 @@ void storeOTile(
     uint wBase,
     uint laneId,
     uint outHeadBase,
+    uint b,
+    uint h,
     uint qRowBase,
     uint vColBase
 ) {
@@ -108,7 +111,10 @@ void storeOTile(
         uint qr = qRowBase + r;
         uint vc = vColBase + c;
         if (qr < pc.seqQ && vc < pc.valueDim) {
-            outData[outHeadBase + qr * pc.valueDim + vc] = float16_t(sWork[wBase + idx]);
+            uint dstIdx = (pc.transposeOut != 0u)
+                ? (((b * pc.seqQ + qr) * pc.heads + h) * pc.valueDim + vc)
+                : (outHeadBase + qr * pc.valueDim + vc);
+            outData[dstIdx] = float16_t(sWork[wBase + idx]);
         }
     }
     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -409,30 +415,30 @@ void main() {
     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 
     uint qRowBase = qTileBase + warpRow;
-    if (0u * COOP_N < pc.valueDim) { accO0 = accO0 * invSumMat; storeOTile(accO0, wBase, laneId, outHeadBase, qRowBase, 0u * COOP_N); }
-    if (1u * COOP_N < pc.valueDim) { accO1 = accO1 * invSumMat; storeOTile(accO1, wBase, laneId, outHeadBase, qRowBase, 1u * COOP_N); }
+    if (0u * COOP_N < pc.valueDim) { accO0 = accO0 * invSumMat; storeOTile(accO0, wBase, laneId, outHeadBase, b, h, qRowBase, 0u * COOP_N); }
+    if (1u * COOP_N < pc.valueDim) { accO1 = accO1 * invSumMat; storeOTile(accO1, wBase, laneId, outHeadBase, b, h, qRowBase, 1u * COOP_N); }
     if (2u * COOP_N < uint(MAX_D)) {
-        if (2u * COOP_N < pc.valueDim) { accO2 = accO2 * invSumMat; storeOTile(accO2, wBase, laneId, outHeadBase, qRowBase, 2u * COOP_N); }
-        if (3u * COOP_N < pc.valueDim) { accO3 = accO3 * invSumMat; storeOTile(accO3, wBase, laneId, outHeadBase, qRowBase, 3u * COOP_N); }
+        if (2u * COOP_N < pc.valueDim) { accO2 = accO2 * invSumMat; storeOTile(accO2, wBase, laneId, outHeadBase, b, h, qRowBase, 2u * COOP_N); }
+        if (3u * COOP_N < pc.valueDim) { accO3 = accO3 * invSumMat; storeOTile(accO3, wBase, laneId, outHeadBase, b, h, qRowBase, 3u * COOP_N); }
     }
 #if MAX_D > 32
     if (4u * COOP_N < uint(MAX_D)) {
-        if (4u * COOP_N < pc.valueDim) { accO4 = accO4 * invSumMat; storeOTile(accO4, wBase, laneId, outHeadBase, qRowBase, 4u * COOP_N); }
-        if (5u * COOP_N < pc.valueDim) { accO5 = accO5 * invSumMat; storeOTile(accO5, wBase, laneId, outHeadBase, qRowBase, 5u * COOP_N); }
-        if (6u * COOP_N < pc.valueDim) { accO6 = accO6 * invSumMat; storeOTile(accO6, wBase, laneId, outHeadBase, qRowBase, 6u * COOP_N); }
-        if (7u * COOP_N < pc.valueDim) { accO7 = accO7 * invSumMat; storeOTile(accO7, wBase, laneId, outHeadBase, qRowBase, 7u * COOP_N); }
+        if (4u * COOP_N < pc.valueDim) { accO4 = accO4 * invSumMat; storeOTile(accO4, wBase, laneId, outHeadBase, b, h, qRowBase, 4u * COOP_N); }
+        if (5u * COOP_N < pc.valueDim) { accO5 = accO5 * invSumMat; storeOTile(accO5, wBase, laneId, outHeadBase, b, h, qRowBase, 5u * COOP_N); }
+        if (6u * COOP_N < pc.valueDim) { accO6 = accO6 * invSumMat; storeOTile(accO6, wBase, laneId, outHeadBase, b, h, qRowBase, 6u * COOP_N); }
+        if (7u * COOP_N < pc.valueDim) { accO7 = accO7 * invSumMat; storeOTile(accO7, wBase, laneId, outHeadBase, b, h, qRowBase, 7u * COOP_N); }
     }
 #endif
 #if MAX_D > 64
     if (8u * COOP_N < 128u) {
-        if (8u  * COOP_N < pc.valueDim) { accO8  = accO8  * invSumMat; storeOTile(accO8,  wBase, laneId, outHeadBase, qRowBase, 8u  * COOP_N); }
-        if (9u  * COOP_N < pc.valueDim) { accO9  = accO9  * invSumMat; storeOTile(accO9,  wBase, laneId, outHeadBase, qRowBase, 9u  * COOP_N); }
-        if (10u * COOP_N < pc.valueDim) { accO10 = accO10 * invSumMat; storeOTile(accO10, wBase, laneId, outHeadBase, qRowBase, 10u * COOP_N); }
-        if (11u * COOP_N < pc.valueDim) { accO11 = accO11 * invSumMat; storeOTile(accO11, wBase, laneId, outHeadBase, qRowBase, 11u * COOP_N); }
-        if (12u * COOP_N < pc.valueDim) { accO12 = accO12 * invSumMat; storeOTile(accO12, wBase, laneId, outHeadBase, qRowBase, 12u * COOP_N); }
-        if (13u * COOP_N < pc.valueDim) { accO13 = accO13 * invSumMat; storeOTile(accO13, wBase, laneId, outHeadBase, qRowBase, 13u * COOP_N); }
-        if (14u * COOP_N < pc.valueDim) { accO14 = accO14 * invSumMat; storeOTile(accO14, wBase, laneId, outHeadBase, qRowBase, 14u * COOP_N); }
-        if (15u * COOP_N < pc.valueDim) { accO15 = accO15 * invSumMat; storeOTile(accO15, wBase, laneId, outHeadBase, qRowBase, 15u * COOP_N); }
+        if (8u  * COOP_N < pc.valueDim) { accO8  = accO8  * invSumMat; storeOTile(accO8,  wBase, laneId, outHeadBase, b, h, qRowBase, 8u  * COOP_N); }
+        if (9u  * COOP_N < pc.valueDim) { accO9  = accO9  * invSumMat; storeOTile(accO9,  wBase, laneId, outHeadBase, b, h, qRowBase, 9u  * COOP_N); }
+        if (10u * COOP_N < pc.valueDim) { accO10 = accO10 * invSumMat; storeOTile(accO10, wBase, laneId, outHeadBase, b, h, qRowBase, 10u * COOP_N); }
+        if (11u * COOP_N < pc.valueDim) { accO11 = accO11 * invSumMat; storeOTile(accO11, wBase, laneId, outHeadBase, b, h, qRowBase, 11u * COOP_N); }
+        if (12u * COOP_N < pc.valueDim) { accO12 = accO12 * invSumMat; storeOTile(accO12, wBase, laneId, outHeadBase, b, h, qRowBase, 12u * COOP_N); }
+        if (13u * COOP_N < pc.valueDim) { accO13 = accO13 * invSumMat; storeOTile(accO13, wBase, laneId, outHeadBase, b, h, qRowBase, 13u * COOP_N); }
+        if (14u * COOP_N < pc.valueDim) { accO14 = accO14 * invSumMat; storeOTile(accO14, wBase, laneId, outHeadBase, b, h, qRowBase, 14u * COOP_N); }
+        if (15u * COOP_N < pc.valueDim) { accO15 = accO15 * invSumMat; storeOTile(accO15, wBase, laneId, outHeadBase, b, h, qRowBase, 15u * COOP_N); }
     }
 #endif
 }

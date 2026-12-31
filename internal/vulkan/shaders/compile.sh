@@ -151,6 +151,34 @@ done
 "${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 "${DIR}/add_layernorm.comp" -o "${DIR}/add_layernorm_vec4_f16.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 -DWB_F32 "${DIR}/add_layernorm.comp" -o "${DIR}/add_layernorm_vec4_f16_w32.spv"
 
+# Fused ChannelScaleAddLayerNorm & ChannelScaleResidualAdd (v0.46.0 W1 DINOv2 LayerScale)
+"${GLSLC}" "${FLAGS[@]}" -DWITH_SCALE "${DIR}/add_layernorm.comp" -o "${DIR}/cs_add_layernorm_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DWITH_SCALE -DMIXED_WB "${DIR}/add_layernorm.comp" -o "${DIR}/cs_add_layernorm_f32_mixed.spv"
+"${GLSLC}" "${FLAGS[@]}" -DWITH_SCALE -DUSE_F16 "${DIR}/add_layernorm.comp" -o "${DIR}/cs_add_layernorm_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DWITH_SCALE -DMODE_VEC4 "${DIR}/add_layernorm.comp" -o "${DIR}/cs_add_layernorm_vec4_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DWITH_SCALE -DMODE_VEC4 -DUSE_F16 "${DIR}/add_layernorm.comp" -o "${DIR}/cs_add_layernorm_vec4_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DWITH_SCALE -DMODE_VEC4 -DUSE_F16 -DWB_F32 "${DIR}/add_layernorm.comp" -o "${DIR}/cs_add_layernorm_vec4_f16_w32.spv"
+
+"${GLSLC}" "${FLAGS[@]}" "${DIR}/channel_scale_residual_add.comp" -o "${DIR}/cs_res_add_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMIXED_SCALE "${DIR}/channel_scale_residual_add.comp" -o "${DIR}/cs_res_add_f32_mixed.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/channel_scale_residual_add.comp" -o "${DIR}/cs_res_add_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 "${DIR}/channel_scale_residual_add.comp" -o "${DIR}/cs_res_add_vec4_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 "${DIR}/channel_scale_residual_add.comp" -o "${DIR}/cs_res_add_vec4_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 -DSCALE_F32 "${DIR}/channel_scale_residual_add.comp" -o "${DIR}/cs_res_add_vec4_f16_s32.spv"
+
+# Fused SplitQKVTranspose4D (v0.46.0 W2)
+"${GLSLC}" "${FLAGS[@]}" "${DIR}/split_qkv_transpose4d.comp" -o "${DIR}/split_qkv_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/split_qkv_transpose4d.comp" -o "${DIR}/split_qkv_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 "${DIR}/split_qkv_transpose4d.comp" -o "${DIR}/split_qkv_vec4_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 "${DIR}/split_qkv_transpose4d.comp" -o "${DIR}/split_qkv_vec4_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" -DMODE_VEC4 -DUSE_F16 -DBIAS_F32 "${DIR}/split_qkv_transpose4d.comp" -o "${DIR}/split_qkv_vec4_f16_b32.spv"
+
+# Fused GridSample2DWeightedReduce & InverseSigmoidAddSigmoid (v0.46.0 W3-W4)
+"${GLSLC}" "${FLAGS[@]}" "${DIR}/grid_sample2d_weighted_reduce.comp" -o "${DIR}/grid_sample2d_wreduce_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/grid_sample2d_weighted_reduce.comp" -o "${DIR}/grid_sample2d_wreduce_f16.spv"
+"${GLSLC}" "${FLAGS[@]}" "${DIR}/inverse_sigmoid_add_sigmoid.comp" -o "${DIR}/inv_sigmoid_add_sigmoid_f32.spv"
+"${GLSLC}" "${FLAGS[@]}" -DUSE_F16 "${DIR}/inverse_sigmoid_add_sigmoid.comp" -o "${DIR}/inv_sigmoid_add_sigmoid_f16.spv"
+
 # Softmax (last axis + strided; FP32 + FP16)
 "${GLSLC}" "${FLAGS[@]}" -DMODE_LAST_AXIS "${DIR}/softmax.comp" -o "${DIR}/softmax_last_f32.spv"
 "${GLSLC}" "${FLAGS[@]}" -DMODE_LAST_AXIS -DUSE_F16 "${DIR}/softmax.comp" -o "${DIR}/softmax_last_f16.spv"

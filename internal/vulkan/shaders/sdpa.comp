@@ -58,6 +58,7 @@ layout(std430, push_constant) uniform Push {
     float scale;
     uint hasMask;
     uint maskStrides[4];
+    uint transposeOut;
 } pc;
 
 const float LOG2E = 1.4426950408889634;
@@ -304,7 +305,9 @@ void main() {
         float inv0 = (rowSum0 > 0.0) ? (1.0 / rowSum0) : 0.0;
         vec4 sa = o0a * inv0;
         vec4 sb = o0b * inv0;
-        uint outRow0 = outHeadBase + qRow0 * pc.valueDim;
+        uint outRow0 = (pc.transposeOut != 0u)
+            ? (((b * pc.seqQ + qRow0) * pc.heads + h) * pc.valueDim)
+            : (outHeadBase + qRow0 * pc.valueDim);
         if (lx < pc.valueDim) outData[outRow0 + lx] = sa.x;
         if (8u + lx < pc.valueDim) outData[outRow0 + 8u + lx] = sa.y;
         if (16u + lx < pc.valueDim) outData[outRow0 + 16u + lx] = sa.z;
@@ -318,7 +321,9 @@ void main() {
         float inv1 = (rowSum1 > 0.0) ? (1.0 / rowSum1) : 0.0;
         vec4 sa = o1a * inv1;
         vec4 sb = o1b * inv1;
-        uint outRow1 = outHeadBase + qRow1 * pc.valueDim;
+        uint outRow1 = (pc.transposeOut != 0u)
+            ? (((b * pc.seqQ + qRow1) * pc.heads + h) * pc.valueDim)
+            : (outHeadBase + qRow1 * pc.valueDim);
         if (lx < pc.valueDim) outData[outRow1 + lx] = sa.x;
         if (8u + lx < pc.valueDim) outData[outRow1 + 8u + lx] = sa.y;
         if (16u + lx < pc.valueDim) outData[outRow1 + 16u + lx] = sa.z;
@@ -775,7 +780,9 @@ void main() {
 
     if (qValid0) {
         float invSum0 = (rowSum0 > 0.0) ? (1.0 / rowSum0) : 0.0;
-        uint outRow0 = outHeadBase + qRow0 * pc.valueDim;
+        uint outRow0 = (pc.transposeOut != 0u)
+            ? (((b * pc.seqQ + qRow0) * pc.heads + h) * pc.valueDim)
+            : (outHeadBase + qRow0 * pc.valueDim);
 #ifdef USE_F16
         STORE_OUT_ROW_PACKED4(outRow0, 0u, o0a, invSum0);
         if (!v32) {
@@ -787,7 +794,9 @@ void main() {
     }
     if (qValid1) {
         float invSum1 = (rowSum1 > 0.0) ? (1.0 / rowSum1) : 0.0;
-        uint outRow1 = outHeadBase + qRow1 * pc.valueDim;
+        uint outRow1 = (pc.transposeOut != 0u)
+            ? (((b * pc.seqQ + qRow1) * pc.heads + h) * pc.valueDim)
+            : (outHeadBase + qRow1 * pc.valueDim);
 #ifdef USE_F16
         STORE_OUT_ROW_PACKED4(outRow1, 0u, o1a, invSum1);
         if (!v32) {
@@ -1239,7 +1248,9 @@ void main() {
 
     if (qValid) {
         float invSum = (rowSum > 0.0) ? (1.0 / rowSum) : 0.0;
-        uint outRow = outHeadBase + qRow * pc.valueDim;
+        uint outRow = (pc.transposeOut != 0u)
+            ? (((b * pc.seqQ + qRow) * pc.heads + h) * pc.valueDim)
+            : (outHeadBase + qRow * pc.valueDim);
         STORE_OUT_VEC4_32(0u, o0a);
         if (!v32) {
             STORE_OUT_VEC4_32(32u, o0b);

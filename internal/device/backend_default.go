@@ -223,6 +223,30 @@ func (unavailableBackend) encodeTensorAddLayerNorm(any, any, any, any, any, any,
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorChannelScaleResidualAdd(any, any, any, any, any, uint32, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorChannelScaleAddLayerNorm(any, any, any, any, any, any, any, any, uint32, uint32, float32, uint32, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorSplitQKVTranspose4D(any, any, any, any, any, any, uint32, uint32, uint32, uint32, uint32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorGridSample2DWeightedReduce(any, any, any, any, any, GridSample2DWeightedReduceSpec) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorInverseSigmoidAddSigmoid(any, any, any, any, uint32, float32, bool) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorBatchedMatMulBiasAct(any, any, any, any, any, BatchedMatMulSpec) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeMatMulBiasAct(any, any, any, any, any, uint32, uint32, uint32, bool, uint32, uint32, uint32, uint32) (err error) {
 	return ErrUnavailable
 }

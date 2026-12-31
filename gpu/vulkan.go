@@ -532,6 +532,132 @@ func (v vulkanCommandBuffer) encodeAddLayerNorm(residualOut, normOut, residual, 
 	)
 }
 
+func (v vulkanCommandBuffer) encodeChannelScaleResidualAdd(residual, x, scale, destination allocation, rows, width uint32, ioDType, scaleDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("ChannelScaleResidualAdd(%s)", ioDType))
+	}
+	sTag, okS := vulkanDTypeTag(scaleDType)
+	if !okS || scaleDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("ChannelScaleResidualAdd(scale=%s)", scaleDType))
+	}
+	return v.EncodeChannelScaleResidualAdd(
+		residual.(*vulkan.Buffer),
+		x.(*vulkan.Buffer),
+		scale.(*vulkan.Buffer),
+		destination.(*vulkan.Buffer),
+		rows, width,
+		ioDType == Float16,
+		sTag,
+	)
+}
+
+func (v vulkanCommandBuffer) encodeChannelScaleAddLayerNorm(residualOut, normOut, residual, x, scale, weight, bias allocation, rows, width uint32, epsilon float32, ioDType, scaleDType, weightDType, biasDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("ChannelScaleAddLayerNorm(%s)", ioDType))
+	}
+	sTag, okS := vulkanDTypeTag(scaleDType)
+	if !okS || scaleDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("ChannelScaleAddLayerNorm(scale=%s)", scaleDType))
+	}
+	wTag, okW := vulkanDTypeTag(weightDType)
+	if !okW || weightDType == Int32 {
+		return vulkanUnsupported(fmt.Sprintf("ChannelScaleAddLayerNorm(weight=%s)", weightDType))
+	}
+	var (
+		bTag    uint32
+		biasBuf *vulkan.Buffer
+	)
+	if bias != nil {
+		var okB bool
+		bTag, okB = vulkanDTypeTag(biasDType)
+		if !okB || biasDType == Int32 {
+			return vulkanUnsupported(fmt.Sprintf("ChannelScaleAddLayerNorm(bias=%s)", biasDType))
+		}
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	var resOutBuf *vulkan.Buffer
+	if residualOut != nil {
+		resOutBuf = residualOut.(*vulkan.Buffer)
+	}
+	return v.EncodeChannelScaleAddLayerNorm(
+		resOutBuf,
+		normOut.(*vulkan.Buffer),
+		residual.(*vulkan.Buffer),
+		x.(*vulkan.Buffer),
+		scale.(*vulkan.Buffer),
+		weight.(*vulkan.Buffer),
+		biasBuf,
+		rows, width, epsilon,
+		ioDType == Float16,
+		sTag, wTag, bTag,
+	)
+}
+
+func (v vulkanCommandBuffer) encodeSplitQKVTranspose4D(qkv, bias, qDst, kDst, vDst allocation, batch, seqLen, heads, headDim uint32, ioDType, biasDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("SplitQKVTranspose4D(%s)", ioDType))
+	}
+	var (
+		bTag    uint32
+		biasBuf *vulkan.Buffer
+	)
+	if bias != nil {
+		var okB bool
+		bTag, okB = vulkanDTypeTag(biasDType)
+		if !okB || (biasDType != Float32 && biasDType != Float16) {
+			return vulkanUnsupported(fmt.Sprintf("SplitQKVTranspose4D(bias=%s)", biasDType))
+		}
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	return v.EncodeSplitQKVTranspose4D(
+		qkv.(*vulkan.Buffer),
+		biasBuf,
+		qDst.(*vulkan.Buffer),
+		kDst.(*vulkan.Buffer),
+		vDst.(*vulkan.Buffer),
+		batch, seqLen, heads, headDim,
+		ioDType == Float16,
+		bTag,
+	)
+}
+
+func (v vulkanCommandBuffer) encodeGridSample2DWeightedReduce(input, grid, weights, destination allocation, spec device.GridSample2DWeightedReduceSpec) error {
+	return v.EncodeGridSample2DWeightedReduce(
+		input.(*vulkan.Buffer),
+		grid.(*vulkan.Buffer),
+		weights.(*vulkan.Buffer),
+		destination.(*vulkan.Buffer),
+		spec,
+	)
+}
+
+func (v vulkanCommandBuffer) encodeInverseSigmoidAddSigmoid(ref, delta, destination allocation, count uint32, eps float32, ioDType DType) error {
+	if ioDType != Float32 && ioDType != Float16 {
+		return vulkanUnsupported(fmt.Sprintf("InverseSigmoidAddSigmoid(%s)", ioDType))
+	}
+	return v.EncodeInverseSigmoidAddSigmoid(
+		ref.(*vulkan.Buffer),
+		delta.(*vulkan.Buffer),
+		destination.(*vulkan.Buffer),
+		count, eps,
+		ioDType == Float16,
+	)
+}
+
+func (v vulkanCommandBuffer) encodeBatchedMatMulBiasAct(left, right, bias, destination allocation, spec device.BatchedMatMulSpec) error {
+	var biasBuf *vulkan.Buffer
+	if bias != nil {
+		biasBuf = bias.(*vulkan.Buffer)
+	}
+	return v.EncodeBatchedMatMulBiasAct(
+		left.(*vulkan.Buffer),
+		right.(*vulkan.Buffer),
+		biasBuf,
+		destination.(*vulkan.Buffer),
+		spec,
+	)
+}
+
 func (v vulkanCommandBuffer) encodeArgMax(input, destination allocation, rows, cols uint32, inputDType DType) error {
 	if inputDType != Float32 && inputDType != Float16 {
 		return vulkanUnsupported(fmt.Sprintf("ArgMax(%s)", inputDType))
